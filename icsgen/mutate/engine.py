@@ -14,6 +14,7 @@ import random
 from dataclasses import dataclass
 from typing import Sequence
 
+from ..codec.mutation import MutationWhitelist
 from .rules import RULES, RULE_NAMES
 
 
@@ -36,16 +37,26 @@ class MutatedFrame:
         return self.frames[0]
 
 
-def mutate(payload: bytes, rules: list[str], seed: int) -> list[MutatedFrame]:
+def mutate(
+    payload: bytes,
+    rules: list[str],
+    seed: int,
+    whitelist: MutationWhitelist | None,
+) -> list[MutatedFrame]:
     """对单个帧应用给定规则，返回全部变异结果。
 
     需要成对帧的规则（重放、交错）在单帧输入下不适用。
+    whitelist 是协议声明的字段白名单 —— 不给则字段类规则（长度、功能码、
+    地址、校验）一律不适用。
     """
-    return mutate_frames([payload], rules, seed)
+    return mutate_frames([payload], rules, seed, whitelist)
 
 
 def mutate_frames(
-    frames: Sequence[bytes], rules: list[str], seed: int
+    frames: Sequence[bytes],
+    rules: list[str],
+    seed: int,
+    whitelist: MutationWhitelist | None,
 ) -> list[MutatedFrame]:
     """对一段会话的帧应用给定规则，返回全部变异结果。
 
@@ -63,7 +74,7 @@ def mutate_frames(
     for name in selected:
         rule = RULES[name]
         rng = random.Random(f"{seed}:{name}")
-        mutated = rule.apply(frames, rng)
+        mutated = rule.apply(frames, rng, whitelist)
         if mutated is None:
             continue
         mutated_frames = tuple(mutated)

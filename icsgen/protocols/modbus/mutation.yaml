@@ -1,0 +1,18 @@
+# Modbus 的变异字段白名单。
+#
+# 变异规则本身与协议无关，协议相关的是「哪个字节是哪个字段」。把它声明
+# 成数据之后，新增协议只要加一个这样的 YAML，mutate/ 里的代码一行都不用改。
+#
+# offset 为负表示从帧尾往回数；anchor 指明相对哪一段定位。
+protocol: modbus
+anchors:
+  frame: 0
+fields:
+  # MBAP 头的长度字段（第 4-5 字节，大端）
+  length: {offset: 4, width: 2, endian: big, min_value: 0}
+  # 功能码（第 0 字节）；0 不是有效功能码，所以下界是 1
+  code: {offset: 0, width: 1, endian: big, min_value: 1}
+  # 起始地址（第 2-3 字节，大端）
+  address: {offset: 2, width: 2, endian: big, min_value: 0}
+  # 帧尾的校验字段（末两字节）
+  crc: {offset: -2, width: 2, endian: big}

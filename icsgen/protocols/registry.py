@@ -11,6 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
+from ..codec.mutation import MutationWhitelist, load_whitelist
 from ..spec.catalog import Catalog, load_catalog
 from .base import ProtocolAdapter
 
@@ -75,6 +76,18 @@ def get_catalog(name: str) -> Catalog:
 def get_adapter(name: str) -> ProtocolAdapter:
     """取协议的适配器实例。"""
     return get_protocol(name).adapter_factory()
+
+
+@lru_cache(maxsize=None)
+def get_whitelist(name: str) -> MutationWhitelist | None:
+    """取协议的变异字段白名单；协议没声明则返回 None。
+
+    白名单文件与 catalog 同目录，名字固定为 mutation.yaml。
+    """
+    path = get_protocol(name).catalog_path.parent / "mutation.yaml"
+    if not path.exists():
+        return None
+    return load_whitelist(path)
 
 
 def transport_kind(catalog_transport: str) -> str:

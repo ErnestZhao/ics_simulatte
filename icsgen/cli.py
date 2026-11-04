@@ -16,7 +16,7 @@ from .emit.dataset import Artifact, DatasetBuilder, frame_roles, session_key
 from .generator import build_dataset
 from .mutate.engine import mutate_frames
 from .protocols.modbus.adapter import load_modbus_adapter
-from .protocols.registry import get_catalog
+from .protocols.registry import get_catalog, get_whitelist
 from .spec.catalog import Catalog
 from .spec.loader import ScenarioError, load_scenario
 from .transport.link import encapsulate
@@ -163,7 +163,9 @@ def mutate_cmd(
         if response_path.exists():
             source_frames.append(response_path.read_bytes())
         try:
-            mutated_frames = mutate_frames(source_frames, rule_names, seed)
+            mutated_frames = mutate_frames(
+                source_frames, rule_names, seed, get_whitelist(entry["protocol"])
+            )
         except KeyError as exc:
             typer.echo(f"变异规则名非法: {exc}", err=True)
             raise typer.Exit(code=1)
