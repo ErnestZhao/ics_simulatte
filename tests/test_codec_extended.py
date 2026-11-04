@@ -186,3 +186,16 @@ def test_variant_default_for_array_of_bytes_is_bytes():
 
     f = Field("values", "array[bytes]", count=2)
     assert _default_for(f) == [b"\x00", b"\x00"]
+
+
+def test_array_of_bytes_rejects_a_non_bytes_element_with_a_codec_error():
+    """元素类型不对时报 CodecError —— 不能让裸 TypeError 穿透。"""
+    fields = (Field("values", "array[bytes]", count=2),)
+    with pytest.raises(CodecError):
+        encode(fields, {"values": ["ab", "cd"]})
+
+
+def test_array_of_bytes_accepts_a_single_byte_integer():
+    """整数按单字节写出 —— 与标量 bytes、变长 bytes 两条路径一致。"""
+    fields = (Field("values", "array[bytes]", count=2),)
+    assert encode(fields, {"values": [5, 6]}) == b"\x05\x06"

@@ -41,13 +41,17 @@ def _pack_array(f: Field, value: Any) -> bytes:
         )
     out = bytearray()
     for item in value:
-        if element == "bytes" and len(bytes(item)) != 1:
+        # 先按既有约定打包，再校验长度 —— 这样元素类型不对时报的是
+        # CodecError（_pack_value 把 TypeError/ValueError 包过），
+        # 而不是守卫自己抛出的裸 TypeError。
+        packed = _pack_value(element, item, f.endian)
+        if element == "bytes" and len(packed) != 1:
             # bytes 的元素宽度是 1（FIELD_SIZES 的既有约定）。写成更长的
             # 字节串会让帧长与元素个数对不上 —— 解码器按 1 字节切片会丢数据。
             raise CodecError(
-                f"字段 {f.name!r} 的 bytes 元素必须是 1 字节，收到 {len(bytes(item))} 字节"
+                f"字段 {f.name!r} 的 bytes 元素必须是 1 字节，收到 {len(packed)} 字节"
             )
-        out += _pack_value(element, item, f.endian)
+        out += packed
     return bytes(out)
 
 
