@@ -679,3 +679,58 @@ def test_run_modbus_server_stops_the_server_when_start_raises(monkeypatch):
     with pytest.raises(RuntimeError, match="pty 建不起来"):
         module.run_modbus_server("serial", "127.0.0.1", 0, "plc")
     assert fake.stopped is True
+
+
+def _noise_prefix_that_fakes_a_head_frame():
+    """找 2 字节噪声前缀，让开头那 4 字节「CRC 自证」。
+
+    扫描会一直试长度，直到碰上一个 CRC 对上的 —— 碰上了就以为开头是一帧。
+    这里故意凑出这么一次碰撞：那 4 字节正好盖住后面那帧的头 2 字节，
+    切错了就把真的请求切成了两半。
+
+    凑法：噪声的 CRC 取成后面那帧头两字节的小端值 —— 噪声 2 字节 + 帧头
+    2 字节，于是「噪声 + 帧头」这 4 字节的 CRC 恰好自洽。
+    """
+    from icsgen.protocols.modbus.crc import crc16
+    from icsgen.protocols.modbus.framing import rtu_frame_length_hint
+
+    probe = bytes(32)
+    for second in range(256):
+        if rtu_frame_length_hint(second, probe) is not None:
+            continue  # 偏移 0 会被长度表误认成精确的帧
+        prefix = bytes([0x00, second])
+        value = crc16(prefix)
+        if value >> 8 != 0x03:
+            continue  # 高字节得是后面那帧的功能码
+        address = value & 0xFF
+        if rtu_frame_length_hint(address, probe) is not None:
+            continue  # 偏移 1 会被长度表误认成精确的帧
+        return prefix, address
+    raise AssertionError("找不到能伪造开头帧的噪声前缀")
+
+
+def test_serial_server_answers_the_frame_when_a_head_candidate_overlaps_it():
+    """开头那个蒙出来的候选盖住真帧时，要答真帧 —— 不能把它切碎。
+
+    切错了，服务端把真请求劈成两半丢掉 —— 客户端静默收不到应答，
+    看起来就像服务端没听见。
+    """
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    prefix, address = _noise_prefix_that_fakes_a_head_frame()
+    frame = _rtu_frame(bytes([address, 0x03, 0x00, 0x00, 0x00, 0x08]))
+
+    server = ModbusSerialServer(role="plc", unit_id=address)
+    try:
+        server.start()
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, prefix + frame)
+            response = _read_exactly(fd, 21)
+        finally:
+            os.close(fd)
+        assert len(response) == 21, response
+        assert response[0] == address   # 从站地址
+        assert response[1] == 0x03      # 功能码
+    finally:
+        server.stop()

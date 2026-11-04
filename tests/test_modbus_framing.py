@@ -281,3 +281,71 @@ def test_find_rtu_frame_finds_a_four_byte_frame_at_the_end_of_the_buffer():
     frame = build_rtu(1, bytes([0x07]))
     assert len(frame) == 4
     assert find_rtu_frame(noise + frame) == (50, 4)
+
+
+def _noise_prefix_that_fakes_a_head_frame():
+    """找 2 字节噪声前缀，让开头那 4 字节「CRC 自证」。
+
+    扫描会一直试长度，直到碰上一个 CRC 对上的 —— 碰上了就以为开头是一帧。
+    这里故意凑出这么一次碰撞：那 4 字节正好盖住后面那帧的头 2 字节，
+    切错了就把真的请求切成了两半。
+
+    凑法：噪声的 CRC 取成后面那帧头两字节的小端值 —— 噪声 2 字节 + 帧头
+    2 字节，于是「噪声 + 帧头」这 4 字节的 CRC 恰好自洽。
+    """
+    from icsgen.protocols.modbus.crc import crc16
+    from icsgen.protocols.modbus.framing import rtu_frame_length_hint
+
+    probe = bytes(32)
+    for second in range(256):
+        if rtu_frame_length_hint(second, probe) is not None:
+            continue  # 偏移 0 会被长度表误认成精确的帧
+        prefix = bytes([0x00, second])
+        value = crc16(prefix)
+        if value >> 8 != 0x03:
+            continue  # 高字节得是后面那帧的功能码
+        address = value & 0xFF
+        if rtu_frame_length_hint(address, probe) is not None:
+            continue  # 偏移 1 会被长度表误认成精确的帧
+        return prefix, address
+    raise AssertionError("找不到能伪造开头帧的噪声前缀")
+
+
+def test_find_rtu_frame_does_not_let_a_head_candidate_swallow_an_exact_frame():
+    """开头那帧的候选盖住了真帧时，不能信它 —— 得保住真帧。
+
+    开头那帧是 CRC 扫描蒙出来的：每个候选长度蒙对的概率约 1/65536。
+    蒙出来的候选切在真帧中间，真请求就被切碎了 —— 客户端静默收不到应答。
+    """
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame, rtu_frame_length
+
+    prefix, address = _noise_prefix_that_fakes_a_head_frame()
+    frame = build_rtu(address, bytes([0x03, 0x00, 0x00, 0x00, 0x08]))
+    data = prefix + frame
+
+    # 前提：开头那 4 字节确实 CRC 自证 —— 扫描会把它当成一帧
+    assert rtu_frame_length(data) == 4
+    # 那 4 字节盖住了真帧的头 2 字节 —— 切错了就把真帧切碎
+    assert len(prefix) < 4 < len(prefix) + len(frame)
+    # 所以要采信精确的那一帧
+    assert find_rtu_frame(data) == (2, 8)
+
+
+def test_find_rtu_frame_does_not_trust_an_uncorroborated_head_candidate():
+    """开头那帧没有被后面那帧佐证时，不采信它。
+
+    佐证只有一个：开头那帧的结束位置正好接上后面那帧的起点。
+    没有这个佐证就采信，等于拿真的请求去赌那 0.0015%。
+    """
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame, rtu_frame_length
+
+    head = build_rtu(1, bytes([0x55, 0x12, 0x22]))   # 6 字节，功能码不在长度表里
+    filler = b"\x5a\x5a"                              # 2 字节噪声，把两帧隔开
+    frame = build_rtu(1, bytes([0x03, 0x00, 0x00, 0x00, 0x08]))
+    data = head + filler + frame
+
+    # 前提：开头那帧能被扫描认出来（6 字节），但它跟后面那帧不严丝合缝
+    assert rtu_frame_length(data) == len(head)
+    assert len(head) != len(head) + len(filler)   # 结束位置没接上后面那帧的起点
+    # 没有佐证 → 采信精确的那一帧
+    assert find_rtu_frame(data) == (8, 8)
