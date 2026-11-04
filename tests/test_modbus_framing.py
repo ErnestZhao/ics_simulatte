@@ -167,10 +167,88 @@ def test_rtu_frame_length_stops_at_the_first_frame():
     assert rtu_frame_length(first + second) == len(first)
 
 
-def test_rtu_frame_length_keeps_a_corrupted_frame_from_poisoning_the_stream():
-    """CRC 不对的帧也要按已知长度吃掉 —— 坏帧不能把整条流拖住。"""
+def test_rtu_frame_length_rejects_a_frame_with_a_bad_crc():
+    """CRC 对不上就不是帧 —— 帧尾的 CRC16 是这帧的自证。"""
     from icsgen.protocols.modbus.framing import build_rtu, rtu_frame_length
 
     frame = bytearray(build_rtu(1, bytes([0x03, 0x00, 0x00, 0x00, 0x08])))
     frame[-1] ^= 0xFF
-    assert rtu_frame_length(bytes(frame)) == len(frame)
+    assert rtu_frame_length(bytes(frame)) is None
+
+
+def test_find_rtu_frame_skips_leading_noise():
+    """帧起点可能不在缓冲开头 —— 前面那截噪声得能跳过。"""
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame
+
+    noise = bytes((i * 31 + 11) % 256 for i in range(50))
+    frame = build_rtu(1, bytes([0x03, 0x00, 0x00, 0x00, 0x08]))
+    assert find_rtu_frame(noise + frame) == (50, len(frame))
+
+
+def test_find_rtu_frame_finds_a_frame_at_the_head():
+    """开头就是帧时，起点是 0。"""
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame
+
+    frame = build_rtu(1, bytes([0x03, 0x00, 0x00, 0x00, 0x08]))
+    assert find_rtu_frame(frame) == (0, len(frame))
+
+
+def test_find_rtu_frame_finds_nothing_in_pure_noise():
+    """一整段噪声里没有自证的帧 —— 返回 None。"""
+    from icsgen.protocols.modbus.framing import find_rtu_frame
+
+    noise = bytes((i * 31 + 11) % 256 for i in range(64))
+    assert find_rtu_frame(noise) is None
+
+
+def test_find_rtu_frame_needs_more_data():
+    """不够一帧时定不下来。"""
+    from icsgen.protocols.modbus.framing import find_rtu_frame
+
+    assert find_rtu_frame(b"") is None
+    assert find_rtu_frame(b"\x01\x03\x00") is None
+
+
+def test_find_rtu_frame_finds_an_unknown_function_code_frame_at_the_head():
+    """功能码不在长度表里时，开头那一帧靠 CRC 扫描找。"""
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame
+
+    frame = build_rtu(1, bytes([0x99, 0x11, 0x22]))
+    assert find_rtu_frame(frame) == (0, len(frame))
+
+
+def test_find_rtu_frame_finds_a_spec_shaped_frame_at_the_head():
+    """对象标识两字节的 FC0x2B 请求（规范排布）也要找得到。"""
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame
+
+    frame = build_rtu(1, bytes([0x2B, 0x0E, 0x01, 0x00, 0x00]))
+    assert len(frame) == 8
+    assert find_rtu_frame(frame) == (0, 8)
+
+
+def test_find_rtu_frame_skips_a_corrupted_frame():
+    """坏帧不算帧 —— 得能跳过去找到后面那帧好的。"""
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame
+
+    corrupted = bytearray(build_rtu(1, bytes([0x03, 0x00, 0x00, 0x00, 0x08])))
+    corrupted[-1] ^= 0xFF
+    good = build_rtu(1, bytes([0x06, 0x00, 0x05, 0x12, 0x34]))
+    assert find_rtu_frame(bytes(corrupted) + good) == (len(corrupted), len(good))
+
+
+def test_find_rtu_frame_finds_a_short_frame():
+    """只有请求头没有数据的帧（4 字节）也要找得到。"""
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame
+
+    frame = build_rtu(1, bytes([0x07]))
+    assert len(frame) == 4
+    assert find_rtu_frame(frame) == (0, 4)
+
+
+def test_find_rtu_frame_finds_a_long_frame():
+    """长的未知功能码帧（超过 16 字节）也要找得到。"""
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame
+
+    frame = build_rtu(1, bytes([0x99]) + bytes(range(20)))
+    assert len(frame) == 24
+    assert find_rtu_frame(frame) == (0, 24)

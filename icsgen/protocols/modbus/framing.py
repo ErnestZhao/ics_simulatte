@@ -142,23 +142,61 @@ def rtu_frame_length_hint(function: int, data: bytes) -> int | None:
     return length
 
 
-def rtu_frame_length(data: bytes) -> int | None:
-    """算出一帧 RTU 请求的长度（含帧尾 2 字节 CRC）。
+def _hinted_frame_length(data: bytes) -> int | None:
+    """按长度表找开头那一帧 —— 表对上了就是精确的。
 
-    先按功能码查长度表；表里的候选长度 CRC 对不上时（功能码不认识，
-    或对端按规范排布而本项目布局不同），退化成按 CRC 扫描找边界。
-    两者都定不下来时按表里的长度吃掉这一帧 —— 坏帧不该把整条流拖住。
-
-    数据还不够判断时返回 None。
+    CRC 对不上就返回 None：帧尾的 CRC16 对不上，那就不是一帧。
     """
     if len(data) < 4:
         return None
     hinted = rtu_frame_length_hint(data[1], data)
     if hinted is not None and 4 <= hinted <= len(data) and _crc_matches(data, hinted):
         return hinted
-    scanned = _scan_frame_length(data)
-    if scanned is not None:
-        return scanned
-    if hinted is not None and 4 <= hinted <= len(data):
-        return hinted
     return None
+
+
+def find_rtu_frame(data: bytes) -> tuple[int, int] | None:
+    """在缓冲里找出第一帧 RTU 帧，返回 (起始偏移, 长度)。
+
+    RTU 帧尾是帧体的 CRC16 —— **结束边界能自己认出来，起点认不出来**。
+    线路噪声顶在前面时（半截握手、截断的帧、上一帧的残渣），真正的帧起点
+    在缓冲中间，只能逐字节滑动去找。
+
+    找法分两趟：
+
+    1. **按长度表逐字节滑动** —— 精确。本项目支持的功能码，长度表全对时
+       这一趟就命中了，不用猜。
+    2. **缓冲开头那一帧按 CRC 扫描** —— 功能码不在表里、或者对端按规范排布
+       而本项目布局不同时，靠它兜底。
+
+    扫描**不在每个偏移上都做**：CRC 扫描对每个偏移有约 0.4% 的误切概率，
+    逐偏移扫 512 字节的垃圾，误切概率会累积到 86% —— 服务端会给垃圾回一
+    帧应答。功能码认识的帧用长度表精确命中，不需要扫描。
+
+    找不到时返回 None —— 数据还不够，或这段字节里没有自证的帧。
+    """
+    for start in range(max(0, len(data) - 3)):
+        length = _hinted_frame_length(data[start:])
+        if length is not None:
+            return (start, length)
+    length = rtu_frame_length(data)
+    if length is not None:
+        return (0, length)
+    return None
+
+
+def rtu_frame_length(data: bytes) -> int | None:
+    """算出一帧 RTU 请求的长度（含帧尾 2 字节 CRC）。
+
+    **只认 CRC 自证的帧** —— 帧尾的 CRC16 对不上，那就不是一帧。
+    先查长度表（精确），对不上再按 CRC 扫描找边界（功能码不认识，
+    或对端按规范排布而本项目布局不同时）。
+
+    数据还不够判断时返回 None。
+    """
+    if len(data) < 4:
+        return None
+    hinted = _hinted_frame_length(data)
+    if hinted is not None:
+        return hinted
+    return _scan_frame_length(data)

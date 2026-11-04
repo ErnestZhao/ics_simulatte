@@ -465,3 +465,162 @@ def test_serial_server_resyncs_after_a_run_of_garbage():
         assert response[1] == 0x03
     finally:
         server.stop()
+
+
+def _has_a_self_proving_frame(data: bytes) -> bool:
+    """缓冲里任意偏移上有没有 CRC 自证的帧。
+
+    独立于被测代码的粗算 —— 测试的前提不能靠被测函数自己证明。
+    """
+    from icsgen.protocols.modbus.crc import crc16
+    from icsgen.protocols.modbus.framing import MAX_RTU_FRAME_LENGTH
+
+    for start in range(max(0, len(data) - 3)):
+        for length in range(4, min(len(data) - start, MAX_RTU_FRAME_LENGTH) + 1):
+            if crc16(data[start : start + length - 2]) == int.from_bytes(
+                data[start + length - 2 : start + length], "little"
+            ):
+                return True
+    return False
+
+
+@pytest.mark.parametrize("noise_length", [4, 10, 50, 100, 200, 256])
+def test_serial_server_answers_a_frame_after_a_run_of_garbage(noise_length):
+    """线路噪声之后的那一帧照样要应答 —— 不能被噪声拖死。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    noise = bytes((i * 31 + 11) % 256 for i in range(noise_length))
+    # 前提：这串噪声里没有任何一处是 CRC 自证的帧边界
+    assert not _has_a_self_proving_frame(noise)
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        frame = _rtu_frame(bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08]))
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, noise + frame)          # 噪声与帧连着写
+            response = _read_exactly(fd, 21)
+        finally:
+            os.close(fd)
+        assert len(response) == 21, response
+        assert response[1] == 0x03
+    finally:
+        server.stop()
+
+
+def test_serial_server_keeps_a_frame_that_straddles_the_buffer_limit():
+    """缓冲超长时只丢前面的 —— 尾部那半截帧要能续上。
+
+    整段丢掉的话，这半截帧就永远接不上了：后面来的字节会被当成新帧的
+    开头，整条流从此错位。
+    """
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    noise = bytes((i * 31 + 11) % 256 for i in range(300))
+    frame = _rtu_frame(bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08]))
+    half = len(frame) // 2
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, noise + frame[:half])    # 噪声 + 帧的前半截
+            time.sleep(0.6)                        # 等服务端把缓冲截到一帧长
+            os.write(fd, frame[half:])             # 帧的后半截
+            response = _read_exactly(fd, 21)
+        finally:
+            os.close(fd)
+        assert len(response) == 21, response
+        assert response[1] == 0x03
+    finally:
+        server.stop()
+
+
+def test_serial_server_answers_the_next_frame_after_a_corrupted_frame():
+    """坏帧不算帧 —— 得能跳过去找到后面那帧好的。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    corrupted = bytearray(_rtu_frame(bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08])))
+    corrupted[-1] ^= 0xFF
+    following = _rtu_frame(bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08]))
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, bytes(corrupted) + following)
+            response = _read_exactly(fd, 21)
+        finally:
+            os.close(fd)
+        assert len(response) == 21, response
+        assert response[1] == 0x03
+    finally:
+        server.stop()
+
+
+def test_run_modbus_server_stops_the_server_when_on_ready_raises(monkeypatch):
+    """on_ready 抛异常也得把服务停掉 —— 否则线程与 fd 泄漏。"""
+    import icsgen.server.modbus_server as module
+
+    class FakeServer:
+        def __init__(self):
+            self.stopped = False
+
+        def start(self):
+            pass
+
+        def stop(self):
+            self.stopped = True
+
+    fake = FakeServer()
+    monkeypatch.setattr(module, "create_modbus_server", lambda *args, **kwargs: fake)
+
+    def boom(server):
+        raise RuntimeError("回调炸了")
+
+    with pytest.raises(RuntimeError, match="回调炸了"):
+        module.run_modbus_server("serial", "127.0.0.1", 0, "plc", on_ready=boom)
+    assert fake.stopped is True
+
+
+@pytest.mark.parametrize(
+    ("function", "quantity", "expect_exception"),
+    [
+        (0x03, 0, True),        # 数量 0 —— 非法数据值
+        (0x03, 125, False),     # FC03 的上限
+        (0x03, 126, True),      # 刚过上限
+        (0x01, 2000, False),    # FC01 的上限
+        (0x01, 2001, True),     # 刚过上限
+    ],
+)
+def test_serial_server_clamps_the_read_quantity(function, quantity, expect_exception):
+    """数量的上下界都要卡住 —— 越界回异常响应，不是崩线程。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        body = bytes([0x01, function, 0x00, 0x00]) + quantity.to_bytes(2, "big")
+        if expect_exception:
+            expected = 5                    # 地址 1 + 功能码 1 + 异常码 1 + CRC 2
+        else:
+            # 正常应答：地址 1 + 功能码 1 + 字节计数 1 + 数据 + CRC 2
+            byte_count = quantity * 2 if function in (0x03, 0x04) else (quantity + 7) // 8
+            expected = 1 + 1 + 1 + byte_count + 2
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, _rtu_frame(body))
+            response = _read_exactly(fd, expected)
+        finally:
+            os.close(fd)
+        assert len(response) == expected, response
+        if expect_exception:
+            assert response[1] == function | 0x80
+            assert response[2] == 0x03
+        else:
+            assert response[1] == function
+    finally:
+        server.stop()

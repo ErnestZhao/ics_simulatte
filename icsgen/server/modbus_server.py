@@ -24,7 +24,12 @@ from pymodbus.client import ModbusTcpClient
 from pymodbus.server import ModbusTcpServer
 from pymodbus.simulator import DataType, SimData, SimDevice
 
-from ..protocols.modbus.framing import MAX_RTU_FRAME_LENGTH, build_rtu, parse_rtu, rtu_frame_length
+from ..protocols.modbus.framing import (
+    MAX_RTU_FRAME_LENGTH,
+    build_rtu,
+    find_rtu_frame,
+    parse_rtu,
+)
 from .base import PlcServer
 
 logger = logging.getLogger(__name__)
@@ -307,9 +312,15 @@ class ModbusSerialServer:
                 return
             buffer.extend(chunk)
             while True:
-                length = rtu_frame_length(buffer)
-                if length is None or len(buffer) < length:
+                found = find_rtu_frame(buffer)
+                if found is None:
                     break
+                start, length = found
+                if start:
+                    # 前面那截切不出帧 —— 是线路噪声。丢掉它，
+                    # 别让这截噪声把后面的帧拖死。
+                    logger.debug("丢弃 %d 字节线路噪声以重新对齐", start)
+                    del buffer[:start]
                 frame = bytes(buffer[:length])
                 del buffer[:length]
                 try:
@@ -318,12 +329,12 @@ class ModbusSerialServer:
                     # 一帧坏输入不该打死整个服务循环
                     logger.warning("处理 RTU 帧失败：%s", exc)
             if len(buffer) > MAX_RTU_FRAME_LENGTH:
-                # 一帧最多 256 字节；再长就是垃圾（坏帧后面跟了别的帧），
-                # 丢掉重新对齐，别让一行流永远错位。
+                # 一帧最多 256 字节；再长就是垃圾（坏帧后面跟了别的帧）。
+                # 只丢前面的、保留尾部 —— 尾部更可能有完整帧。
                 logger.warning(
-                    "RTU 缓冲超过 %d 字节，丢弃以重新对齐", MAX_RTU_FRAME_LENGTH
+                    "RTU 缓冲超过 %d 字节，丢弃前面的以重新对齐", MAX_RTU_FRAME_LENGTH
                 )
-                buffer.clear()
+                del buffer[: len(buffer) - MAX_RTU_FRAME_LENGTH]
 
     def _handle(self, frame: bytes) -> None:
         """处理一帧 RTU 请求并写回应答。"""
@@ -365,9 +376,9 @@ def run_modbus_server(
     """
     server = create_modbus_server(transport, host, port, role)
     server.start()
-    if on_ready is not None:
-        on_ready(server)
     try:
+        if on_ready is not None:
+            on_ready(server)
         while stop_event is None or not stop_event.is_set():
             time.sleep(0.05)
     except KeyboardInterrupt:
