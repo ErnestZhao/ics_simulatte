@@ -51,7 +51,10 @@ def _default_for(f: Field) -> Any:
     element = parse_array_type(f.type)
     if element is not None:
         # 定长数组的元素个数由 count 定死 —— 缺省值必须正好 count 个元素，
-        # 否则编码器会因为「声明 N 个、收到 0 个」报错。
+        # 否则编码器会因为「声明 N 个、收到 0 个」报错。bytes 元素的缺省值
+        # 也要是字节串，否则解出来会变成整数。
+        if element == "bytes":
+            return [b"\x00"] * (f.count or 0)
         return [0] * (f.count or 0)
     if f.type == "bitfield":
         # 位域的每个成员都要有值，否则编码器会报「缺少成员 X 的值」。

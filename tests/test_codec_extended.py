@@ -171,3 +171,18 @@ def test_variant_default_for_bitfield_covers_every_member():
 
     f = Field("flags", "bitfield", bit_width=8, bit_fields={"a": 4, "b": 4})
     assert _default_for(f) == {"a": 0, "b": 0}
+
+
+def test_array_of_bytes_rejects_elements_longer_than_one_byte():
+    """bytes 元素的宽度是 1 —— 写更长的字节串会让帧长与元素个数对不上。"""
+    fields = (Field("values", "array[bytes]", count=2),)
+    with pytest.raises(CodecError):
+        encode(fields, {"values": [b"\x01\x02", b"\x03\x04"]})
+
+
+def test_variant_default_for_array_of_bytes_is_bytes():
+    """array[bytes] 的缺省值也要是字节串，否则解出来会变成整数。"""
+    from icsgen.protocols.variants import _default_for
+
+    f = Field("values", "array[bytes]", count=2)
+    assert _default_for(f) == [b"\x00", b"\x00"]
