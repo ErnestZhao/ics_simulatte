@@ -163,11 +163,13 @@ def mutate_cmd(
         if response_path.exists():
             source_frames.append(response_path.read_bytes())
         try:
-            mutated_frames = mutate_frames(
-                source_frames, rule_names, seed, get_whitelist(entry["protocol"])
-            )
+            whitelist = get_whitelist(entry["protocol"])
+            mutated_frames = mutate_frames(source_frames, rule_names, seed, whitelist)
         except KeyError as exc:
             typer.echo(f"变异规则名非法: {exc}", err=True)
+            raise typer.Exit(code=1)
+        except ValueError as exc:
+            typer.echo(f"变异白名单不合法: {exc}", err=True)
             raise typer.Exit(code=1)
         for mutated in mutated_frames:
             frames = list(mutated.frames)

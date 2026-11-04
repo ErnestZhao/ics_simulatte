@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 #: 变异规则关心的字段概念，固定四个
 CONCEPTS: tuple[str, ...] = ("length", "code", "address", "crc")
@@ -150,7 +150,10 @@ class MutationWhitelist:
 def load_whitelist(path: Path) -> MutationWhitelist:
     """从 YAML 文件加载白名单。"""
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    model = WhitelistModel.model_validate(raw)
+    try:
+        model = WhitelistModel.model_validate(raw)
+    except ValidationError as exc:
+        raise ValueError(f"白名单 {path} 的内容不合法：{exc}") from exc
     unknown = sorted(set(model.fields) - set(CONCEPTS))
     if unknown:
         raise ValueError(
@@ -168,6 +171,12 @@ def load_whitelist(path: Path) -> MutationWhitelist:
         if location.width < 1:
             raise ValueError(
                 f"白名单 {path} 的字段 {name!r} 的宽度必须至少为 1"
+            )
+        if location.anchor not in model.anchors:
+            # 锚点没声明却在运行期才炸，排查方向会被带偏 —— 加载期就拦下。
+            raise ValueError(
+                f"白名单 {path} 的字段 {name!r} 引用了未声明的锚点 "
+                f"{location.anchor!r}，已声明：{sorted(model.anchors)}"
             )
         guard = None
         if location.guard is not None:

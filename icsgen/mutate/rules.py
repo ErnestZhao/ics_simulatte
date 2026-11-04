@@ -119,12 +119,15 @@ def _set_field(
     target_width = field_width if width is None else min(width, field_width)
     if offset < 0 or offset + field_width > len(data):
         return None
-    current = int.from_bytes(data[offset : offset + field_width], endian)
     limit = 1 << (8 * target_width)
+    # 写回的是前 target_width 个字节 —— 候选必须真的改掉这几个字节，
+    # 否则「变异」与原帧无异，引擎会当作「没有变化」丢弃。字段宽度等于写入
+    # 宽度时，这与「排除原值」等价。
+    original = data[offset : offset + target_width]
     candidates = [
         value
         for value in range(whitelist.min_value(concept), limit)
-        if value != current
+        if value.to_bytes(target_width, endian) != original
     ]
     if not candidates:
         return None
