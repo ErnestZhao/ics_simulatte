@@ -224,3 +224,6 @@ datasets/
 
 # 归档仓库的本地克隆（独立 git 仓库，不属于本项目源码）
 ics_simulatte/
+
+# Superpowers SDD 工作区（ledger / brief / review package 等草稿）
+.superpowers/
