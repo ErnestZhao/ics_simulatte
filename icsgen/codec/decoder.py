@@ -40,14 +40,20 @@ def _unpack_array(f: Field, data: bytes, offset: int) -> tuple[list[Any], int]:
         raise DecodeError(
             f"数据不足：偏移 {offset} 需要 {total} 字节，实际剩余 {remaining} 字节"
         )
-    items = [
-        int.from_bytes(
-            data[offset + index * width : offset + (index + 1) * width],
-            f.endian,
-            signed=element.startswith("int"),
-        )
-        for index in range(f.count)
-    ]
+    if element == "bytes":
+        items = [
+            data[offset + index * width : offset + (index + 1) * width]
+            for index in range(f.count)
+        ]
+    else:
+        items = [
+            int.from_bytes(
+                data[offset + index * width : offset + (index + 1) * width],
+                f.endian,
+                signed=element.startswith("int"),
+            )
+            for index in range(f.count)
+        ]
     return items, offset + total
 
 

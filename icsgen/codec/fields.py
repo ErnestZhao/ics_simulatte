@@ -53,7 +53,10 @@ class Field:
     default:   缺省值，编码时 values 中缺少该字段则使用
     count:     定长数组（type 为 array[T]）的元素个数
     bit_width: 位域（type 为 bitfield）的总位宽，必须是 8 的倍数
-    bit_fields: 位域成员名 → 位宽；成员位宽之和必须等于 bit_width
+    bit_fields: 位域成员名 → 位宽；成员位宽之和必须等于 bit_width。
+                注意：位分配按**声明顺序**推进，而 dataclass 的相等性忽略
+                字典顺序 —— 两个成员顺序不同的位域字段彼此相等，却产出不同
+                字节。位域字段请勿放进 set 或作字典键。
     endian:    该字段的字节序：big（默认）或 little
     """
 

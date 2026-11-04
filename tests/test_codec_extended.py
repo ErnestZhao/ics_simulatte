@@ -111,3 +111,63 @@ def test_little_endian_signed_field():
 def test_little_endian_array_field():
     fields = (Field("values", "array[uint16]", count=2, endian="little"),)
     assert encode(fields, {"values": [0x1234, 0x5678]}) == b"\x34\x12\x78\x56"
+
+
+def test_count_of_field_honors_its_own_endian():
+    """计数标量按自己的端序写出 —— ENIP 的计数是小端。"""
+    fields = (
+        Field("count", "uint16", count_of="values", endian="little"),
+        Field("values", "array[uint16]", count=3, endian="little"),
+    )
+    assert encode(fields, {"values": [1, 2, 3]}) == b"\x03\x00\x01\x00\x02\x00\x03\x00"
+
+
+def test_count_from_field_honors_its_own_endian():
+    """变长数组的元素个数与元素本身都按自己的端序处理。
+
+    count_from 的既有语义是「被引用字段给的是字节数，元素个数 = 字节数 ÷
+    元素宽度」—— 6 字节就是 3 个 uint16。
+    """
+    fields = (
+        Field("length", "uint16", endian="little"),
+        Field("values", "uint16", count_from="length", endian="little"),
+    )
+    assert decode(fields, b"\x06\x00\x34\x12\x78\x56\x02\x00") == {
+        "length": 6,
+        "values": [0x1234, 0x5678, 2],
+    }
+
+
+def test_array_rejects_wrong_element_count():
+    fields = (Field("values", "array[uint16]", count=3),)
+    with pytest.raises(CodecError):
+        encode(fields, {"values": [1, 2]})
+
+
+def test_array_of_signed_elements_keeps_the_sign():
+    fields = (Field("values", "array[int16]", count=2, endian="little"),)
+    assert decode(fields, b"\xff\xff\x02\x00") == {"values": [-1, 2]}
+
+
+def test_array_of_bytes_round_trips_as_bytes():
+    """bytes 元素解码回字节，不能变成整数 —— 往返必须对称。"""
+    fields = (Field("values", "array[bytes]", count=2),)
+    encoded = encode(fields, {"values": [b"\x01", b"\x02"]})
+    assert encoded == b"\x01\x02"
+    assert decode(fields, encoded) == {"values": [b"\x01", b"\x02"]}
+
+
+def test_variant_default_for_fixed_array_has_exactly_count_elements():
+    """变体规划的缺省值必须能被编码器接受 —— 元素个数正好 count。"""
+    from icsgen.protocols.variants import _default_for
+
+    f = Field("values", "array[uint32]", count=3)
+    assert _default_for(f) == [0, 0, 0]
+
+
+def test_variant_default_for_bitfield_covers_every_member():
+    """位域的缺省值必须给每个成员都有值 —— 否则编码器报缺成员。"""
+    from icsgen.protocols.variants import _default_for
+
+    f = Field("flags", "bitfield", bit_width=8, bit_fields={"a": 4, "b": 4})
+    assert _default_for(f) == {"a": 0, "b": 0}
