@@ -4,15 +4,15 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from .fields import FIELD_SIZES, Field
+from .fields import FIELD_SIZES, Field, parse_array_type
 
 
 class CodecError(ValueError):
     """字段值无法按布局编码。"""
 
 
-def _pack_value(ftype: str, value: Any) -> bytes:
-    """把单个标量值按类型打包为大端字节。"""
+def _pack_value(ftype: str, value: Any, endian: str = "big") -> bytes:
+    """把单个标量值按类型打包为字节。"""
     size = FIELD_SIZES.get(ftype)
     if size is None:
         raise CodecError(f"未知字段类型 {ftype!r}")
@@ -22,9 +22,61 @@ def _pack_value(ftype: str, value: Any) -> bytes:
             if isinstance(value, int):
                 return bytes([value])
             return bytes(value)
-        return int(value).to_bytes(size, "big", signed=ftype.startswith("int"))
+        return int(value).to_bytes(size, endian, signed=ftype.startswith("int"))
     except (TypeError, ValueError) as exc:
         raise CodecError(f"值 {value!r} 无法编码为 {ftype}") from exc
+
+
+def _pack_array(f: Field, value: Any) -> bytes:
+    """打包定长数组：按声明的元素个数逐个写出元素类型。"""
+    element = parse_array_type(f.type)
+    assert element is not None
+    if f.count is None:
+        raise CodecError(f"字段 {f.name!r} 是数组类型但没有声明 count")
+    if not isinstance(value, (list, tuple)):
+        raise CodecError(f"字段 {f.name!r} 是数组类型，值必须是序列")
+    if len(value) != f.count:
+        raise CodecError(
+            f"字段 {f.name!r} 声明 {f.count} 个元素，收到 {len(value)} 个"
+        )
+    out = bytearray()
+    for item in value:
+        out += _pack_value(element, item, f.endian)
+    return bytes(out)
+
+
+def _pack_bitfield(f: Field, value: Any) -> bytes:
+    """打包位域：成员从字节 0 的最高位开始依次向低位分配。
+
+    位序与端序无关 —— endian 不影响成员的分配位置。
+    """
+    members = f.bit_fields or {}
+    if not members:
+        raise CodecError(f"字段 {f.name!r} 是位域但没有声明成员")
+    if f.bit_width is None or f.bit_width % 8 != 0:
+        raise CodecError(f"字段 {f.name!r} 的 bit_width 必须是 8 的倍数")
+    total = sum(members.values())
+    if total != f.bit_width:
+        raise CodecError(
+            f"字段 {f.name!r} 的成员位宽之和 {total} 与 bit_width {f.bit_width} 不一致"
+        )
+    if not isinstance(value, dict):
+        raise CodecError(f"字段 {f.name!r} 是位域，值必须是字典")
+    out = bytearray(f.bit_width // 8)
+    bit_pos = 0
+    for name, width in members.items():
+        if name not in value:
+            raise CodecError(f"字段 {f.name!r} 缺少成员 {name!r} 的值")
+        member_value = int(value[name])
+        if not 0 <= member_value < (1 << width):
+            raise CodecError(
+                f"字段 {f.name!r} 的成员 {name!r} 的值 {member_value} 超出 {width} 位"
+            )
+        for shift in range(width - 1, -1, -1):
+            if (member_value >> shift) & 1:
+                out[bit_pos // 8] |= 1 << (7 - bit_pos % 8)
+            bit_pos += 1
+    return bytes(out)
 
 
 def _field_default(fields: tuple[Field, ...], name: str) -> Any:
@@ -56,7 +108,7 @@ def encode(fields: tuple[Field, ...], values: Mapping[str, Any]) -> bytes:
                 count = int(referenced)
             if f.adjust is not None:
                 count = f.adjust(count)
-            out += _pack_value(f.type, count)
+            out += _pack_value(f.type, count, f.endian)
             continue
         if f.count_from is not None:
             items = values.get(f.name)
@@ -67,12 +119,19 @@ def encode(fields: tuple[Field, ...], values: Mapping[str, Any]) -> bytes:
             # bytes 类型的变长字段，其元素是 1 字节整数或 1 字节字节串，
             # 两种形态都由 _pack_value 统一处理，编码结果与解码器对称。
             for item in items:
-                out += _pack_value(f.type, item)
+                out += _pack_value(f.type, item, f.endian)
             continue
         if f.name not in values:
             if f.default is None:
                 raise CodecError(f"缺少字段 {f.name!r} 的值")
-            out += _pack_value(f.type, f.default)
-            continue
-        out += _pack_value(f.type, values[f.name])
+            value = f.default
+        else:
+            value = values[f.name]
+        element = parse_array_type(f.type)
+        if element is not None:
+            out += _pack_array(f, value)
+        elif f.type == "bitfield":
+            out += _pack_bitfield(f, value)
+        else:
+            out += _pack_value(f.type, value, f.endian)
     return bytes(out)

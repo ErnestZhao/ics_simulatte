@@ -23,7 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..codec.fields import Field, Layout
+from ..codec.fields import Field, Layout, parse_array_type
 from ..spec.model import Variant
 
 #: 协议异常码：0x02 非法数据地址
@@ -48,6 +48,10 @@ def _default_for(f: Field) -> Any:
     """给没有默认值的字段造一个合理的占位值。"""
     if f.type == "bytes":
         return b""
+    if parse_array_type(f.type) is not None:
+        return []
+    if f.type == "bitfield":
+        return {}
     return 0
 
 

@@ -20,6 +20,20 @@ FIELD_SIZES: dict[str, int] = {
     "bytes": 1,
 }
 
+#: 数组类型的类型前缀：array[T]
+ARRAY_PREFIX = "array["
+
+
+def parse_array_type(ftype: str) -> str | None:
+    """``array[T]`` → ``T``；不是数组类型则返回 None。
+
+    数组的元素类型走 FIELD_SIZES 的既有宽度表 —— 不为 array[T] 单开
+    一条宽度条目。
+    """
+    if not ftype.startswith(ARRAY_PREFIX) or not ftype.endswith("]"):
+        return None
+    return ftype[len(ARRAY_PREFIX) : -1]
+
 
 @dataclass(frozen=True)
 class Field:
@@ -37,6 +51,10 @@ class Field:
                   字节数是它的两倍
     adjust:    写入长度字段前的换算函数，例如 Modbus 的 byte_count = len(values) * 2
     default:   缺省值，编码时 values 中缺少该字段则使用
+    count:     定长数组（type 为 array[T]）的元素个数
+    bit_width: 位域（type 为 bitfield）的总位宽，必须是 8 的倍数
+    bit_fields: 位域成员名 → 位宽；成员位宽之和必须等于 bit_width
+    endian:    该字段的字节序：big（默认）或 little
     """
 
     name: str
@@ -49,6 +67,10 @@ class Field:
     count_adjust: Callable[[int], int] | None = None
     adjust: Callable[[int], int] | None = None
     default: Any = None
+    count: int | None = None
+    bit_width: int | None = None
+    bit_fields: dict[str, int] | None = None
+    endian: str = "big"
 
 
 @dataclass(frozen=True)

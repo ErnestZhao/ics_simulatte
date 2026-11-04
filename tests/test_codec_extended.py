@@ -1,0 +1,113 @@
+"""codec 的扩展字段类型：定长数组、位域与按字段端序。"""
+
+import pytest
+
+from icsgen.codec.decoder import DecodeError, decode
+from icsgen.codec.encoder import CodecError, encode
+from icsgen.codec.fields import Field, parse_array_type
+
+
+def test_parse_array_type_extracts_element_type():
+    assert parse_array_type("array[uint16]") == "uint16"
+    assert parse_array_type("array[int32]") == "int32"
+    assert parse_array_type("uint16") is None
+    assert parse_array_type("bytes") is None
+
+
+def test_array_field_encodes_fixed_number_of_elements():
+    fields = (Field("values", "array[uint16]", count=3),)
+    assert encode(fields, {"values": [1, 2, 3]}) == b"\x00\x01\x00\x02\x00\x03"
+
+
+def test_array_field_decodes_back_to_the_same_elements():
+    fields = (Field("values", "array[uint16]", count=3),)
+    decoded = decode(fields, b"\x00\x01\x00\x02\x00\x03")
+    assert decoded == {"values": [1, 2, 3]}
+
+
+def test_array_field_round_trip_is_symmetric():
+    fields = (Field("values", "array[uint8]", count=4),)
+    values = {"values": [0x10, 0x20, 0x30, 0x40]}
+    assert decode(fields, encode(fields, values)) == values
+
+
+def test_array_field_without_count_is_rejected():
+    fields = (Field("values", "array[uint16]"),)
+    with pytest.raises(CodecError):
+        encode(fields, {"values": [1]})
+
+
+def test_array_field_rejects_non_sequence():
+    fields = (Field("values", "array[uint16]", count=1),)
+    with pytest.raises(CodecError):
+        encode(fields, {"values": 1})
+
+
+def test_array_field_reports_short_data():
+    fields = (Field("values", "array[uint16]", count=3),)
+    with pytest.raises(DecodeError):
+        decode(fields, b"\x00\x01")
+
+
+def test_bitfield_packs_members_from_the_high_bits():
+    """第一个成员占字节 0 的最高位。"""
+    fields = (Field("flags", "bitfield", bit_width=16, bit_fields={"mode": 8, "level": 8}),)
+    assert encode(fields, {"flags": {"mode": 0xA5, "level": 0x5A}}) == b"\xa5\x5a"
+
+
+def test_bitfield_decodes_back_to_the_same_members():
+    fields = (Field("flags", "bitfield", bit_width=16, bit_fields={"mode": 8, "level": 8}),)
+    decoded = decode(fields, b"\xa5\x5a")
+    assert decoded == {"flags": {"mode": 0xA5, "level": 0x5A}}
+
+
+def test_bitfield_crosses_byte_boundary():
+    """位宽之和等于 bit_width，成员可以跨字节边界。"""
+    fields = (
+        Field("mixed", "bitfield", bit_width=32, bit_fields={"a": 1, "b": 15, "c": 16}),
+    )
+    values = {"mixed": {"a": 1, "b": 0x1234, "c": 0xBEEF}}
+    # a 占最高 1 位、b 占接下来 15 位、c 占最低 16 位
+    packed = (1 << 31) | (0x1234 << 16) | 0xBEEF
+    assert encode(fields, values) == packed.to_bytes(4, "big")
+    assert decode(fields, packed.to_bytes(4, "big")) == values
+
+
+def test_bitfield_rejects_member_width_mismatch():
+    fields = (Field("flags", "bitfield", bit_width=16, bit_fields={"mode": 4}),)
+    with pytest.raises(CodecError):
+        encode(fields, {"flags": {"mode": 1}})
+
+
+def test_bitfield_rejects_value_out_of_range():
+    fields = (Field("flags", "bitfield", bit_width=8, bit_fields={"mode": 4}),)
+    with pytest.raises(CodecError):
+        encode(fields, {"flags": {"mode": 99}})
+
+
+def test_bitfield_rejects_missing_member():
+    fields = (Field("flags", "bitfield", bit_width=16, bit_fields={"a": 8, "b": 8}),)
+    with pytest.raises(CodecError):
+        encode(fields, {"flags": {"a": 1}})
+
+
+def test_little_endian_field_is_encoded_little_endian():
+    fields = (Field("value", "uint16", endian="little"),)
+    assert encode(fields, {"value": 0x1234}) == b"\x34\x12"
+    assert decode(fields, b"\x34\x12") == {"value": 0x1234}
+
+
+def test_big_endian_remains_the_default():
+    fields = (Field("value", "uint16"),)
+    assert encode(fields, {"value": 0x1234}) == b"\x12\x34"
+
+
+def test_little_endian_signed_field():
+    fields = (Field("value", "int16", endian="little"),)
+    assert encode(fields, {"value": -2}) == b"\xfe\xff"
+    assert decode(fields, b"\xfe\xff") == {"value": -2}
+
+
+def test_little_endian_array_field():
+    fields = (Field("values", "array[uint16]", count=2, endian="little"),)
+    assert encode(fields, {"values": [0x1234, 0x5678]}) == b"\x34\x12\x78\x56"

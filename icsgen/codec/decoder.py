@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from .fields import FIELD_SIZES, Field
+from .fields import FIELD_SIZES, Field, parse_array_type
 
 
 class DecodeError(ValueError):
     """字节数据无法按布局解码。"""
 
 
-def _unpack_value(ftype: str, data: bytes, offset: int) -> Any:
+def _unpack_value(ftype: str, data: bytes, offset: int, endian: str = "big") -> Any:
     """从 data 的 offset 处读出一个标量值。"""
     size = FIELD_SIZES.get(ftype)
     if size is None:
@@ -22,7 +22,64 @@ def _unpack_value(ftype: str, data: bytes, offset: int) -> Any:
     chunk = data[offset : offset + size]
     if ftype == "bytes":
         return chunk
-    return int.from_bytes(chunk, "big", signed=ftype.startswith("int"))
+    return int.from_bytes(chunk, endian, signed=ftype.startswith("int"))
+
+
+def _unpack_array(f: Field, data: bytes, offset: int) -> tuple[list[Any], int]:
+    """读出定长数组的元素，并返回读完后的偏移。"""
+    element = parse_array_type(f.type)
+    assert element is not None
+    if f.count is None:
+        raise DecodeError(f"字段 {f.name!r} 是数组类型但没有声明 count")
+    width = FIELD_SIZES.get(element)
+    if width is None:
+        raise DecodeError(f"未知字段类型 {element!r}")
+    total = f.count * width
+    if offset + total > len(data):
+        remaining = len(data) - offset
+        raise DecodeError(
+            f"数据不足：偏移 {offset} 需要 {total} 字节，实际剩余 {remaining} 字节"
+        )
+    items = [
+        int.from_bytes(
+            data[offset + index * width : offset + (index + 1) * width],
+            f.endian,
+            signed=element.startswith("int"),
+        )
+        for index in range(f.count)
+    ]
+    return items, offset + total
+
+
+def _unpack_bitfield(f: Field, data: bytes, offset: int) -> tuple[dict[str, int], int]:
+    """拆开位域，返回成员取值与读完后的偏移。"""
+    members = f.bit_fields or {}
+    if not members:
+        raise DecodeError(f"字段 {f.name!r} 是位域但没有声明成员")
+    if f.bit_width is None or f.bit_width % 8 != 0:
+        raise DecodeError(f"字段 {f.name!r} 的 bit_width 必须是 8 的倍数")
+    total = sum(members.values())
+    if total != f.bit_width:
+        raise DecodeError(
+            f"字段 {f.name!r} 的成员位宽之和 {total} 与 bit_width {f.bit_width} 不一致"
+        )
+    size = f.bit_width // 8
+    if offset + size > len(data):
+        remaining = len(data) - offset
+        raise DecodeError(
+            f"数据不足：偏移 {offset} 需要 {size} 字节，实际剩余 {remaining} 字节"
+        )
+    chunk = data[offset : offset + size]
+    values: dict[str, int] = {}
+    bit_pos = 0
+    for name, width in members.items():
+        member_value = 0
+        for _ in range(width):
+            byte = chunk[bit_pos // 8]
+            member_value = (member_value << 1) | ((byte >> (7 - bit_pos % 8)) & 1)
+            bit_pos += 1
+        values[name] = member_value
+    return values, offset + size
 
 
 def decode(fields: tuple[Field, ...], data: bytes, offset: int = 0) -> dict[str, Any]:
@@ -60,10 +117,16 @@ def decode(fields: tuple[Field, ...], data: bytes, offset: int = 0) -> dict[str,
                 continue
             items: list[Any] = []
             for _ in range(count):
-                items.append(_unpack_value(f.type, data, offset))
+                items.append(_unpack_value(f.type, data, offset, f.endian))
                 offset += width
             values[f.name] = items
             continue
-        values[f.name] = _unpack_value(f.type, data, offset)
-        offset += FIELD_SIZES[f.type]
+        element = parse_array_type(f.type)
+        if element is not None:
+            values[f.name], offset = _unpack_array(f, data, offset)
+        elif f.type == "bitfield":
+            values[f.name], offset = _unpack_bitfield(f, data, offset)
+        else:
+            values[f.name] = _unpack_value(f.type, data, offset, f.endian)
+            offset += FIELD_SIZES[f.type]
     return values
