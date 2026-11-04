@@ -331,6 +331,55 @@ def test_mutate_command_writes_full_tcp_session(tmp_path):
     assert fin_client[0].ack == data_server[0].seq + len(bytes(data_server[0].payload))
 
 
+def test_validate_accepts_protocol_option(tmp_path):
+    """validate 按 --protocol 取操作目录。"""
+    scenario = tmp_path / "s.yaml"
+    scenario.write_text(
+        "name: demo\ntransport:\n  kind: tcp\noperations:\n"
+        "  - op: modbus.read_holding_registers\n    params: {quantity: 3}\n",
+        encoding="utf-8",
+    )
+    result = runner.invoke(app, ["validate", str(scenario), "--protocol", "modbus"])
+    assert result.exit_code == 0, result.output
+
+
+def test_validate_rejects_unknown_protocol(tmp_path):
+    scenario = tmp_path / "s.yaml"
+    scenario.write_text("name: demo\noperations: []\n", encoding="utf-8")
+    result = runner.invoke(app, ["validate", str(scenario), "--protocol", "nope"])
+    assert result.exit_code != 0
+
+
+def test_ops_show_accepts_protocol_option():
+    result = runner.invoke(app, ["ops", "show", "modbus.read_holding_registers", "--protocol", "modbus"])
+    assert result.exit_code == 0, result.output
+    assert "读保持寄存器" in result.stdout
+
+
+def test_generate_uses_the_protocol_adapter(tmp_path, monkeypatch):
+    """generate 的适配器来自注册表，不是直接 import Modbus 的。"""
+    from icsgen.generator import build_dataset
+
+    calls = []
+    original = build_dataset
+
+    def spy(scenario, adapter, root, name=None, on_progress=None):
+        calls.append(adapter.name)
+        return original(scenario, adapter, root, name=name, on_progress=on_progress)
+
+    monkeypatch.setattr("icsgen.cli.build_dataset", spy)
+    scenario = tmp_path / "s.yaml"
+    scenario.write_text(
+        "name: demo\ntransport:\n  kind: tcp\noperations:\n"
+        "  - op: modbus.read_holding_registers\n    params: {quantity: 3}\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "ds"
+    result = runner.invoke(app, ["generate", str(scenario), "-o", str(out), "--protocol", "modbus"])
+    assert result.exit_code == 0, result.output
+    assert calls == ["modbus"]
+
+
 def test_web_command_is_registered():
     result = CliRunner().invoke(app, ["web", "--help"])
     assert result.exit_code == 0

@@ -15,8 +15,7 @@ import typer
 from .emit.dataset import Artifact, DatasetBuilder, frame_roles, session_key
 from .generator import build_dataset
 from .mutate.engine import mutate_frames
-from .protocols.modbus.adapter import load_modbus_adapter
-from .protocols.registry import get_catalog, get_whitelist
+from .protocols.registry import get_adapter, get_catalog, get_whitelist
 from .spec.catalog import Catalog
 from .spec.loader import ScenarioError, load_scenario
 from .transport.link import encapsulate
@@ -64,9 +63,12 @@ def ops_list(
 
 
 @ops_app.command("show")
-def ops_show(name: str = typer.Argument(..., help="操作名")) -> None:
+def ops_show(
+    name: str = typer.Argument(..., help="操作名"),
+    protocol: str = typer.Option("modbus", "--protocol", help="协议名"),
+) -> None:
     """显示单个操作类型的详情。"""
-    catalog = _catalog_for("modbus")
+    catalog = _catalog_for(protocol)
     entry = catalog.get(name)
     typer.echo(f"名称: {entry.name}")
     typer.echo(f"说明: {entry.summary}")
@@ -80,9 +82,12 @@ def ops_show(name: str = typer.Argument(..., help="操作名")) -> None:
 
 
 @app.command("validate")
-def validate(scenario: Path = typer.Argument(..., help="场景 YAML 路径")) -> None:
+def validate(
+    scenario: Path = typer.Argument(..., help="场景 YAML 路径"),
+    protocol: str = typer.Option("modbus", "--protocol", help="协议名"),
+) -> None:
     """校验场景文件。"""
-    catalog = _catalog_for("modbus")
+    catalog = _catalog_for(protocol)
     try:
         loaded = load_scenario(scenario, catalog)
     except ScenarioError as exc:
@@ -95,9 +100,10 @@ def validate(scenario: Path = typer.Argument(..., help="场景 YAML 路径")) ->
 def generate(
     scenario: Path = typer.Argument(..., help="场景 YAML 路径"),
     output: Path = typer.Option(..., "-o", "--output", help="数据集输出目录"),
+    protocol: str = typer.Option("modbus", "--protocol", help="协议名"),
 ) -> None:
     """按场景生成分层数据集。"""
-    catalog = _catalog_for("modbus")
+    catalog = _catalog_for(protocol)
     try:
         loaded = load_scenario(scenario, catalog)
     except ScenarioError as exc:
@@ -111,7 +117,7 @@ def generate(
     except (TypeError, ValueError) as exc:
         typer.echo(f"传输配置不合法: {exc}", err=True)
         raise typer.Exit(code=1)
-    adapter = load_modbus_adapter()
+    adapter = get_adapter(protocol)
     # 构建阶段不再兜 ValueError：那里面剩下的都是框架自己的不变式
     # （帧数对不上、会话前导包重复插入之类），是 bug，不该伪装成场景错误。
     root = build_dataset(loaded, adapter, output, name=loaded.name)
