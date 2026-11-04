@@ -11,12 +11,19 @@ pymodbus 3.16 的服务端是 asyncio 原生的：构造服务端需要一个正
 from __future__ import annotations
 
 import asyncio
+import os
+import pty
+import select
 import threading
 import time
+import tty
 
 from pymodbus.client import ModbusTcpClient
 from pymodbus.server import ModbusTcpServer
 from pymodbus.simulator import DataType, SimData, SimDevice
+
+from ..protocols.modbus.framing import build_rtu, parse_rtu
+from .base import PlcServer
 
 #: 模拟寄存器区的初始值
 INITIAL_REGISTER_VALUE = 0
@@ -167,11 +174,178 @@ class ModbusPlcServer:
             time.sleep(0.2)
 
 
-def run_modbus_server(transport: str, host: str, port: int, role: str) -> None:
-    """阻塞运行 Modbus 服务端，直到进程被中断。"""
+#: RTU 请求帧的固定长度：地址 1 + 功能码 1 + 数据 4 + CRC 2
+_FIXED_REQUEST_LENGTH = 8
+
+#: 需要读字节计数才能定长的功能码
+_VARIABLE_REQUEST_FUNCTIONS = (15, 16)
+
+#: 读写循环的轮询间隔（秒）—— 停止信号最多延迟这么久
+_POLL_INTERVAL = 0.2
+
+
+def _request_length(buffer: bytes) -> int | None:
+    """从累积的字节里判断当前 RTU 请求帧的长度。
+
+    还不够判断时返回 None。带字节计数的功能码要读到第 6 个字节才知道
+    总长。长度含帧尾的 2 字节 CRC —— `parse_rtu` 要校验它。
+    """
+    if len(buffer) < 2:
+        return None
+    function = buffer[1]
+    if function in _VARIABLE_REQUEST_FUNCTIONS:
+        if len(buffer) < 7:
+            return None
+        return 9 + buffer[6]
+    return _FIXED_REQUEST_LENGTH
+
+
+def _response_pdu(function: int, request_pdu: bytes) -> bytes:
+    """按功能码构造应答 PDU。"""
+    if function in (1, 2, 3, 4):
+        # 读命令：字节计数 + 数据。请求里的数量决定数据长度。
+        # PDU 是「功能码 + 数据」，数量在 PDU 的第 3-4 字节。
+        quantity = int.from_bytes(request_pdu[3:5], "big") if len(request_pdu) >= 5 else 1
+        if function in (1, 2):
+            byte_count = (quantity + 7) // 8
+        else:
+            byte_count = quantity * 2
+        return bytes([function, byte_count]) + bytes(byte_count)
+    if function in (5, 6, 8, 0x2B):
+        # 写命令与诊断：原样回显整个 PDU
+        return bytes([function]) + request_pdu[1:]
+    if function in (15, 16):
+        # 写多个寄存器：回显起始地址与寄存器数
+        return bytes([function]) + request_pdu[1:5]
+    # 未知功能码：非法功能码异常
+    return bytes([function | 0x80, 0x01])
+
+
+class ModbusSerialServer:
+    """经伪终端（pty）承载 RTU 帧的 Modbus 服务端。
+
+    pty 造出一对伪终端：服务端读写 master 端，外部程序打开 slave 端的
+    设备路径就能像用真实串口一样收发 RTU 帧 —— 这让「真实串口时序」
+    这类要求有地方落脚。
+    """
+
+    def __init__(self, role: str = "plc", unit_id: int = 1, device: str | None = None) -> None:
+        if role != "plc":
+            raise ValueError(
+                f"串口服务端只实现 plc 角色（被动应答），不支持 {role!r}；"
+                "client 角色请用 TCP 服务端"
+            )
+        self.role = role
+        self.unit_id = unit_id
+        self._device = device
+        self._master_fd: int | None = None
+        self._slave_fd: int | None = None
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+
+    @property
+    def device_path(self) -> str:
+        """设备路径。指定了外部设备就用它，否则用 pty 的 slave 端。"""
+        if self._device is not None:
+            return self._device
+        if self._slave_fd is None:
+            raise RuntimeError("串口服务端尚未启动")
+        return os.ttyname(self._slave_fd)
+
+    @property
+    def address(self) -> str:
+        """服务地址。"""
+        return f"serial://{self.device_path}"
+
+    def start(self) -> None:
+        """启动服务。"""
+        if self._device is None:
+            self._master_fd, self._slave_fd = pty.openpty()
+            self._make_raw()
+        else:
+            self._master_fd = os.open(self._device, os.O_RDWR | os.O_NOCTTY)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _make_raw(self) -> None:
+        """把伪终端调成原始模式。
+
+        默认的行规程会做三件不该做的事：回显（master 写出去的内容又送回
+        master 的读队列，服务端会把自己刚写的应答当成请求）、规范模式
+        （按行缓冲）、以及把 0x03 当成中断字符（应答里出现 0x03 时，
+        整个输入队列会被冲掉）。原始模式下伪终端才和真实串口一致。
+        """
+        assert self._slave_fd is not None
+        tty.setraw(self._slave_fd)
+
+    def stop(self) -> None:
+        """停止服务。"""
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=STARTUP_TIMEOUT)
+            self._thread = None
+        for fd in (self._master_fd, self._slave_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._master_fd = None
+        self._slave_fd = None
+
+    def _serve(self) -> None:
+        """读写循环：累积字节、切出完整帧、应答。"""
+        assert self._master_fd is not None
+        buffer = bytearray()
+        while not self._stop_event.is_set():
+            try:
+                ready, _, _ = select.select([self._master_fd], [], [], _POLL_INTERVAL)
+            except (OSError, ValueError):
+                return
+            if not ready:
+                continue
+            try:
+                chunk = os.read(self._master_fd, 512)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buffer.extend(chunk)
+            while True:
+                length = _request_length(buffer)
+                if length is None or len(buffer) < length:
+                    break
+                frame = bytes(buffer[:length])
+                del buffer[:length]
+                self._handle(frame)
+
+    def _handle(self, frame: bytes) -> None:
+        """处理一帧 RTU 请求并写回应答。"""
+        try:
+            parsed = parse_rtu(frame)
+        except ValueError:
+            return
+        if parsed["unit_id"] != self.unit_id:
+            return
+        pdu = parsed["pdu"]
+        if not pdu:
+            return
+        response_pdu = _response_pdu(pdu[0], pdu)
+        os.write(self._master_fd, build_rtu(self.unit_id, response_pdu))
+
+
+def create_modbus_server(transport: str, host: str, port: int, role: str) -> PlcServer:
+    """按传输类型造出对应的服务端。"""
     if transport not in {"tcp", "serial"}:
         raise ValueError(f"不支持的传输类型 {transport!r}")
-    server = ModbusPlcServer(host=host, port=port, role=role)
+    if transport == "serial":
+        return ModbusSerialServer(role=role)
+    return ModbusPlcServer(host=host, port=port, role=role)
+
+
+def run_modbus_server(transport: str, host: str, port: int, role: str) -> None:
+    """阻塞运行 Modbus 服务端，直到进程被中断。"""
+    server = create_modbus_server(transport, host, port, role)
     server.start()
     try:
         while True:

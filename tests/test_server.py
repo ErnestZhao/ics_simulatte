@@ -1,5 +1,9 @@
 """PLC 服务端模拟。"""
 
+import os
+import select
+import time
+
 import pytest
 from pymodbus.client import ModbusTcpClient
 
@@ -32,3 +36,270 @@ def test_plc_server_answers_read_request():
 def test_plc_server_address_is_reported():
     server = ModbusPlcServer(host="127.0.0.1", port=15021, role="plc")
     assert "15021" in server.address
+
+
+def _read_exactly(fd: int, count: int, timeout: float = 2.0) -> bytes:
+    """在 fd 上等到凑够 count 字节再返回。
+
+    用 select 而不是阻塞读：没有应答时要能如期返回空，而不是把测试挂死。
+    """
+    deadline = time.monotonic() + timeout
+    chunks = b""
+    while len(chunks) < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            break
+        chunk = os.read(fd, count - len(chunks))
+        if not chunk:
+            break
+        chunks += chunk
+    return chunks
+
+
+def _expect_no_response(fd: int, timeout: float = 1.0) -> None:
+    """断言一段时间内没有应答。"""
+    ready, _, _ = select.select([fd], [], [], timeout)
+    assert not ready, "服务端不该应答这一帧"
+
+
+def _open_device(device_path: str) -> int:
+    """打开伪终端设备路径。
+
+    要按读写打开：应答是服务端写过来的，只读或只写都读不到。
+    """
+    return os.open(device_path, os.O_RDWR | os.O_NOCTTY)
+
+
+def _rtu_frame(body: bytes) -> bytes:
+    """给 RTU 帧体补上 CRC。"""
+    from icsgen.protocols.modbus.crc import crc16
+
+    return body + crc16(body).to_bytes(2, "little")
+
+
+def test_serial_server_creates_a_pty_device():
+    """串口服务端造出一个可打开的伪终端设备路径。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc")
+    try:
+        server.start()
+        assert server.device_path
+        assert os.path.exists(server.device_path)
+    finally:
+        server.stop()
+
+
+def test_serial_server_address_names_the_device():
+    """服务地址形如 serial://<设备路径>。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc")
+    try:
+        server.start()
+        assert server.address == f"serial://{server.device_path}"
+    finally:
+        server.stop()
+
+
+def test_serial_server_answers_a_read_request():
+    """经伪终端注入一帧 RTU 请求，服务端在同一路径上应答。"""
+    from icsgen.protocols.modbus.framing import parse_rtu
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        body = bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08])   # 读保持寄存器，数量 8
+        request = _rtu_frame(body)
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, request)
+            response = _read_exactly(fd, 21)                 # 地址1 + 功能码1 + 计数1 + 数据16 + CRC2
+        finally:
+            os.close(fd)
+        assert len(response) == 21, response
+        assert response[0] == 0x01      # 从站地址
+        assert response[1] == 0x03      # 功能码
+        assert response[2] == 0x10      # 字节计数：8 个寄存器 = 16 字节
+        # 整帧要过 CRC 校验 —— 逐字节对上了才说明应答是完整的 RTU 帧
+        assert parse_rtu(response)["pdu"][0] == 0x03
+    finally:
+        server.stop()
+
+
+def test_serial_server_rejects_unknown_function_code():
+    """未知功能码回异常响应（功能码 | 0x80 + 0x01）。"""
+    from icsgen.protocols.modbus.framing import parse_rtu
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        body = bytes([0x01, 0x63, 0x00, 0x00, 0x00, 0x01])
+        request = _rtu_frame(body)
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, request)
+            response = _read_exactly(fd, 5)                  # 地址1 + 功能码1 + 异常码1 + CRC2
+        finally:
+            os.close(fd)
+        assert len(response) == 5, response
+        assert response[1] == 0x63 | 0x80
+        assert response[2] == 0x01
+        assert parse_rtu(response)["pdu"][0] == 0x63 | 0x80
+    finally:
+        server.stop()
+
+
+def test_serial_server_answers_a_variable_length_write():
+    """写多个寄存器（功能码 16）的请求长度由字节计数决定。"""
+    from icsgen.protocols.modbus.framing import parse_rtu
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        # 地址1 + 功能码1 + 起始地址2 + 寄存器数2 + 字节计数1 + 数据2 + CRC2
+        body = bytes([0x01, 0x10, 0x00, 0x00, 0x00, 0x01, 0x02, 0x12, 0x34])
+        request = _rtu_frame(body)
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, request)
+            response = _read_exactly(fd, 8)                  # 地址1 + 功能码1 + 起始2 + 数量2 + CRC2
+        finally:
+            os.close(fd)
+        assert len(response) == 8, response
+        assert response[1] == 0x10
+        # 写命令回显起始地址与寄存器数
+        assert response[2:6] == bytes([0x00, 0x00, 0x00, 0x01])
+        assert parse_rtu(response)["pdu"][0] == 0x10
+    finally:
+        server.stop()
+
+
+def test_serial_server_echoes_a_single_register_write():
+    """写单个寄存器（功能码 6）的应答原样回显请求。"""
+    from icsgen.protocols.modbus.framing import parse_rtu
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        # 地址1 + 功能码1 + 寄存器号2 + 寄存器值2 + CRC2
+        body = bytes([0x01, 0x06, 0x00, 0x05, 0x12, 0x34])
+        request = _rtu_frame(body)
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, request)
+            response = _read_exactly(fd, 8)                  # 地址1 + 回显的 PDU5 + CRC2
+        finally:
+            os.close(fd)
+        assert len(response) == 8, response
+        assert response[1] == 0x06
+        # 寄存器号与寄存器值原样回来
+        assert response[2:6] == bytes([0x00, 0x05, 0x12, 0x34])
+        assert parse_rtu(response)["pdu"][0] == 0x06
+    finally:
+        server.stop()
+
+
+def test_serial_server_ignores_a_frame_for_another_unit():
+    """地址不匹配的请求不应答。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        body = bytes([0x02, 0x03, 0x00, 0x00, 0x00, 0x08])   # 从站地址是 2
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, _rtu_frame(body))
+            _expect_no_response(fd)
+        finally:
+            os.close(fd)
+    finally:
+        server.stop()
+
+
+def test_serial_server_ignores_a_frame_with_a_bad_crc():
+    """CRC 不对的帧不应答 —— 坏帧不是请求。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        body = bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08])
+        request = body + b"\x00\x00"                          # 故意写错的 CRC
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, request)
+            _expect_no_response(fd)
+        finally:
+            os.close(fd)
+    finally:
+        server.stop()
+
+
+def test_serial_server_uses_an_external_device():
+    """指定了外部设备时用它，不自己造 pty。"""
+    import pty
+    import tty
+
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        # 外部设备也要原始模式 —— 否则回显与行缓冲会毁掉帧
+        tty.setraw(slave_fd)
+        device_path = os.ttyname(slave_fd)
+        server = ModbusSerialServer(role="plc", unit_id=1, device=device_path)
+        try:
+            server.start()
+            assert server.device_path == device_path
+            assert server.address == f"serial://{device_path}"
+            body = bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08])
+            os.write(master_fd, _rtu_frame(body))
+            response = _read_exactly(master_fd, 21)
+        finally:
+            server.stop()
+        assert len(response) == 21, response
+        assert response[1] == 0x03
+    finally:
+        os.close(master_fd)
+        os.close(slave_fd)
+
+
+def test_serial_server_rejects_the_client_role():
+    """串口服务端只实现 plc 角色 —— 不能静默按 plc 跑。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    with pytest.raises(ValueError, match="plc"):
+        ModbusSerialServer(role="client")
+
+
+def test_serial_transport_creates_a_serial_server():
+    """serve --transport serial 要起串口服务端，不是 TCP 服务端。"""
+    from icsgen.server.modbus_server import ModbusSerialServer, create_modbus_server
+
+    server = create_modbus_server("serial", "127.0.0.1", 15022, "plc")
+    assert isinstance(server, ModbusSerialServer)
+
+
+def test_tcp_transport_creates_a_tcp_server():
+    """serve --transport tcp 仍然起 TCP 服务端。"""
+    from icsgen.server.modbus_server import ModbusPlcServer, create_modbus_server
+
+    server = create_modbus_server("tcp", "127.0.0.1", 15023, "plc")
+    assert isinstance(server, ModbusPlcServer)
+
+
+def test_unsupported_transport_is_rejected():
+    """不认识的传输类型要报错，不是默默起一个 TCP 服务端。"""
+    from icsgen.server.modbus_server import create_modbus_server
+
+    with pytest.raises(ValueError, match="传输类型"):
+        create_modbus_server("carrier-pigeon", "127.0.0.1", 15024, "plc")
