@@ -303,3 +303,165 @@ def test_unsupported_transport_is_rejected():
 
     with pytest.raises(ValueError, match="传输类型"):
         create_modbus_server("carrier-pigeon", "127.0.0.1", 15024, "plc")
+
+
+def test_serial_server_rejects_an_out_of_range_quantity():
+    """数量越界要回异常响应，不能把服务端线程炸了。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        body = bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0xC8])   # 读 200 个寄存器，超上限 125
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, _rtu_frame(body))
+            response = _read_exactly(fd, 5)                  # 地址1 + 功能码1 + 异常码1 + CRC2
+            assert len(response) == 5, response
+            assert response[1] == 0x03 | 0x80                # 异常响应
+            assert response[2] == 0x03                       # 非法数据值
+            # 服务端还活着：下一帧正常请求照样有应答
+            os.write(fd, _rtu_frame(bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08])))
+            follow = _read_exactly(fd, 21)
+        finally:
+            os.close(fd)
+        assert len(follow) == 21, follow
+        assert follow[1] == 0x03
+    finally:
+        server.stop()
+
+
+def test_serial_server_answers_a_device_identification_request():
+    """FC0x2B 请求要能应答，且不能把后面的帧切错。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        # 本项目布局：地址1 + 功能码1 + MEI1 + 读码1 + 对象标识1 + CRC2 = 7 字节
+        identification = _rtu_frame(bytes([0x01, 0x2B, 0x0E, 0x01, 0x00]))
+        following = _rtu_frame(bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08]))
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, identification + following)          # 两帧连在一起写
+            response = _read_exactly(fd, 7 + 21)
+        finally:
+            os.close(fd)
+        assert len(response) == 28, response
+        assert response[1] == 0x2B                          # 第一帧：读设备标识的应答
+        assert response[7 + 1] == 0x03                      # 第二帧：读保持寄存器的应答
+    finally:
+        server.stop()
+
+
+def test_serial_server_answers_a_spec_shaped_device_identification_request():
+    """对象标识两字节的 FC0x2B 请求也要能应答 —— 长度表与规范不一致时靠 CRC 兜底。"""
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        # 地址1 + 功能码1 + MEI1 + 读码1 + 对象标识2 + CRC2 = 8 字节
+        body = bytes([0x01, 0x2B, 0x0E, 0x01, 0x00, 0x00])
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, _rtu_frame(body))
+            response = _read_exactly(fd, 8)
+        finally:
+            os.close(fd)
+        assert len(response) == 8, response
+        assert response[1] == 0x2B
+    finally:
+        server.stop()
+
+
+def test_serial_server_address_is_readable_before_start():
+    """没启动时 address 也不能抛异常 —— isinstance 会去读它。"""
+    from icsgen.server.base import PlcServer
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    server = ModbusSerialServer(role="plc")
+    assert server.address == "serial://未启动"
+    assert isinstance(server, PlcServer)
+
+
+def test_run_modbus_server_reports_the_address_when_ready():
+    """服务起来之后要把地址交出去 —— 串口设备路径只有服务端知道。"""
+    import threading
+
+    from icsgen.server.modbus_server import run_modbus_server
+
+    stop = threading.Event()
+    seen = []
+
+    def on_ready(server):
+        seen.append(server.address)
+        stop.set()
+
+    # 兜底：就算 on_ready 没被调用，也要在超时后停下 —— 测试不能挂死
+    timer = threading.Timer(5.0, stop.set)
+    timer.daemon = True
+    timer.start()
+    try:
+        run_modbus_server("serial", "127.0.0.1", 0, "plc", on_ready=on_ready, stop_event=stop)
+    finally:
+        timer.cancel()
+
+    assert seen and seen[0].startswith("serial:///"), seen
+
+
+def test_serial_server_survives_a_frame_that_cannot_be_handled(monkeypatch):
+    """一帧处理失败不许打死服务循环 —— 后面还得能应答。"""
+    import icsgen.server.modbus_server as module
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    original = module._response_pdu
+
+    def boom(function, request_pdu):
+        raise RuntimeError("这一帧处理不了")
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        body = bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08])
+        fd = _open_device(server.device_path)
+        try:
+            monkeypatch.setattr(module, "_response_pdu", boom)
+            os.write(fd, _rtu_frame(body))
+            _expect_no_response(fd)
+            # 处理函数恢复正常后，同一个服务端要能接着应答
+            monkeypatch.setattr(module, "_response_pdu", original)
+            os.write(fd, _rtu_frame(body))
+            response = _read_exactly(fd, 21)
+        finally:
+            os.close(fd)
+        assert len(response) == 21, response
+        assert response[1] == 0x03
+    finally:
+        server.stop()
+
+
+def test_serial_server_resyncs_after_a_run_of_garbage():
+    """一串没有边界的垃圾字节之后要能重新对齐 —— 不能永远错位。"""
+    from icsgen.protocols.modbus.framing import rtu_frame_length
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    garbage = bytes((i * 31 + 11) % 256 for i in range(512))
+    # 前提：这串字节里没有任何一处是 CRC 正确的帧边界
+    assert rtu_frame_length(garbage) is None
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, garbage)
+            time.sleep(0.3)                                    # 等服务端把缓冲丢掉
+            os.write(fd, _rtu_frame(bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08])))
+            response = _read_exactly(fd, 21)
+        finally:
+            os.close(fd)
+        assert len(response) == 21, response
+        assert response[1] == 0x03
+    finally:
+        server.stop()

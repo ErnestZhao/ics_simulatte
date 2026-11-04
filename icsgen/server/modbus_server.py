@@ -11,19 +11,23 @@ pymodbus 3.16 的服务端是 asyncio 原生的：构造服务端需要一个正
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import pty
 import select
 import threading
 import time
 import tty
+from collections.abc import Callable
 
 from pymodbus.client import ModbusTcpClient
 from pymodbus.server import ModbusTcpServer
 from pymodbus.simulator import DataType, SimData, SimDevice
 
-from ..protocols.modbus.framing import build_rtu, parse_rtu
+from ..protocols.modbus.framing import MAX_RTU_FRAME_LENGTH, build_rtu, parse_rtu, rtu_frame_length
 from .base import PlcServer
+
+logger = logging.getLogger(__name__)
 
 #: 模拟寄存器区的初始值
 INITIAL_REGISTER_VALUE = 0
@@ -174,30 +178,11 @@ class ModbusPlcServer:
             time.sleep(0.2)
 
 
-#: RTU 请求帧的固定长度：地址 1 + 功能码 1 + 数据 4 + CRC 2
-_FIXED_REQUEST_LENGTH = 8
-
-#: 需要读字节计数才能定长的功能码
-_VARIABLE_REQUEST_FUNCTIONS = (15, 16)
+#: 各读功能码允许的最大数量（Modbus 规范）
+_MAX_QUANTITY = {1: 2000, 2: 2000, 3: 125, 4: 125}
 
 #: 读写循环的轮询间隔（秒）—— 停止信号最多延迟这么久
 _POLL_INTERVAL = 0.2
-
-
-def _request_length(buffer: bytes) -> int | None:
-    """从累积的字节里判断当前 RTU 请求帧的长度。
-
-    还不够判断时返回 None。带字节计数的功能码要读到第 6 个字节才知道
-    总长。长度含帧尾的 2 字节 CRC —— `parse_rtu` 要校验它。
-    """
-    if len(buffer) < 2:
-        return None
-    function = buffer[1]
-    if function in _VARIABLE_REQUEST_FUNCTIONS:
-        if len(buffer) < 7:
-            return None
-        return 9 + buffer[6]
-    return _FIXED_REQUEST_LENGTH
 
 
 def _response_pdu(function: int, request_pdu: bytes) -> bytes:
@@ -205,7 +190,11 @@ def _response_pdu(function: int, request_pdu: bytes) -> bytes:
     if function in (1, 2, 3, 4):
         # 读命令：字节计数 + 数据。请求里的数量决定数据长度。
         # PDU 是「功能码 + 数据」，数量在 PDU 的第 3-4 字节。
-        quantity = int.from_bytes(request_pdu[3:5], "big") if len(request_pdu) >= 5 else 1
+        quantity = int.from_bytes(request_pdu[3:5], "big")
+        if quantity < 1 or quantity > _MAX_QUANTITY[function]:
+            # 越界的数量是非法数据值（异常码 0x03）——
+            # 回异常响应，别拿它去构造越界的 bytes 把服务线程炸了。
+            return bytes([function | 0x80, 0x03])
         if function in (1, 2):
             byte_count = (quantity + 7) // 8
         else:
@@ -254,7 +243,13 @@ class ModbusSerialServer:
 
     @property
     def address(self) -> str:
-        """服务地址。"""
+        """服务地址。
+
+        设备路径是启动后才有的，没启动时给个占位 —— 这个属性不能抛异常，
+        否则 `isinstance(server, PlcServer)` 会在启动前炸掉。
+        """
+        if self._device is None and self._slave_fd is None:
+            return "serial://未启动"
         return f"serial://{self.device_path}"
 
     def start(self) -> None:
@@ -312,12 +307,23 @@ class ModbusSerialServer:
                 return
             buffer.extend(chunk)
             while True:
-                length = _request_length(buffer)
+                length = rtu_frame_length(buffer)
                 if length is None or len(buffer) < length:
                     break
                 frame = bytes(buffer[:length])
                 del buffer[:length]
-                self._handle(frame)
+                try:
+                    self._handle(frame)
+                except Exception as exc:
+                    # 一帧坏输入不该打死整个服务循环
+                    logger.warning("处理 RTU 帧失败：%s", exc)
+            if len(buffer) > MAX_RTU_FRAME_LENGTH:
+                # 一帧最多 256 字节；再长就是垃圾（坏帧后面跟了别的帧），
+                # 丢掉重新对齐，别让一行流永远错位。
+                logger.warning(
+                    "RTU 缓冲超过 %d 字节，丢弃以重新对齐", MAX_RTU_FRAME_LENGTH
+                )
+                buffer.clear()
 
     def _handle(self, frame: bytes) -> None:
         """处理一帧 RTU 请求并写回应答。"""
@@ -343,13 +349,27 @@ def create_modbus_server(transport: str, host: str, port: int, role: str) -> Plc
     return ModbusPlcServer(host=host, port=port, role=role)
 
 
-def run_modbus_server(transport: str, host: str, port: int, role: str) -> None:
-    """阻塞运行 Modbus 服务端，直到进程被中断。"""
+def run_modbus_server(
+    transport: str,
+    host: str,
+    port: int,
+    role: str,
+    on_ready: Callable[[PlcServer], None] | None = None,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """阻塞运行 Modbus 服务端，直到进程被中断。
+
+    on_ready 在服务起来之后被调用一次 —— 串口服务端的设备路径是启动后
+    才有的，用户得从这儿拿到它。
+    stop_event 给了之后，服务在它被置位时停下。
+    """
     server = create_modbus_server(transport, host, port, role)
     server.start()
+    if on_ready is not None:
+        on_ready(server)
     try:
-        while True:
-            time.sleep(0.5)
+        while stop_event is None or not stop_event.is_set():
+            time.sleep(0.05)
     except KeyboardInterrupt:
         pass
     finally:

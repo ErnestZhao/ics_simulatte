@@ -96,3 +96,81 @@ def test_parse_rtu_rejects_bad_crc():
 def test_build_exception_pdu():
     """异常响应：功能码置最高位 + 异常码。"""
     assert build_exception_pdu(0x03, 0x02) == b"\x83\x02"
+
+
+def _catalog_request_frames():
+    """逐个操作构建 RTU 请求帧。"""
+    from icsgen.protocols.base import BuildContext
+    from icsgen.protocols.modbus.adapter import load_modbus_adapter
+    from icsgen.spec.model import Operation, Variant
+
+    adapter = load_modbus_adapter()
+    ctx = BuildContext(transaction_id=0, unit_id=1, transport="rtu", seed=0)
+    for name in sorted(adapter.operations):
+        frame = adapter.build(Operation(op=name, variant=Variant.NORMAL), ctx)
+        yield name, frame.payload
+
+
+def test_rtu_frame_length_hint_matches_every_catalog_operation():
+    """长度表要与本项目自己的布局一致。
+
+    长度表与布局对不上，服务端就会把帧切错 —— 整条流失步。
+    """
+    from icsgen.protocols.modbus.framing import rtu_frame_length_hint
+
+    for name, payload in _catalog_request_frames():
+        assert rtu_frame_length_hint(payload[1], payload) == len(payload), name
+
+
+def test_rtu_frame_length_matches_every_catalog_operation():
+    """本项目每一个操作的请求帧都要能切出正确的长度。"""
+    from icsgen.protocols.modbus.framing import rtu_frame_length
+
+    for name, payload in _catalog_request_frames():
+        assert rtu_frame_length(payload) == len(payload), name
+
+
+def test_rtu_frame_length_needs_more_data():
+    """不够 4 字节（地址 + 功能码 + CRC）时定不下来。"""
+    from icsgen.protocols.modbus.framing import rtu_frame_length
+
+    assert rtu_frame_length(b"") is None
+    assert rtu_frame_length(b"\x01\x03\x00") is None
+
+
+def test_rtu_frame_length_scans_an_unknown_function_code():
+    """功能码不在表里时按 CRC 扫描找边界。"""
+    from icsgen.protocols.modbus.framing import build_rtu, rtu_frame_length
+
+    frame = build_rtu(1, bytes([0x99, 0x11, 0x22]))
+    assert rtu_frame_length(frame) == len(frame)
+
+
+def test_rtu_frame_length_falls_back_to_the_crc_scan():
+    """长度表与对端排布不一致时靠 CRC 扫描救回来。
+
+    表里 FC0x2B 是 7 字节（本项目布局），规范里的读设备标识请求是 8 字节。
+    """
+    from icsgen.protocols.modbus.framing import build_rtu, rtu_frame_length
+
+    frame = build_rtu(1, bytes([0x2B, 0x0E, 0x01, 0x00, 0x00]))
+    assert len(frame) == 8
+    assert rtu_frame_length(frame) == 8
+
+
+def test_rtu_frame_length_stops_at_the_first_frame():
+    """两帧连在一起时只取第一帧的长度。"""
+    from icsgen.protocols.modbus.framing import build_rtu, rtu_frame_length
+
+    first = build_rtu(1, bytes([0x03, 0x00, 0x00, 0x00, 0x08]))
+    second = build_rtu(1, bytes([0x06, 0x00, 0x05, 0x12, 0x34]))
+    assert rtu_frame_length(first + second) == len(first)
+
+
+def test_rtu_frame_length_keeps_a_corrupted_frame_from_poisoning_the_stream():
+    """CRC 不对的帧也要按已知长度吃掉 —— 坏帧不能把整条流拖住。"""
+    from icsgen.protocols.modbus.framing import build_rtu, rtu_frame_length
+
+    frame = bytearray(build_rtu(1, bytes([0x03, 0x00, 0x00, 0x00, 0x08])))
+    frame[-1] ^= 0xFF
+    assert rtu_frame_length(bytes(frame)) == len(frame)

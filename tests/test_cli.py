@@ -486,3 +486,28 @@ def test_web_command_defaults_to_default_root(monkeypatch):
     result = CliRunner().invoke(app, ["web", "--port", "0"])
     assert result.exit_code == 0, result.output
     assert calls[0].config.app.state.store.root == default_root()
+
+
+def test_serve_command_prints_the_server_address(monkeypatch):
+    """serve 要把服务地址打出来 —— 串口设备路径只有服务端自己知道。"""
+
+    class FakeServer:
+        address = "serial:///dev/pts/7"
+
+    def fake_run(transport, host, port, role, on_ready=None):
+        assert transport == "serial"
+        assert on_ready is not None
+        on_ready(FakeServer())
+
+    monkeypatch.setattr("icsgen.server.modbus_server.run_modbus_server", fake_run)
+    result = runner.invoke(app, ["serve", "--transport", "serial"])
+    assert result.exit_code == 0, result.output
+    assert "serial:///dev/pts/7" in result.stdout
+
+
+def test_serve_rejects_a_client_role_on_serial():
+    """串口只实现 plc 角色 —— 错误要友好，不能是一屏 traceback。"""
+    result = runner.invoke(app, ["serve", "--transport", "serial", "--role", "client"])
+    assert result.exit_code == 2, result.output
+    assert "plc" in result.output
+    assert "Traceback" not in result.output

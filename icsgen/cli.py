@@ -255,7 +255,16 @@ def serve(
     """启动 PLC 服务端模拟。"""
     from .server.modbus_server import run_modbus_server
 
-    run_modbus_server(transport=transport, host=host, port=port, role=role)
+    def show_address(server) -> None:
+        # 串口服务端的设备路径是启动后才有的，不打出来用户没法用
+        typer.echo(f"服务地址: {server.address}")
+
+    try:
+        run_modbus_server(
+            transport=transport, host=host, port=port, role=role, on_ready=show_address
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command("web")
