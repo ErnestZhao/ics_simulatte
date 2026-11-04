@@ -442,12 +442,16 @@ def test_serial_server_survives_a_frame_that_cannot_be_handled(monkeypatch):
 
 
 def test_serial_server_resyncs_after_a_run_of_garbage():
-    """一串没有边界的垃圾字节之后要能重新对齐 —— 不能永远错位。"""
+    """512 字节噪声之后的那一帧照样要应答 —— 不能永远错位。
+
+    噪声先到（单独一笔）→ 服务端把缓冲裁到一帧长重新对齐；
+    帧后到 → 滑动在噪声里找到它的起点。
+    """
     from icsgen.protocols.modbus.framing import rtu_frame_length
     from icsgen.server.modbus_server import ModbusSerialServer
 
     garbage = bytes((i * 31 + 11) % 256 for i in range(512))
-    # 前提：这串字节里没有任何一处是 CRC 正确的帧边界
+    # 前提：这段垃圾在**开头**切不出帧边界（rtu_frame_length 只看偏移 0）
     assert rtu_frame_length(garbage) is None
 
     server = ModbusSerialServer(role="plc", unit_id=1)
@@ -590,8 +594,10 @@ def test_run_modbus_server_stops_the_server_when_on_ready_raises(monkeypatch):
     ("function", "quantity", "expect_exception"),
     [
         (0x03, 0, True),        # 数量 0 —— 非法数据值
+        (0x03, 1, False),       # 合法下界
         (0x03, 125, False),     # FC03 的上限
         (0x03, 126, True),      # 刚过上限
+        (0x01, 1, False),       # 合法下界
         (0x01, 2000, False),    # FC01 的上限
         (0x01, 2001, True),     # 刚过上限
     ],
@@ -624,3 +630,52 @@ def test_serial_server_clamps_the_read_quantity(function, quantity, expect_excep
             assert response[1] == function
     finally:
         server.stop()
+
+
+def test_serial_server_answers_a_head_frame_with_an_unknown_function_code():
+    """开头那帧的功能码不在长度表里时，它照样要应答。
+
+    开头那帧必须先判：滑动会跳过它，把它当线路噪声丢掉 ——
+    那一帧就静默无应答了，响应顺序也跟请求顺序颠倒。
+    """
+    from icsgen.server.modbus_server import ModbusSerialServer
+
+    head = _rtu_frame(bytes([0x01, 0x55, 0x11, 0x22]))   # FC 0x55 不在长度表里
+    tail = _rtu_frame(bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x08]))
+
+    server = ModbusSerialServer(role="plc", unit_id=1)
+    try:
+        server.start()
+        fd = _open_device(server.device_path)
+        try:
+            os.write(fd, head + tail)
+            response = _read_exactly(fd, 5)
+        finally:
+            os.close(fd)
+        assert len(response) == 5, response
+        assert response[1] == 0x55 | 0x80    # 非法功能码异常
+        assert response[2] == 0x01
+    finally:
+        server.stop()
+
+
+def test_run_modbus_server_stops_the_server_when_start_raises(monkeypatch):
+    """start() 自己抛异常也得把服务停掉 —— 否则 fd 会漏。"""
+    import icsgen.server.modbus_server as module
+
+    class FakeServer:
+        def __init__(self):
+            self.stopped = False
+
+        def start(self):
+            raise RuntimeError("pty 建不起来")
+
+        def stop(self):
+            self.stopped = True
+
+    fake = FakeServer()
+    monkeypatch.setattr(module, "create_modbus_server", lambda *args, **kwargs: fake)
+
+    with pytest.raises(RuntimeError, match="pty 建不起来"):
+        module.run_modbus_server("serial", "127.0.0.1", 0, "plc")
+    assert fake.stopped is True

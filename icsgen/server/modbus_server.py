@@ -375,8 +375,8 @@ def run_modbus_server(
     stop_event 给了之后，服务在它被置位时停下。
     """
     server = create_modbus_server(transport, host, port, role)
-    server.start()
     try:
+        server.start()
         if on_ready is not None:
             on_ready(server)
         while stop_event is None or not stop_event.is_set():

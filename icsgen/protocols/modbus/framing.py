@@ -162,12 +162,13 @@ def find_rtu_frame(data: bytes) -> tuple[int, int] | None:
     线路噪声顶在前面时（半截握手、截断的帧、上一帧的残渣），真正的帧起点
     在缓冲中间，只能逐字节滑动去找。
 
-    找法分两趟：
+    找法分两趟，**顺序不能反**：
 
-    1. **按长度表逐字节滑动** —— 精确。本项目支持的功能码，长度表全对时
+    1. **先判缓冲开头那一帧** —— 长度表命中就精确命中；功能码不在表里
+       （或对端按规范排布而本项目布局不同时）就按 CRC 扫描找边界。
+       开头那帧必须先判：反过来滑动会跳过它，把它当线路噪声丢掉。
+    2. **再按长度表逐字节滑动** —— 精确。本项目支持的功能码，长度表全对时
        这一趟就命中了，不用猜。
-    2. **缓冲开头那一帧按 CRC 扫描** —— 功能码不在表里、或者对端按规范排布
-       而本项目布局不同时，靠它兜底。
 
     扫描**不在每个偏移上都做**：CRC 扫描对每个偏移有约 0.4% 的误切概率，
     逐偏移扫 512 字节的垃圾，误切概率会累积到 86% —— 服务端会给垃圾回一
@@ -175,13 +176,13 @@ def find_rtu_frame(data: bytes) -> tuple[int, int] | None:
 
     找不到时返回 None —— 数据还不够，或这段字节里没有自证的帧。
     """
+    length = rtu_frame_length(data)
+    if length is not None:
+        return (0, length)
     for start in range(max(0, len(data) - 3)):
         length = _hinted_frame_length(data[start:])
         if length is not None:
             return (start, length)
-    length = rtu_frame_length(data)
-    if length is not None:
-        return (0, length)
     return None
 
 
@@ -191,6 +192,9 @@ def rtu_frame_length(data: bytes) -> int | None:
     **只认 CRC 自证的帧** —— 帧尾的 CRC16 对不上，那就不是一帧。
     先查长度表（精确），对不上再按 CRC 扫描找边界（功能码不认识，
     或对端按规范排布而本项目布局不同时）。
+
+    只看 **data 开头那一帧** —— 缓冲里前面那截噪声要跳过的话，
+    用 `find_rtu_frame`。
 
     数据还不够判断时返回 None。
     """

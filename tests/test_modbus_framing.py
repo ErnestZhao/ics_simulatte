@@ -252,3 +252,32 @@ def test_find_rtu_frame_finds_a_long_frame():
     frame = build_rtu(1, bytes([0x99]) + bytes(range(20)))
     assert len(frame) == 24
     assert find_rtu_frame(frame) == (0, 24)
+
+
+def test_find_rtu_frame_prefers_the_head_frame():
+    """开头那帧要优先 —— 哪怕它的功能码不在长度表里。"""
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame
+
+    head = build_rtu(1, bytes([0x55, 0x11, 0x22]))
+    tail = build_rtu(1, bytes([0x03, 0x00, 0x00, 0x00, 0x08]))
+    assert find_rtu_frame(head + tail) == (0, len(head))
+
+
+def test_find_rtu_frame_prefers_a_spec_shaped_head_frame():
+    """规范排布的 FC0x2B 请求（本项目表里是 7 字节）同样要优先。"""
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame
+
+    head = build_rtu(1, bytes([0x2B, 0x0E, 0x01, 0x00, 0x00]))
+    tail = build_rtu(1, bytes([0x03, 0x00, 0x00, 0x00, 0x08]))
+    assert len(head) == 8
+    assert find_rtu_frame(head + tail) == (0, len(head))
+
+
+def test_find_rtu_frame_finds_a_four_byte_frame_at_the_end_of_the_buffer():
+    """最短的帧（4 字节）落在缓冲末尾也要找得到。"""
+    from icsgen.protocols.modbus.framing import build_rtu, find_rtu_frame
+
+    noise = bytes((i * 31 + 11) % 256 for i in range(50))
+    frame = build_rtu(1, bytes([0x07]))
+    assert len(frame) == 4
+    assert find_rtu_frame(noise + frame) == (50, 4)
