@@ -278,7 +278,7 @@ def test_parse_frame_keeps_the_whole_payload_of_stuck_together_frames():
     second = framing.build_frame(framing.COMMAND_SEND_RR_DATA, b"\x03\x04")
     parsed = framing.parse_frame(first + second)
     assert parsed["length"] == 2
-    # payload 是首帧头之后的**全部**字节：首帧数据块 + 第二帧的整帧。
+    # payload 是首帧头之后的**全部**字节：首帧数据块 + 第二帧的整帧（含其头）。
     assert parsed["payload"] == b"\x01\x02" + second
     assert len(parsed["payload"]) > parsed["length"]
 
