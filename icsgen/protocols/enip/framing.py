@@ -78,9 +78,12 @@ def build_header(
     """24 字节封装头。"""
     if len(context) != 8:
         raise ValueError("发送上下文必须是 8 字节")
+    if length > 0xFFFF:
+        # 长度字段只有 2 字节：掩码截断会让长度字段撒谎（裁定 R12）。
+        raise ValueError(f"数据块长度过长：{length} 字节（上限 65535）")
     return (
         struct.pack("<H", command & 0xFFFF)
-        + struct.pack("<H", length & 0xFFFF)
+        + struct.pack("<H", length)
         + struct.pack("<I", session & 0xFFFFFFFF)
         + struct.pack("<I", status & 0xFFFFFFFF)
         + context
@@ -133,6 +136,9 @@ def build_send_data_payload(
 
     ItemData 的长度字段由 CIP 消息长度推出。
     """
+    if len(cp) > 0xFFFF:
+        # 长度字段只有 2 字节：越界要报 ValueError，不能漏出 struct.error。
+        raise ValueError(f"CIP 消息过长：{len(cp)} 字节（上限 65535）")
     return (
         struct.pack("<I", interface & 0xFFFFFFFF)
         + struct.pack("<H", timeout & 0xFFFF)
@@ -165,20 +171,35 @@ def build_list_services_reply(name: bytes = b"Communications") -> bytes:
 
 
 def build_list_identity_reply(
-    vendor_id: int = 1,
+    vendor_id: int = 0x0043,
     device_type: int = 0x000C,
     product_code: int = 1,
     revision: int = 1,
     status: int = 0x0030,
     serial_number: int = 1,
     product_name: bytes = b"icsgen",
+    protocol_version: int = 1,
+    socket_address: bytes = b"\x00" * 16,
+    state: int = 0,
 ) -> bytes:
-    """ListIdentity 的应答数据块：项数 + 一个身份项（类型 0x000C）。"""
+    """ListIdentity 的应答数据块：项数 + 一个身份项（类型 0x000C）。
+
+    身份项按 **CIP Vol 2** 的完整布局：协议版本 + socket 地址 + 厂商/设备/
+    产品/版本/状态/序列号 + 产品名 + 状态字节。少一段，第三方解析器就会
+    整体错位。
+
+    注意：Scapy 的 `ENIPListIdentityItem` **不能**当这一段的交叉校验参照 ——
+    它的顶层 `itemCount` 与项头 `itemLength` 都建成 4 字节，而 CIP Vol 2 的
+    CPF 是 2 字节。这一段靠黄金字节测试守着。
+    """
     body = (
-        struct.pack("<HHHHH", vendor_id, device_type, product_code, revision, status)
+        struct.pack("<H", protocol_version)
+        + socket_address
+        + struct.pack("<HHHHH", vendor_id, device_type, product_code, revision, status)
         + struct.pack("<I", serial_number)
         + bytes([len(product_name)])
         + product_name
+        + bytes([state])
     )
     item = struct.pack("<HH", ITEM_IDENTITY, len(body)) + body
     return struct.pack("<H", 1) + item
@@ -196,7 +217,11 @@ def build_list_interfaces_reply(
 
 
 def parse_frame(data: bytes) -> dict:
-    """解析一个封装帧，返回头字段与数据块。"""
+    """解析一个封装帧，返回头字段与数据块。
+
+    `payload` 是**头之后的全部字节**，不按 `length` 字段截断 —— TCP 流里
+    两帧粘在一起时 payload 会包含两帧的数据块。调用方要自己按 `length` 切帧。
+    """
     if len(data) < HEADER_LEN:
         raise ValueError(f"ENIP 帧不足 {HEADER_LEN} 字节：{len(data)}")
     command, length = struct.unpack("<HH", data[0:4])
@@ -232,6 +257,11 @@ def parse_send_data(payload: bytes) -> dict:
             raise ValueError("ItemData 头被截断")
         type_id, length = struct.unpack("<HH", payload[offset:offset + 4])
         offset += 4
+        if offset + length > len(payload):
+            # 声明的长度与实际剩余对不上 —— 静默截断会让 length 与 data 自相矛盾。
+            raise ValueError(
+                f"ItemData 数据被截断：声明 {length} 字节，剩 {len(payload) - offset} 字节"
+            )
         items.append({
             "type_id": type_id,
             "length": length,

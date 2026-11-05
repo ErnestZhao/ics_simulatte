@@ -123,8 +123,21 @@ def test_list_identity_reply_carries_identity_item():
     assert reply[2:4] == b"\x0c\x00"   # 项类型 0x000C
     length = int.from_bytes(reply[4:6], "little")
     assert length == len(reply) - 6
-    assert reply[-7] == 6             # 产品名长度前缀
-    assert reply[-6:] == b"icsgen"  # 末尾是产品名
+    assert reply[-8] == 6             # 产品名长度前缀
+    assert reply[-7:-1] == b"icsgen"  # 产品名
+    assert reply[-1] == 0             # 状态字节
+
+
+def test_list_identity_reply_matches_the_cip_vol2_layout():
+    """身份项按 CIP Vol 2 的完整布局：协议版本 + socket 地址 + 末尾状态字节。
+
+    缺任何一段，第三方解析器都会整体错位 —— 黄金字节把每一段都钉住。
+    """
+    reply = framing.build_list_identity_reply()
+    assert reply == bytes.fromhex(
+        "01000c00280001000000000000000000000000000000000043000c0001000100"
+        "3000010000000669637367656e00"
+    )
 
 
 def test_list_interfaces_reply_carries_interface_item():
@@ -167,3 +180,55 @@ def test_list_reply_builders_are_registered():
     assert framing.LIST_REPLY_BUILDERS[framing.COMMAND_LIST_SERVICES]() == (
         framing.build_list_services_reply()
     )
+
+
+def test_parse_frame_reads_options_from_the_last_four_bytes():
+    """options 在头的最后 4 字节 —— 读错偏移也不能通过。"""
+    header = framing.build_header(
+        framing.COMMAND_LIST_SERVICES, 0, options=0x01020304
+    )
+    assert framing.parse_frame(header)["options"] == 0x01020304
+
+
+def test_build_header_rejects_a_context_of_the_wrong_length():
+    """上下文必须正好 8 字节 —— 短了或长了都会破坏头的结构。"""
+    with pytest.raises(ValueError):
+        framing.build_header(framing.COMMAND_REGISTER_SESSION, 0, context=b"\x00" * 4)
+    with pytest.raises(ValueError):
+        framing.build_header(framing.COMMAND_REGISTER_SESSION, 0, context=b"\x00" * 9)
+
+
+def test_build_header_rejects_a_length_that_does_not_fit():
+    """长度字段只有 2 字节 —— 超界必须报错，不能静默截断（裁定 R12）。"""
+    with pytest.raises(ValueError):
+        framing.build_header(framing.COMMAND_SEND_RR_DATA, 0x10000)
+
+
+def test_build_send_data_payload_rejects_an_oversized_cip_message():
+    """CIP 消息长度进的是 2 字节字段 —— 超界必须报 ValueError，不能漏出 struct.error。"""
+    with pytest.raises(ValueError):
+        framing.build_send_data_payload(b"\x00" * 70000)
+
+
+def test_parse_send_data_rejects_truncated_item_data():
+    """ItemData 声明的长度大于实际剩余字节 —— 报错，不静默截断。
+
+    静默截断会让返回的 `length` 与 `data` 自相矛盾，下游只信 `length` 就越界。
+    """
+    payload = bytes.fromhex("00000000ffff0100") + bytes.fromhex("b200ff") + b"\x01\x02"
+    with pytest.raises(ValueError):
+        framing.parse_send_data(payload)
+
+
+def test_send_data_payload_is_cross_checked_by_scapy():
+    """数据块也要有独立参照 —— 它是 Task 8 之后最常改动的地方。"""
+    frame = framing.build_send_data(
+        framing.COMMAND_SEND_RR_DATA, b"\x01\x02\x03", session=0x11223344,
+        context=framing.build_context(0x55667788),
+    )
+    parsed = ENIPTCP(frame).payload
+    assert parsed.interface == 0
+    assert parsed.timeout == 0xFFFF
+    assert parsed.itemCount == 1
+    assert parsed.items[0].typeId == framing.ITEM_UNCONNECTED_DATA
+    assert parsed.items[0].length == 3
