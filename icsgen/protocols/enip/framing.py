@@ -78,9 +78,10 @@ def build_header(
     """24 字节封装头。"""
     if len(context) != 8:
         raise ValueError("发送上下文必须是 8 字节")
-    if length > 0xFFFF:
+    if not 0 <= length <= 0xFFFF:
         # 长度字段只有 2 字节：掩码截断会让长度字段撒谎（裁定 R12）。
-        raise ValueError(f"数据块长度过长：{length} 字节（上限 65535）")
+        # 负数也要拦 —— 否则会漏出 struct.error 而不是 ValueError（修复轮 R2 / N2）。
+        raise ValueError(f"数据块长度非法：{length}（取值 0..65535）")
     return (
         struct.pack("<H", command & 0xFFFF)
         + struct.pack("<H", length)
@@ -105,7 +106,7 @@ def build_frame(
 
 
 def build_register_session_payload() -> bytes:
-    """RegisterSession 的数据块：协议版本 2 + 选项标志 2（各 2 字节小端）。
+    """RegisterSession 的数据块：协议版本（2 字节，版本号 1）+ 选项标志（2 字节）。
 
     裁定 R3：规格 §4.3 写的 6 字节不存在 —— ODVA CIP Vol 2 与 Scapy 的
     `ENIPRegisterSession` 都是 4 字节。
@@ -188,10 +189,14 @@ def build_list_identity_reply(
     产品/版本/状态/序列号 + 产品名 + 状态字节。少一段，第三方解析器就会
     整体错位。
 
-    注意：Scapy 的 `ENIPListIdentityItem` **不能**当这一段的交叉校验参照 ——
-    它的顶层 `itemCount` 与项头 `itemLength` 都建成 4 字节，而 CIP Vol 2 的
-    CPF 是 2 字节。这一段靠黄金字节测试守着。
+    `vendor_id` 默认借 Rockwell（0x0043）、`device_type` 默认借
+    Communications Adapter（0x000C），是为了让 Wireshark 等第三方按已知
+    厂商解码；本工具不冒充该厂商。
+
+    socket 地址固定 16 字节 —— 少一截会让整个身份项错位，而错位是**静默**的。
     """
+    if len(socket_address) != 16:
+        raise ValueError(f"socket 地址必须是 16 字节：{len(socket_address)}")
     body = (
         struct.pack("<H", protocol_version)
         + socket_address

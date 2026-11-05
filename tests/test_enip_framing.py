@@ -5,7 +5,7 @@
 """
 
 import pytest
-from scapy.contrib.enipTCP import ENIPTCP
+from scapy.contrib.enipTCP import ENIPTCP, ENIPListIdentityItem
 
 from icsgen.protocols.enip import framing
 
@@ -204,6 +204,12 @@ def test_build_header_rejects_a_length_that_does_not_fit():
         framing.build_header(framing.COMMAND_SEND_RR_DATA, 0x10000)
 
 
+def test_build_header_rejects_a_negative_length():
+    """负数长度也要报 ValueError —— 不能漏出 struct.error。"""
+    with pytest.raises(ValueError):
+        framing.build_header(framing.COMMAND_SEND_RR_DATA, -1)
+
+
 def test_build_send_data_payload_rejects_an_oversized_cip_message():
     """CIP 消息长度进的是 2 字节字段 —— 超界必须报 ValueError，不能漏出 struct.error。"""
     with pytest.raises(ValueError):
@@ -232,3 +238,65 @@ def test_send_data_payload_is_cross_checked_by_scapy():
     assert parsed.itemCount == 1
     assert parsed.items[0].typeId == framing.ITEM_UNCONNECTED_DATA
     assert parsed.items[0].length == 3
+
+
+def test_identity_item_body_is_cross_checked_by_scapy():
+    """身份项本体可以拿 Scapy 当交叉参照 —— 字段语义比黄金字节更强。
+
+    只有**顶层** itemCount 不能：Scapy 的 `ENIPListIdentity.itemCount` 用
+    `FieldLenField`（大端），与 ENIP/CPF 的小端不符，会把 `01 00` 读成 256。
+    身份项的建模本身与 CIP Vol 2 一致（socket 地址 16 字节）。
+    """
+    reply = framing.build_list_identity_reply()
+    item = ENIPListIdentityItem(reply[2:])
+    assert item.itemTypeCode == framing.ITEM_IDENTITY
+    assert item.protocolVersion == 1
+    assert item.vendorId == 0x0043
+    assert item.deviceType == 0x000C
+    assert item.productCode == 1
+    assert item.status == 0x0030
+    assert item.serialNumber == 1
+    assert item.productName == b"icsgen"
+    assert item.state == 0
+
+
+def test_list_identity_reply_rejects_a_socket_address_of_the_wrong_length():
+    """socket 地址必须正好 16 字节 —— 少一截会让整个身份项静默错位。"""
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(socket_address=b"\x00" * 12)
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(socket_address=b"\x00" * 20)
+
+
+def test_parse_frame_keeps_the_whole_payload_of_stuck_together_frames():
+    """payload 是头之后的**全部**字节 —— 调用方自己按 length 切帧。
+
+    Task 10 的适配器要靠这条契约切 TCP 流；实现若改成按 length 截断，
+    粘包场景会静默丢数据。
+    """
+    first = framing.build_frame(framing.COMMAND_SEND_RR_DATA, b"\x01\x02")
+    second = framing.build_frame(framing.COMMAND_SEND_RR_DATA, b"\x03\x04")
+    parsed = framing.parse_frame(first + second)
+    assert parsed["length"] == 2
+    # payload 是首帧头之后的**全部**字节：首帧数据块 + 第二帧的整帧。
+    assert parsed["payload"] == b"\x01\x02" + second
+    assert len(parsed["payload"]) > parsed["length"]
+
+
+def test_build_header_accepts_the_maximum_length():
+    """65535 是合法值 —— 边界必须钉住，不能被 `>=` 误伤。"""
+    header = framing.build_header(framing.COMMAND_SEND_RR_DATA, 0xFFFF)
+    assert header[2:4] == b"\xff\xff"
+
+
+def test_build_send_data_payload_accepts_the_maximum_length():
+    """65535 字节的 CIP 消息是合法的。"""
+    payload = framing.build_send_data_payload(b"\x00" * 0xFFFF)
+    # ItemData 的长度字段在偏移 10:12（接口 4 + 超时 2 + 项数 2 + 类型码 2）。
+    assert payload[10:12] == b"\xff\xff"
+
+
+def test_build_send_data_payload_rejects_one_byte_over_the_limit():
+    """65536 字节超出 2 字节字段 —— 必须报 ValueError，不能漏出 struct.error。"""
+    with pytest.raises(ValueError):
+        framing.build_send_data_payload(b"\x00" * 0x10000)
