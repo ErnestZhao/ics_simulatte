@@ -28,6 +28,7 @@ class ProtocolInfo:
     transports: tuple[str, ...]
     catalog_path: Path
     adapter_factory: Callable[[], ProtocolAdapter]
+    coverage_threshold: int = 0
 
 
 def _modbus_info() -> ProtocolInfo:
@@ -41,6 +42,7 @@ def _modbus_info() -> ProtocolInfo:
         transports=catalog.transports,
         catalog_path=CATALOG_PATH,
         adapter_factory=load_modbus_adapter,
+        coverage_threshold=90,
     )
 
 

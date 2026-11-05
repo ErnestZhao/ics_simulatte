@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,web]"
+      - name: 跑全套测试
+        run: python -m pytest -q -W error
+      - name: 列出各协议的覆盖条目数
+        run: python -c "from icsgen.protocols.registry import available_protocols, get_catalog; [print(i.name, get_catalog(i.name).count(), get_catalog(i.name).coverage_count()) for i in available_protocols()]"
