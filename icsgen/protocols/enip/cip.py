@@ -145,7 +145,17 @@ def general_status_name(code: int) -> str:
 
 
 def build_request(service: int, path: bytes, data: bytes = b"") -> bytes:
-    """构造 CIP 请求：服务码 | 路径长度（字）| 路径 | 请求数据。"""
+    """构造 CIP 请求：服务码 | 路径长度（字）| 路径 | 请求数据。
+
+    服务码占 1 字节、最高位是响应标志（``CIP_SC_MASK``）。掩码是 ODVA 规定的
+    **编码**步骤（请求里必须把响应标志掩掉），但**受理**时仍要校验取值落在
+    0..0x7F —— ``0x1FF`` 不是一个存在的服务码，掩码会把它静默折叠成 ``0x7F``。
+
+    请求侧**不接受**带响应标志的服务码（``0x8E`` 之类）：请求字节里的最高位
+    必须是 0，让调用方在构造时就发现自己传错了。
+    """
+    if not 0 <= service <= CIP_SC_MASK:
+        raise ValueError(f"CIP 服务码越界：{service}（取值 0..{CIP_SC_MASK}）")
     if len(path) % 2 != 0:
         raise ValueError(f"CIP 请求的路径必须是偶数字节，实际 {len(path)}")
     return bytes([service & CIP_SC_MASK, len(path) // 2]) + path + data
@@ -176,7 +186,17 @@ def build_reply(
     additional_status: bytes = b"",
     data: bytes = b"",
 ) -> bytes:
-    """构造 CIP 响应：服务码|0x80 | 保留 | 通用状态 | 扩展状态大小（字）| 扩展状态 | 数据。"""
+    """构造 CIP 响应：服务码|0x80 | 保留 | 通用状态 | 扩展状态大小（字）| 扩展状态 | 数据。
+
+    通用状态**没有**「掩掉高位」的协议语义 —— 它就是 1 个字节，超出 1 字节的
+    取值不是「取低位」，而是**非法**。``0x100`` 绝不能被裁成 ``0x00``
+    （Success）—— 那会把一个本该失败的响应静默变成成功响应，直接伪造了协议的
+    成败判定。
+    """
+    if not 0 <= service <= CIP_SC_MASK:
+        raise ValueError(f"CIP 服务码越界：{service}（取值 0..{CIP_SC_MASK}）")
+    if not 0 <= general_status <= 0xFF:
+        raise ValueError(f"CIP 通用状态越界：{general_status}（取值 0..255）")
     if len(additional_status) % 2 != 0:
         raise ValueError(f"CIP 响应的扩展状态必须是偶数字节，实际 {len(additional_status)}")
     head = bytes(
