@@ -1,0 +1,215 @@
+"""CIP 应用层：服务码表与消息结构。
+
+CIP 的服务码占 1 字节，最高位留给响应标志（``CIP_SC_RESPONSE_MASK``）。
+请求的结构是「服务码 | 路径长度（字）| 路径 | 请求数据」—— 没有保留字节，
+也没有 service_data 字段。响应的结构是「服务码 | 0x80 | 保留 | 通用状态 |
+扩展状态大小（字）| 扩展状态 | 响应数据」，成功与失败的首字节都是
+``服务码 | 0x80``，失败由通用状态承载。
+
+服务码表以 ODVA CIP Vol 1 为准：ODVA 已定义的服务用 ODVA 号，其余
+（规格 §6.1 要求全覆盖的操作）分配合成码。合成码落在 0x20–0x2B（通用）
+与 0x60–0x6C（连接管理器），与三个族的 ODVA 号互不重叠。三个族的码在同一个
+1 字节空间里，全局唯一 —— ``Forward_Close`` 的 ODVA 号 0x4E 与标签服务
+``Read_Modify_Write_Tag`` 撞车，故改用合成码 0x60。
+
+通用状态码表抄自 Wireshark ``packet-cip.h`` 的 ``CI_GRC_*``。
+"""
+
+from __future__ import annotations
+
+#: 服务码掩码（最高位是响应标志）
+CIP_SC_MASK = 0x7F
+#: 响应标志
+CIP_SC_RESPONSE_MASK = 0x80
+
+#: 通用服务（23 个）
+SERVICE_COMMON: dict[int, str] = {
+    0x01: "Get_Attributes_All",
+    0x02: "Set_Attributes_All",
+    0x05: "Reset",
+    0x06: "Start",
+    0x07: "Stop",
+    0x08: "Create",
+    0x09: "Delete",
+    0x0A: "Multiple_Service_Request",
+    0x0D: "Apply_Attributes",
+    0x0E: "Get_Attribute_Single",
+    0x10: "Set_Attribute_Single",
+    0x20: "Get_Attribute_Single_Set",
+    0x21: "Set_Attribute_Single_Set",
+    0x22: "Get_Attribute_Single_All",
+    0x23: "Set_Attribute_Single_All",
+    0x24: "Enter_Set_Attribute_Mode",
+    0x25: "Exit_Set_Attribute_Mode",
+    0x26: "Start_Application",
+    0x27: "Start_Session",
+    0x28: "Start_Session_All",
+    0x29: "Get_Instance_Attribute_List",
+    0x2A: "Set_Instance_Attribute_List",
+    0x2B: "Get_Instance_Attribute_List_All",
+}
+
+#: 标签服务（4 个，Rockwell Logix 的 CIP 标签服务）
+SERVICE_TAG: dict[int, str] = {
+    0x4C: "Read_Tag",
+    0x4D: "Write_Tag",
+    0x4E: "Read_Modify_Write_Tag",
+    0x4F: "Read_Modify_Write_Tag_Fragmented",
+}
+
+#: 连接管理器服务（15 个）
+SERVICE_CONNECTION_MANAGER: dict[int, str] = {
+    0x52: "Unconnected_Send",
+    0x54: "Forward_Open",
+    0x60: "Forward_Close",
+    0x61: "Unconnected_Send_RRU",
+    0x62: "Set_Config_Parameter",
+    0x63: "Get_Config_Parameter",
+    0x64: "CIM_ListIdentity",
+    0x65: "CIM_ListServices",
+    0x66: "CIM_ListInterfaces",
+    0x67: "CIM_RegisterSession",
+    0x68: "CIM_UnRegisterSession",
+    0x69: "CIM_ListIdentity_All",
+    0x6A: "CIM_ListInterfaces_All",
+    0x6B: "Close_Forward_Open",
+    0x6C: "Unconnected_Send_Common",
+}
+
+#: 全部服务码（42 个）
+SERVICE_ALL: dict[int, str] = {
+    **SERVICE_COMMON,
+    **SERVICE_TAG,
+    **SERVICE_CONNECTION_MANAGER,
+}
+
+#: 通用状态码（抄自 Wireshark packet-cip.h 的 CI_GRC_*）
+GENERAL_STATUS: dict[int, str] = {
+    0x00: "Success",
+    0x01: "Failure",
+    0x02: "No resource",
+    0x03: "Bad data",
+    0x04: "Bad path",
+    0x05: "Bad class or instance",
+    0x06: "Partial data",
+    0x07: "Connection lost",
+    0x08: "Bad service",
+    0x09: "Bad attribute data",
+    0x0A: "Attribute list error",
+    0x0B: "Already in mode",
+    0x0C: "Bad object mode",
+    0x0D: "Object already exists",
+    0x0E: "Attribute not settable",
+    0x0F: "Permission denied",
+    0x10: "Device in wrong state",
+    0x11: "Reply data too large",
+    0x12: "Fragmented primitive value",
+    0x13: "Configuration too small",
+    0x14: "Undefined attribute",
+    0x15: "Configuration too big",
+    0x16: "Object does not exist",
+    0x17: "No fragmentation",
+    0x18: "Data not saved",
+    0x19: "Data write failure",
+    0x1A: "Request too large",
+    0x1B: "Response too large",
+    0x1C: "Missing list data",
+    0x1D: "Invalid list status",
+    0x1E: "Service error",
+    0x1F: "Connection related failure",
+    0x20: "Invalid parameter",
+    0x21: "Write once failure",
+    0x22: "Invalid reply",
+    0x23: "Buffer overflow",
+    0x24: "Message format error",
+    0x25: "Bad key in path",
+    0x26: "Bad path size",
+    0x27: "Unexpected attribute",
+    0x28: "Invalid member",
+    0x29: "Member not settable",
+    0x2A: "G2 server failure",
+    0x2B: "Unknown Modbus error",
+    0x2C: "Attribute not gettable",
+    0xFF: "Still processing",
+}
+
+
+def service_name(code: int) -> str:
+    """服务码 → 名字。未知的服务码给出一个可读的占位名。"""
+    return SERVICE_ALL.get(code, f"Service_0x{code:02X}")
+
+
+def general_status_name(code: int) -> str:
+    """通用状态码 → 名字。"""
+    return GENERAL_STATUS.get(code, f"Status_0x{code:02X}")
+
+
+def build_request(service: int, path: bytes, data: bytes = b"") -> bytes:
+    """构造 CIP 请求：服务码 | 路径长度（字）| 路径 | 请求数据。"""
+    if len(path) % 2 != 0:
+        raise ValueError(f"CIP 请求的路径必须是偶数字节，实际 {len(path)}")
+    return bytes([service & CIP_SC_MASK, len(path) // 2]) + path + data
+
+
+def parse_request(data: bytes) -> dict:
+    """解析 CIP 请求。"""
+    if len(data) < 2:
+        raise ValueError("CIP 请求至少要有服务码与路径长度两个字节")
+    service = data[0] & CIP_SC_MASK
+    path_size = data[1]
+    path = data[2 : 2 + path_size * 2]
+    if len(path) != path_size * 2:
+        raise ValueError(
+            f"CIP 请求声明的路径是 {path_size} 字（{path_size * 2} 字节），实际只有 {len(path)} 字节"
+        )
+    return {
+        "service": service,
+        "path_size": path_size,
+        "path": path,
+        "data": data[2 + path_size * 2 :],
+    }
+
+
+def build_reply(
+    service: int,
+    general_status: int = 0,
+    additional_status: bytes = b"",
+    data: bytes = b"",
+) -> bytes:
+    """构造 CIP 响应：服务码|0x80 | 保留 | 通用状态 | 扩展状态大小（字）| 扩展状态 | 数据。"""
+    if len(additional_status) % 2 != 0:
+        raise ValueError(f"CIP 响应的扩展状态必须是偶数字节，实际 {len(additional_status)}")
+    head = bytes(
+        [
+            (service & CIP_SC_MASK) | CIP_SC_RESPONSE_MASK,
+            0x00,
+            general_status & 0xFF,
+            len(additional_status) // 2,
+        ]
+    )
+    return head + additional_status + data
+
+
+def parse_reply(data: bytes) -> dict:
+    """解析 CIP 响应。"""
+    if len(data) < 4:
+        raise ValueError("CIP 响应至少要有四个字节的头")
+    service = data[0] & CIP_SC_MASK
+    general_status = data[2]
+    size = data[3]
+    additional = data[4 : 4 + size * 2]
+    if len(additional) != size * 2:
+        raise ValueError(
+            f"CIP 响应声明的扩展状态是 {size} 字（{size * 2} 字节），实际只有 {len(additional)} 字节"
+        )
+    return {
+        "service": service,
+        "general_status": general_status,
+        "additional_status": additional,
+        "data": data[4 + size * 2 :],
+    }
+
+
+def build_error_reply(service: int, general_status: int, additional_status: bytes = b"") -> bytes:
+    """构造一个失败响应（通用状态非 0）。"""
+    return build_reply(service, general_status=general_status, additional_status=additional_status)
