@@ -158,6 +158,49 @@ def test_list_identity_reply_matches_the_cip_vol2_layout():
     )
 
 
+def test_list_identity_reply_accepts_the_maximum_state_byte():
+    """状态字节的合法上界 0xFF 必须正常产出 —— 守卫不能误伤合法输入。
+
+    只测「越界侧」的话，把上界**改小**的变异体（0xFF → 0x00）会存活：
+    合法值被误杀，测试却全绿。
+    """
+    reply = framing.build_list_identity_reply(state=0xFF)
+    assert reply[-1] == 0xFF
+
+
+def test_list_identity_reply_rejects_an_out_of_range_state_byte():
+    """状态字节越界必须由守卫拦下 —— 消息要能分辨出是哪一层。
+
+    `bytes([state])` 越界时抛的**也是** `ValueError`，但消息是
+    「bytes must be in range(0, 256)」—— 守卫一旦被放宽，异常类型照样是
+    ValueError，只断言类型就分不出来。用 `match=` 钉住。
+    """
+    with pytest.raises(ValueError, match="状态字节越界"):
+        framing.build_list_identity_reply(state=0x100)
+
+
+def test_list_identity_reply_accepts_a_maximum_length_product_name():
+    """产品名的合法上界 255 字节必须正常产出。
+
+    上限被**改小**（255 → 254）的变异体只靠「越界侧」断言杀不掉 ——
+    255 字节是合法值，被误杀之后测试仍然全绿。
+    """
+    reply = framing.build_list_identity_reply(product_name=b"x" * 255)
+    assert reply[-257] == 255           # 产品名长度前缀
+    assert reply[-256:-1] == b"x" * 255  # 产品名
+    assert reply[-1] == 0               # 状态字节
+
+
+def test_list_identity_reply_rejects_an_over_long_product_name():
+    """产品名超过 255 字节必须报「产品名过长」。
+
+    `bytes([len(product_name)])` 越界时抛的**也是** `ValueError`，消息却是
+    「bytes must be in range(0, 256)」—— 用 `match=` 钉住是哪一层拦的。
+    """
+    with pytest.raises(ValueError, match="产品名过长"):
+        framing.build_list_identity_reply(product_name=b"x" * 256)
+
+
 def test_list_interfaces_reply_carries_interface_item():
     """ListInterfaces 的项体逐字段断言 —— 句柄 / 类型 / 状态一个都不能错。"""
     reply = framing.build_list_interfaces_reply()
@@ -191,13 +234,33 @@ def test_list_interfaces_reply_keeps_the_three_interface_fields_apart():
 
 
 def test_list_interfaces_reply_rejects_out_of_range_parameters():
-    """越界参数必须报 ValueError —— 不能漏出 struct.error。"""
-    with pytest.raises(ValueError):
+    """越界参数必须报 ValueError —— 不能漏出 struct.error。
+
+    `match=` 钉住是**哪一层**拦的：守卫一旦被放宽，越界值会漏到下游的
+    `struct.pack`，那里抛的是 `struct.error`（**不是** `ValueError` 的
+    子类）—— 只断言异常类型就分不出是守卫拦的还是下游兜的。
+    """
+    with pytest.raises(ValueError, match="接口句柄越界"):
         framing.build_list_interfaces_reply(interface_handle=0x100000000)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="接口类型越界"):
         framing.build_list_interfaces_reply(interface_type=0x10000)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="接口状态越界"):
         framing.build_list_interfaces_reply(state=0x10000)
+
+
+def test_list_interfaces_reply_accepts_the_maximum_values():
+    """每个字段的合法上界都必须正常产出 —— 守卫不能误伤合法输入。
+
+    只测「越界侧」的话，守卫的另一半是零覆盖的：把上界**改小**的变异体
+    （接口类型上界 0xFFFF → 0x00FF）会存活 —— 合法值被误杀，测试却全绿。
+    """
+    reply = framing.build_list_interfaces_reply(
+        interface_handle=0xFFFFFFFF, interface_type=0xFFFF, state=0xFFFF
+    )
+    assert len(reply) == 14
+    assert reply[6:10] == b"\xff\xff\xff\xff"  # 接口句柄
+    assert reply[10:12] == b"\xff\xff"        # 接口类型
+    assert reply[12:14] == b"\xff\xff"        # 接口状态
 
 
 def test_status_is_written_into_the_header():

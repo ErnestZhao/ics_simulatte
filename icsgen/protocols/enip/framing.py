@@ -67,6 +67,12 @@ ITEM_LIST_SERVICES = 0x0100
 #: Wireshark 的 `dissect_cpf` 只看项类型码、**不看外层命令**，用它会让
 #: 第三方把本项当 ListServices 应答来解。0x0101 未被 CIP 表 2-6.3、
 #: Wireshark 与 Scapy 的任何类型码表占用。
+#:
+#: ⚠️ **不能用 Scapy 交叉验证本项的项长**：Scapy 2.6.1 的
+#: `ENIPListInterfacesItem.itemLength` 是**大端**，而本项的项长按
+#: CIP Vol 2 的约定是**小端**（`framing.build_list_interfaces_reply` 里
+#: `struct.pack("<HH", ...)`）。两者字节序相反，拿 Scapy 的字段长度去比
+#: 会得到相反的结论 —— Scapy 这一处只能用来核对**类型码**，不能核对项长。
 ITEM_INTERFACE = 0x0101
 
 
@@ -308,6 +314,13 @@ def parse_frame(data: bytes) -> dict:
 
     `payload` 是**头之后的全部字节**，不按 `length` 字段截断 —— TCP 流里
     两帧粘在一起时 payload 会包含两帧的数据块。调用方要自己按 `length` 切帧。
+
+    ⚠️ **本函数不校验 `length` 的自洽性**：头里声明的长度可以大于实际
+    剩余字节（对端在说谎），也可以小于（多出来的字节会被当成下一帧）。
+    R3 复评的 NIT-3 裁定「本层不修」—— **切帧与截断检查由 Task 10 的
+    `icsgen/protocols/enip/inspect.py` 的 `_slice()` 承接**（那里会按
+    `length` 切出本帧数据块，声明长度大于剩余时报「数据块被截断」）。
+    直接调用本函数的调用方需自行处理这一点。
     """
     if len(data) < HEADER_LEN:
         raise ValueError(f"ENIP 帧不足 {HEADER_LEN} 字节：{len(data)}")
