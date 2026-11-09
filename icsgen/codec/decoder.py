@@ -77,6 +77,13 @@ def _unpack_bitfield(f: Field, data: bytes, offset: int) -> tuple[dict[str, int]
         )
     chunk = data[offset : offset + size]
     values: dict[str, int] = {}
+    if f.bit_order == "lsb":
+        number = int.from_bytes(chunk, f.endian)
+        bit_pos = 0
+        for name, width in members.items():
+            values[name] = (number >> bit_pos) & ((1 << width) - 1)
+            bit_pos += width
+        return values, offset + size
     bit_pos = 0
     for name, width in members.items():
         member_value = 0

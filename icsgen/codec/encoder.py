@@ -56,10 +56,7 @@ def _pack_array(f: Field, value: Any) -> bytes:
 
 
 def _pack_bitfield(f: Field, value: Any) -> bytes:
-    """打包位域：成员从字节 0 的最高位开始依次向低位分配。
-
-    位序与端序无关 —— endian 不影响成员的分配位置。
-    """
+    """打包位域：msb 从字节 0 的最高位开始分配，lsb 从数值的最低位开始分配。"""
     members = f.bit_fields or {}
     if not members:
         raise CodecError(f"字段 {f.name!r} 是位域但没有声明成员")
@@ -72,6 +69,22 @@ def _pack_bitfield(f: Field, value: Any) -> bytes:
         )
     if not isinstance(value, dict):
         raise CodecError(f"字段 {f.name!r} 是位域，值必须是字典")
+    if f.bit_order == "lsb":
+        # 数值位序：成员按声明顺序从数值 bit 0 开始分配，数值再按端序写出。
+        # CIP 的 Network Parameters 用这个方向（ODVA 位定义是数值 LSB-first）。
+        number = 0
+        bit_pos = 0
+        for name, width in members.items():
+            if name not in value:
+                raise CodecError(f"字段 {f.name!r} 缺少成员 {name!r} 的值")
+            member_value = int(value[name])
+            if not 0 <= member_value < (1 << width):
+                raise CodecError(
+                    f"字段 {f.name!r} 的成员 {name!r} 的值 {member_value} 超出 {width} 位"
+                )
+            number |= member_value << bit_pos
+            bit_pos += width
+        return number.to_bytes(f.bit_width // 8, f.endian)
     out = bytearray(f.bit_width // 8)
     bit_pos = 0
     for name, width in members.items():

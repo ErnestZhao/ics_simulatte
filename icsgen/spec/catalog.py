@@ -37,6 +37,9 @@ class OperationEntry(BaseModel):
     variants: list[str] = Field(default_factory=lambda: ["normal"])
     params: dict[str, Any] = Field(default_factory=dict)
     func_code: int | None = None
+    #: 服务码的字节宽度。Modbus 恒为 1；ENIP 的封装层命令是 2 字节
+    #: （CIP 服务码是 1 字节）—— 两个数值空间由这个宽度区分。
+    code_width: int = 1
 
 
 class CatalogModel(BaseModel):

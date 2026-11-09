@@ -91,6 +91,136 @@ def test_bitfield_rejects_missing_member():
         encode(fields, {"flags": {"a": 1}})
 
 
+def test_bitfield_lsb_order_packs_members_from_the_low_bits():
+    """bit_order="lsb"：成员从数值的最低位开始分配。"""
+    fields = (
+        Field(
+            "net_params",
+            "bitfield",
+            bit_width=16,
+            bit_fields={
+                "connection_size": 9,
+                "variable": 1,
+                "priority": 2,
+                "reserved": 1,
+                "connection_type": 2,
+                "redundant_owner": 1,
+            },
+            bit_order="lsb",
+            endian="little",
+        ),
+    )
+    values = {
+        "net_params": {
+            "connection_size": 504,
+            "variable": 1,
+            "priority": 0,
+            "reserved": 0,
+            "connection_type": 0,
+            "redundant_owner": 0,
+        }
+    }
+    # 数值 = 504 | (1 << 9) = 0x03f8，按小端写出
+    assert encode(fields, values) == b"\xf8\x03"
+    assert decode(fields, b"\xf8\x03") == values
+
+
+def test_bitfield_lsb_order_matches_the_odva_network_parameters():
+    """ODVA Network Parameters —— pycomm 的 CONNECTION_PARAMETER['Default'] = 0x43f8。"""
+    members = {
+        "connection_size": 9,
+        "variable": 1,
+        "priority": 2,
+        "reserved": 1,
+        "connection_type": 2,
+        "redundant_owner": 1,
+    }
+    fields = (
+        Field(
+            "net_params",
+            "bitfield",
+            bit_width=16,
+            bit_fields=members,
+            bit_order="lsb",
+            endian="little",
+        ),
+    )
+    values = {
+        "net_params": {
+            "connection_size": 504,
+            "variable": 1,
+            "priority": 0,
+            "reserved": 0,
+            "connection_type": 2,
+            "redundant_owner": 0,
+        }
+    }
+    assert encode(fields, values) == b"\xf8\x43"
+    assert decode(fields, b"\xf8\x43") == values
+
+
+def test_bitfield_default_order_is_unchanged():
+    """默认仍是 msb —— 既有布局的行为一字不改。"""
+    fields = (Field("flags", "bitfield", bit_width=16, bit_fields={"mode": 8, "level": 8}),)
+    assert encode(fields, {"flags": {"mode": 0xA5, "level": 0x5A}}) == b"\xa5\x5a"
+
+
+def test_bitfield_lsb_order_rejects_a_missing_member():
+    fields = (
+        Field(
+            "net_params",
+            "bitfield",
+            bit_width=16,
+            bit_fields={
+                "connection_size": 9,
+                "variable": 1,
+                "priority": 2,
+                "reserved": 1,
+                "connection_type": 2,
+                "redundant_owner": 1,
+            },
+            bit_order="lsb",
+            endian="little",
+        ),
+    )
+    with pytest.raises(CodecError):
+        encode(fields, {"net_params": {"connection_size": 504}})
+
+
+def test_bitfield_lsb_order_rejects_a_value_out_of_range():
+    fields = (
+        Field(
+            "net_params",
+            "bitfield",
+            bit_width=16,
+            bit_fields={
+                "connection_size": 9,
+                "variable": 1,
+                "priority": 2,
+                "reserved": 1,
+                "connection_type": 2,
+                "redundant_owner": 1,
+            },
+            bit_order="lsb",
+            endian="little",
+        ),
+    )
+    with pytest.raises(CodecError):
+        encode(
+            fields,
+            {
+                "net_params": {
+                    "connection_size": 504,
+                    "variable": 2,
+                    "priority": 0,
+                    "reserved": 0,
+                    "connection_type": 0,
+                    "redundant_owner": 0,
+                }
+            },
+        )
+
+
 def test_little_endian_field_is_encoded_little_endian():
     fields = (Field("value", "uint16", endian="little"),)
     assert encode(fields, {"value": 0x1234}) == b"\x34\x12"

@@ -57,6 +57,8 @@ class Field:
                 注意：位分配按**声明顺序**推进，而 dataclass 的相等性忽略
                 字典顺序 —— 两个成员顺序不同的位域字段彼此相等，却产出不同
                 字节。位域字段不可按相等性比较或用于成员查找。
+    bit_order: 位域的位分配方向：msb（默认，成员从字节 0 的最高位开始，与端序无关）
+               或 lsb（成员按声明顺序从数值的最低位开始，数值再按 endian 写出）
     endian:    该字段的字节序：big（默认）或 little
     """
 
@@ -73,6 +75,7 @@ class Field:
     count: int | None = None
     bit_width: int | None = None
     bit_fields: dict[str, int] | None = None
+    bit_order: str = "msb"
     endian: str = "big"
 
 
