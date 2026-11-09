@@ -18,10 +18,11 @@ def client(tmp_path):
 def test_api_protocols(client):
     response = client.get("/api/protocols")
     assert response.status_code == 200
-    data = response.json()
-    assert data[0]["name"] == "modbus"
-    assert data[0]["operation_count"] == 41
-    assert data[0]["coverage_count"] == 192
+    data = {item["name"]: item for item in response.json()}
+    assert data["modbus"]["operation_count"] == 41
+    assert data["modbus"]["coverage_count"] == 192
+    assert data["enip"]["operation_count"] == 48
+    assert data["enip"]["coverage_count"] == 112
 
 
 def test_api_operations(client):

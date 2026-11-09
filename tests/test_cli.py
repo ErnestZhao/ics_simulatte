@@ -511,3 +511,10 @@ def test_serve_rejects_a_client_role_on_serial():
     assert result.exit_code == 2, result.output
     assert "plc" in result.output
     assert "Traceback" not in result.output
+
+
+def test_serve_rejects_a_protocol_without_a_server():
+    """serve 收了 --protocol 却只起 Modbus 服务端 —— 别的协议必须明确报错。"""
+    result = runner.invoke(app, ["serve", "--protocol", "enip"])
+    assert result.exit_code != 0
+    assert "暂无服务端实现" in result.output

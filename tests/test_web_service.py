@@ -48,10 +48,11 @@ def _wait(generation_id, service, timeout=20.0):
 
 
 def test_list_protocols_reports_catalog_stats():
-    protocols = list_protocols()
-    assert protocols[0]["name"] == "modbus"
-    assert protocols[0]["operation_count"] == 41
-    assert protocols[0]["coverage_count"] == 192
+    protocols = {item["name"]: item for item in list_protocols()}
+    assert protocols["modbus"]["operation_count"] == 41
+    assert protocols["modbus"]["coverage_count"] == 192
+    assert protocols["enip"]["operation_count"] == 48
+    assert protocols["enip"]["coverage_count"] == 112
 
 
 def test_list_operations_exposes_params_schema():

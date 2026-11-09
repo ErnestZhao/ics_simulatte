@@ -51,7 +51,8 @@ def test_workbench_lists_protocol_and_operations(tmp_path):
 def test_workbench_transport_options_come_from_api(tmp_path):
     """传输选项来自 API 给出的传输种类，不能按协议名硬编码（spec §2.2）。"""
     client = _client(tmp_path)
-    kinds = client.get("/api/protocols").json()[0]["transports"]
+    protocols = {item["name"]: item for item in client.get("/api/protocols").json()}
+    kinds = protocols["modbus"]["transports"]
     assert kinds == ["tcp", "serial"]
     body = client.get("/").text
     assert 'data-transports="{}"'.format(",".join(kinds)) in body

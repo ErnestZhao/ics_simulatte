@@ -13,8 +13,8 @@ from icsgen.protocols.registry import (
 )
 
 
-def test_registry_lists_modbus():
-    assert [info.name for info in available_protocols()] == ["modbus"]
+def test_registry_lists_registered_protocols():
+    assert [info.name for info in available_protocols()] == ["enip", "modbus"]
 
 
 def test_registry_entry_exposes_catalog_stats():

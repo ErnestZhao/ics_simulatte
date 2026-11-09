@@ -253,6 +253,10 @@ def serve(
     role: str = typer.Option("plc", "--role", help="plc 被动应答 / client 主动请求"),
 ) -> None:
     """启动 PLC 服务端模拟。"""
+    if protocol != "modbus":
+        # --protocol 此前是「接受但忽略」—— 登记 enip 之后会静默起一个
+        # Modbus 服务端，用户以为在跑别的协议。明确报错，不猜。
+        raise typer.BadParameter(f"协议 {protocol!r} 暂无服务端实现")
     from .server.modbus_server import run_modbus_server
 
     def show_address(server) -> None:

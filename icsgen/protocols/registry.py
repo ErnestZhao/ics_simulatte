@@ -46,8 +46,24 @@ def _modbus_info() -> ProtocolInfo:
     )
 
 
+def _enip_info() -> ProtocolInfo:
+    """ENIP / CIP 的注册信息。传输名取自 catalog，避免第二事实源。"""
+    from .enip.adapter import CATALOG_PATH, load_enip_adapter
+
+    catalog = load_catalog(CATALOG_PATH)
+    return ProtocolInfo(
+        name=catalog.protocol,
+        summary="EtherNet/IP + CIP",
+        transports=catalog.transports,
+        catalog_path=CATALOG_PATH,
+        adapter_factory=load_enip_adapter,
+        coverage_threshold=110,
+    )
+
+
 #: 已注册协议。新增协议在此登记一行即可。
 _REGISTRY: dict[str, ProtocolInfo] = {
+    "enip": _enip_info(),
     "modbus": _modbus_info(),
 }
 
