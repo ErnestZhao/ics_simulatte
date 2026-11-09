@@ -69,11 +69,11 @@ LAYOUTS: dict[str, EnipLayout] = {
     "enip_register_session": EnipLayout(
         Layout(
             request=(
-                Field("version", "uint16", endian="little", default=2),
+                Field("version", "uint16", endian="little", default=1),
                 Field("options", "uint16", endian="little", default=0),
             ),
             response=(
-                Field("version", "uint16", endian="little", default=2),
+                Field("version", "uint16", endian="little", default=1),
                 Field("options", "uint16", endian="little", default=0),
                 Field("session_handle", "uint32", endian="little", default=1),
             ),

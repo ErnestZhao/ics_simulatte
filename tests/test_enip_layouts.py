@@ -41,3 +41,14 @@ def test_forward_open_net_params_are_odva_bit_fields():
         "connection_type": 2,
         "redundant_owner": 1,
     }
+
+
+def test_register_session_protocol_version_is_one():
+    """RegisterSession 的协议版本是 1 —— Scapy 的 ENIPRegisterSession 缺省也是 1。
+
+    写成 2 会与 Task 7 的 build_register_session_payload() 及其黄金字节
+    （``01 00 00 00``）对不上（计划缺陷 #24）。
+    """
+    layout = get_layout("enip_register_session")
+    encoded = encode(layout.layout.request, {})
+    assert encoded == b"\x01\x00\x00\x00"
