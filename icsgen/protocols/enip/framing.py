@@ -54,9 +54,20 @@ COMMAND_NAMES: dict[int, str] = {
 ITEM_UNCONNECTED_DATA = 0x00B2
 ITEM_CONNECTED_DATA = 0x00B1
 
-#: 身份项的类型码与接口项的类型码
+#: 身份项的类型码
 ITEM_IDENTITY = 0x000C
-ITEM_INTERFACE = 0x0100
+
+#: ListServices 应答项的类型码 —— CIP Vol 2 表 2-6.3 公开定义。
+ITEM_LIST_SERVICES = 0x0100
+
+#: ListInterfaces 项的类型码 —— **厂商自定义**。
+#:
+#: CIP Vol 2 表 2-4.6 明确说 ListInterfaces 不返回任何公开定义的项，
+#: 类型码由厂商自定；而 0x0100 已被表 2-6.3 定义为「ListServices 应答」。
+#: Wireshark 的 `dissect_cpf` 只看项类型码、**不看外层命令**，用它会让
+#: 第三方把本项当 ListServices 应答来解。0x0101 未被 CIP 表 2-6.3、
+#: Wireshark 与 Scapy 的任何类型码表占用。
+ITEM_INTERFACE = 0x0101
 
 
 def build_context(transaction_id: int) -> bytes:
@@ -166,16 +177,62 @@ def build_send_data(
     return build_frame(command, payload, session=session, context=context, status=status)
 
 
+def _check_uint(name: str, value: int, high: int) -> None:
+    """校验一个无符号整数的取值范围，超界报 ValueError。
+
+    `struct.pack` 越界抛的是 `struct.error`，它**不是** `ValueError` 的
+    子类 —— 对外承诺 ValueError，就只能自己先拦。
+    """
+    if not 0 <= value <= high:
+        raise ValueError(f"{name}越界：{value}（取值 0..{high}）")
+
+
+def _validate_identity_fields(
+    protocol_version: int,
+    vendor_id: int,
+    device_type: int,
+    product_code: int,
+    revision: int,
+    status: int,
+    serial_number: int,
+    state: int,
+    product_name: bytes,
+) -> None:
+    """身份项各字段的取值范围校验。
+
+    越界一律报 ValueError，不让 `struct.error` 漏出去 —— 后者不是
+    ValueError 的子类，调用方按 ValueError 兜底就会漏出第三方异常。
+    """
+    _check_uint("协议版本", protocol_version, 0xFFFF)
+    _check_uint("厂商 id", vendor_id, 0xFFFF)
+    _check_uint("设备类型", device_type, 0xFFFF)
+    _check_uint("产品代码", product_code, 0xFFFF)
+    _check_uint("修订字", revision, 0xFFFF)
+    _check_uint("状态", status, 0xFFFF)
+    _check_uint("序列号", serial_number, 0xFFFFFFFF)
+    _check_uint("状态字节", state, 0xFF)
+    if len(product_name) > 255:
+        raise ValueError(f"产品名过长：{len(product_name)} 字节（上限 255）")
+
+
 def build_list_services_reply(name: bytes = b"Communications") -> bytes:
-    """ListServices 的应答数据块：版本 + 能力标志 + 16 字节服务名。"""
-    return struct.pack("<HH", 1, 0) + name.ljust(16, b"\x00")[:16]
+    """ListServices 的应答数据块：CPF 包装 + 版本 + 能力标志 + 16 字节服务名。
+
+    规范（CIP Vol 2 表 2-4.11）的 Command specific data 是
+    「项数 + 项类型码 + 项长 + 项体」，项体才是「版本 + 能力标志 + 服务名」。
+    **少一层 CPF 包装，字节层就不是合法报文** —— 第三方会把版本号读成项数、
+    把项长读成类型码。
+    """
+    body = struct.pack("<HH", 1, 0) + name.ljust(16, b"\x00")[:16]
+    item = struct.pack("<HH", ITEM_LIST_SERVICES, len(body)) + body
+    return struct.pack("<H", 1) + item
 
 
 def build_list_identity_reply(
     vendor_id: int = 0x0043,
     device_type: int = 0x000C,
     product_code: int = 1,
-    revision: int = 1,
+    revision: int = 0x0100,
     status: int = 0x0030,
     serial_number: int = 1,
     product_name: bytes = b"icsgen",
@@ -185,9 +242,13 @@ def build_list_identity_reply(
 ) -> bytes:
     """ListIdentity 的应答数据块：项数 + 一个身份项（类型 0x000C）。
 
-    身份项按 **CIP Vol 2** 的完整布局：协议版本 + socket 地址 + 厂商/设备/
-    产品/版本/状态/序列号 + 产品名 + 状态字节。少一段，第三方解析器就会
-    整体错位。
+    身份项按 **CIP Vol 2 表 2-4.4** 的完整布局：协议版本 + socket 地址 +
+    厂商/设备/产品/版本/状态/序列号 + 产品名 + 状态字节。少一段，第三方
+    解析器就会整体错位。
+
+    `revision` 是 **16 位修订字**：`major << 8 | minor`。它的 2 个字节按
+    **大端**写出（先主版本后次版本）—— CIP Vol 2 把它定义为 USINT[2]，
+    Wireshark 与 Scapy 都这么读。写成小端会把 1.02 读成 2.01。
 
     `vendor_id` 默认借 Rockwell（0x0043）、`device_type` 默认借
     Communications Adapter（0x000C），是为了让 Wireshark 等第三方按已知
@@ -197,10 +258,23 @@ def build_list_identity_reply(
     """
     if len(socket_address) != 16:
         raise ValueError(f"socket 地址必须是 16 字节：{len(socket_address)}")
+    _validate_identity_fields(
+        protocol_version,
+        vendor_id,
+        device_type,
+        product_code,
+        revision,
+        status,
+        serial_number,
+        state,
+        product_name,
+    )
     body = (
         struct.pack("<H", protocol_version)
         + socket_address
-        + struct.pack("<HHHHH", vendor_id, device_type, product_code, revision, status)
+        + struct.pack("<HHH", vendor_id, device_type, product_code)
+        + struct.pack(">H", revision)
+        + struct.pack("<H", status)
         + struct.pack("<I", serial_number)
         + bytes([len(product_name)])
         + product_name
@@ -215,7 +289,15 @@ def build_list_interfaces_reply(
     interface_type: int = 0x0000,
     state: int = 0x0000,
 ) -> bytes:
-    """ListInterfaces 的应答数据块：项数 + 一个接口项（类型 0x0100）。"""
+    """ListInterfaces 的应答数据块：项数 + 一个接口项（类型 0x0101）。
+
+    项体是**最小布局**：接口句柄（4）+ 接口类型（2）+ 接口状态（2）。
+    CIP Vol 2 表 2-4.6 只要求「至少返回一个 32 位接口句柄」，能力位与
+    接口名可选 —— 本工具不返回它们。
+    """
+    _check_uint("接口句柄", interface_handle, 0xFFFFFFFF)
+    _check_uint("接口类型", interface_type, 0xFFFF)
+    _check_uint("接口状态", state, 0xFFFF)
     body = struct.pack("<IHH", interface_handle, interface_type, state)
     item = struct.pack("<HH", ITEM_INTERFACE, len(body)) + body
     return struct.pack("<H", 1) + item

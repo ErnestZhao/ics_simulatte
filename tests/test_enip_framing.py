@@ -110,11 +110,29 @@ def test_parse_frame_rejects_truncated_header():
         framing.parse_frame(b"\x00" * 10)
 
 
-def test_list_services_reply_carries_version_and_name():
+def test_list_services_reply_carries_the_cpf_wrapper_and_the_service_name():
+    """ListServices 的应答必须带 CPF 包装 —— 只有裸项体在字节层不是合法报文。
+
+    规范（CIP Vol 2 表 2-4.11）的 Command specific data 是
+    「项数 + 项类型码 + 项长 + 项体」，项体才是「版本 + 能力标志 + 服务名」。
+    少一层包装，第三方会把版本号读成项数、把项长读成类型码。
+    """
     reply = framing.build_list_services_reply()
-    assert reply[0:2] == b"\x01\x00"      # 协议版本 1
-    assert reply[2:4] == b"\x00\x00"      # 能力标志
-    assert reply[4:20] == b"Communications".ljust(16, b"\x00")
+    assert reply[0:2] == b"\x01\x00"      # 项数 1
+    assert reply[2:4] == b"\x00\x01"      # 项类型 0x0100
+    assert reply[4:6] == b"\x14\x00"      # 项长 20
+    assert reply[6:8] == b"\x01\x00"      # 版本 1
+    assert reply[8:10] == b"\x00\x00"     # 能力标志
+    assert reply[10:26] == b"Communications".ljust(16, b"\x00")
+    assert len(reply) == 26
+
+
+def test_list_services_reply_matches_the_golden_bytes():
+    """ListServices 应答的 26 字节黄金值 —— 每一段的位置都被钉住。"""
+    reply = framing.build_list_services_reply()
+    assert reply == bytes.fromhex(
+        "01000001140001000000436f6d6d756e69636174696f6e730000"
+    )
 
 
 def test_list_identity_reply_carries_identity_item():
@@ -141,9 +159,45 @@ def test_list_identity_reply_matches_the_cip_vol2_layout():
 
 
 def test_list_interfaces_reply_carries_interface_item():
+    """ListInterfaces 的项体逐字段断言 —— 句柄 / 类型 / 状态一个都不能错。"""
     reply = framing.build_list_interfaces_reply()
-    assert reply[0:2] == b"\x01\x00"   # 项数 1
-    assert reply[2:4] == b"\x00\x01"   # 项类型 0x0100
+    assert reply[0:2] == b"\x01\x00"          # 项数 1
+    assert reply[2:4] == b"\x01\x01"          # 项类型 0x0101（厂商自定义）
+    assert reply[4:6] == b"\x08\x00"          # 项长 8
+    assert reply[6:10] == b"\x00\x00\x00\x00"  # 接口句柄
+    assert reply[10:12] == b"\x00\x00"        # 接口类型
+    assert reply[12:14] == b"\x00\x00"        # 接口状态
+
+
+def test_list_interfaces_reply_matches_the_golden_bytes():
+    """ListInterfaces 应答的 14 字节黄金值。"""
+    reply = framing.build_list_interfaces_reply()
+    assert reply == bytes.fromhex("0100010108000000000000000000")
+    assert len(reply) == 14
+
+
+def test_list_interfaces_reply_keeps_the_three_interface_fields_apart():
+    """三个字段的值互不相同时，位置不能互换。
+
+    默认值**全是 0** —— 只断言默认值的话，「接口类型 ↔ 接口状态」互换是
+    **等价变异**：字节完全一样，测不出来。所以必须用一组互不相同的值。
+    """
+    reply = framing.build_list_interfaces_reply(
+        interface_handle=0x11223344, interface_type=0x000C, state=0x0001
+    )
+    assert reply[6:10] == b"\x44\x33\x22\x11"  # 接口句柄（小端）
+    assert reply[10:12] == b"\x0c\x00"         # 接口类型
+    assert reply[12:14] == b"\x01\x00"         # 接口状态
+
+
+def test_list_interfaces_reply_rejects_out_of_range_parameters():
+    """越界参数必须报 ValueError —— 不能漏出 struct.error。"""
+    with pytest.raises(ValueError):
+        framing.build_list_interfaces_reply(interface_handle=0x100000000)
+    with pytest.raises(ValueError):
+        framing.build_list_interfaces_reply(interface_type=0x10000)
+    with pytest.raises(ValueError):
+        framing.build_list_interfaces_reply(state=0x10000)
 
 
 def test_status_is_written_into_the_header():
@@ -254,6 +308,8 @@ def test_identity_item_body_is_cross_checked_by_scapy():
     assert item.vendorId == 0x0043
     assert item.deviceType == 0x000C
     assert item.productCode == 1
+    assert item.revisionMajor == 1
+    assert item.revisionMinor == 0
     assert item.status == 0x0030
     assert item.serialNumber == 1
     assert item.productName == b"icsgen"
@@ -266,6 +322,85 @@ def test_list_identity_reply_rejects_a_socket_address_of_the_wrong_length():
         framing.build_list_identity_reply(socket_address=b"\x00" * 12)
     with pytest.raises(ValueError):
         framing.build_list_identity_reply(socket_address=b"\x00" * 20)
+
+
+def test_identity_revision_is_major_then_minor_in_that_order():
+    """revision 的 2 个字节是「先主版本后次版本」—— 大端。
+
+    CIP Vol 2 把它定义为 USINT[2]，Wireshark 与 Scapy 都按先 major 后 minor
+    读。写成小端会把 1.02 读成 2.01；而默认值的字节恰好两种写法一样，
+    缺陷会被默认值掩盖 —— 所以要用一个**非默认值**来钉住。
+    """
+    reply = framing.build_list_identity_reply(revision=0x0102)
+    assert reply[30:32] == b"\x01\x02"
+    item = ENIPListIdentityItem(reply[2:])
+    assert item.revisionMajor == 1
+    assert item.revisionMinor == 2
+
+
+def test_list_identity_reply_rejects_out_of_range_parameters():
+    """越界参数必须报 ValueError —— 不能漏出 struct.error。
+
+    `struct.pack` 越界抛的是 `struct.error`，它**不是** `ValueError` 的
+    子类 —— 对外承诺 ValueError 就必须自己先拦。
+    """
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(protocol_version=0x10000)
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(vendor_id=0x10000)
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(device_type=0x10000)
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(product_code=0x10000)
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(revision=0x10000)
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(status=0x10000)
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(serial_number=0x100000000)
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(state=0x100)
+    with pytest.raises(ValueError):
+        framing.build_list_identity_reply(product_name=b"x" * 256)
+
+
+def test_list_identity_reply_keeps_every_field_in_its_own_place():
+    """每个字段都换成互不相同的值 —— 任何两个字段换位置都必须看得见。
+
+    默认值里有好几个字段**相等**（协议版本 / 产品代码 / 序列号都是 1），
+    只断言默认值的话，这些字段互换是**等价变异**（字节完全一样）。
+
+    socket 地址也换成非零 —— 它的 sinFamily / sinPort / sinAddr 是**大端**
+    （Wireshark `:3228` / `:3231` / `:3234` 三处都是 `ENC_BIG_ENDIAN`），
+    全零的默认值让端序无从体现。
+    """
+    socket = bytes.fromhex("0002af127f0000010000000000000000")
+    reply = framing.build_list_identity_reply(
+        vendor_id=0x1111,
+        device_type=0x2222,
+        product_code=0x3333,
+        revision=0x0405,
+        status=0x0607,
+        serial_number=0x08091011,
+        protocol_version=0x1213,
+        socket_address=socket,
+        state=0x14,
+        product_name=b"zz",
+    )
+    item = ENIPListIdentityItem(reply[2:])
+    assert item.protocolVersion == 0x1213
+    assert item.vendorId == 0x1111
+    assert item.deviceType == 0x2222
+    assert item.productCode == 0x3333
+    assert (item.revisionMajor, item.revisionMinor) == (4, 5)
+    assert item.status == 0x0607
+    assert item.serialNumber == 0x08091011
+    assert item.productName == b"zz"
+    assert item.state == 0x14
+    # socket 地址是大端：sinFamily=2 / sinPort=44818 / sinAddr=127.0.0.1
+    assert item.sinFamily == 2
+    assert item.sinPort == 44818
+    assert item.sinAddress == "127.0.0.1"
 
 
 def test_parse_frame_keeps_the_whole_payload_of_stuck_together_frames():
