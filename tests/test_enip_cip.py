@@ -309,7 +309,7 @@ def test_parse_path_reads_a_thirty_two_bit_logical_segment():
 
 
 def test_parse_path_rejects_an_unknown_logical_kind():
-    """逻辑段种类的位模式 0x1C 不对应任何已知种类 —— 必须报错，不能漏出 KeyError。"""
+    """0x1C 是 ODVA 定义的扩展逻辑段（Extended Logical Segment）—— 本期不实现，必须报 ValueError，不能漏出 KeyError。"""
     with pytest.raises(ValueError):
         epath.parse_path(bytes.fromhex("3c01"))
 

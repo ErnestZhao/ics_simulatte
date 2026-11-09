@@ -137,9 +137,10 @@ def _parse_logical(data: bytes, offset: int) -> tuple[dict, int]:
     kind = type_byte & 0x1C
     fmt = type_byte & 0x03
     if kind not in KIND_NAMES:
-        # 位模式 0x1C 不对应任何已知种类 —— 必须报 ValueError，
-        # 不能漏出裸 KeyError（那会让调用方误以为是别处的错误）。
-        raise ValueError(f"未知的逻辑段种类 {kind:#04x}")
+        # 0x1C 是 ODVA 定义的扩展逻辑段（Extended Logical Segment），
+        # 本期不实现 —— 必须报 ValueError，不能漏出裸 KeyError
+        # （那会让调用方误以为是别处的错误）。
+        raise ValueError(f"不支持的逻辑段种类 {kind:#04x}")
     if kind == KIND_SERVICE_ID:
         return (
             {"family": "logical", "kind": "service_id", "width": 8, "value": data[offset + 1]},
