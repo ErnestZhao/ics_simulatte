@@ -26,6 +26,12 @@ icsgen mutate datasets/demo -o datasets/fuzz --rules all --seed 42
 # 查看操作类型目录
 icsgen catalog --protocol modbus --count
 icsgen ops list --protocol modbus
+
+# 生成 EtherNet/IP + CIP 数据集
+icsgen generate scenarios/enip_demo.yaml -o datasets/enip --protocol enip
+
+# 查看 ENIP 的操作类型目录
+icsgen catalog --protocol enip
 ```
 
 ## 产物布局
@@ -101,7 +107,7 @@ icsgen web --host 127.0.0.1 --port 8080
 
 浏览器打开 `http://127.0.0.1:8080`，走「选协议 → 选操作 → 填参数与交互数量 → 保存配置 → 生成 → 进度 → 预览 → 下载」全链路：
 
-- **选协议与操作**：协议来自注册表，操作类型来自该协议的 catalog（Modbus 当前 41 个操作类型 / 192 条覆盖条目），参数表单按 catalog 的参数 schema 在浏览器端动态生成。
+- **选协议与操作**：协议来自注册表，操作类型来自该协议的 catalog（Modbus 当前 41 个操作类型 / 192 条覆盖条目，ENIP 当前 48 个操作类型 / 112 条覆盖条目），参数表单按 catalog 的参数 schema 在浏览器端动态生成。
 - **交互数量**：每条操作可单独设置重复次数，生成的产物条数 == Σ 数量。
 - **配置记录**：保存后**不可修改、不可删除**；每条配置**只能生成一次**，二次生成返回 409。
 - **进度**：分「构建帧」与「写盘」两个阶段，完成后可预览每条产物的 hex 与协议字段解析结果。
@@ -126,10 +132,16 @@ Web 层是库之上的薄壳：生成走 `icsgen.generator.build_dataset`，校�
 
 操作类型目录（catalog）是唯一事实源，新增操作不修改框架代码：
 
-1. 在 `icsgen/protocols/modbus/layouts.py` 中声明字段布局
-2. 在 `icsgen/protocols/modbus/catalog.yaml` 中登记操作名、布局引用与参数 schema
+1. 在 `icsgen/protocols/<协议>/layouts.py` 中声明字段布局
+2. 在 `icsgen/protocols/<协议>/catalog.yaml` 中登记操作名、布局引用与参数 schema
+
+协议要在命令行与 Web 界面里出现，还需要三步：
+
+3. 在 `icsgen/protocols/<协议>/catalog.yaml` 之外补一份 `mutation.yaml`，声明该协议的变异字段位置（没有就写 `crc: null` 之类的空声明）
+4. 在 `icsgen/protocols/registry.py` 里登记一条 `ProtocolInfo`
+5. 在 `pyproject.toml` 的 `[tool.setuptools.package-data]` 里带上该协议的 YAML
 
 ## 后续阶段
 
-P1 已交付 Modbus TCP/RTU。后续按 P2（EtherNet/IP + CIP）、P3（S7comm）、
-P4（Profinet / OPC UA / IEC104）推进，核心抽象不变。
+P1 已交付 Modbus TCP/RTU，P2 已交付 EtherNet/IP + CIP（48 个操作类型、112 条覆盖条目）。
+后续按 P3（S7comm）、P4（Profinet / OPC UA / IEC104）推进，核心抽象不变。

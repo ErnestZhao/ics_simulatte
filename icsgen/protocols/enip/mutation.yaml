@@ -1,0 +1,22 @@
+# EtherNet/IP + CIP 的变异字段白名单。
+#
+# 变异规则本身与协议无关，协议相关的是「哪个字节是哪个字段」。语义见
+# icsgen/codec/mutation.py 的模块文档串。
+#
+# 锚点：frame = 整帧起点；cip = CIP 消息在整帧里的偏移
+#   （24 字节封装头 + 12 字节 SendRRData 数据块头 = 36）。
+# 守卫的偏移相对**整帧**：帧首是 SendRRData 命令（0x006F，小端）时，
+# 帧里才有一段 CIP 消息，code / address 才有意义。
+protocol: enip
+anchors:
+  frame: 0
+  cip: 36
+fields:
+  # 封装头长度字段（第 2-3 字节，小端）—— 封装层所有帧都有
+  length: {offset: 2, width: 2, endian: little, min_value: 0}
+  # CIP 服务码（CIP 体第 0 字节）；服务码从 0x01 起，下界是 1
+  code: {offset: 0, width: 1, endian: little, min_value: 1, anchor: cip, guard: {offset: 0, bytes: [0x6F, 0x00]}}
+  # 实例号（CIP 体第 6 字节，小端）—— 路径形态统一，偏移恒为 6
+  address: {offset: 6, width: 2, endian: little, min_value: 0, anchor: cip, guard: {offset: 0, bytes: [0x6F, 0x00]}}
+  # ENIP 没有校验字段
+  crc: null
