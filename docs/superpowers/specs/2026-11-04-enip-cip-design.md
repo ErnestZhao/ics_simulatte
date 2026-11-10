@@ -301,20 +301,26 @@ data            变长
 0x29 Get_Instance_Attribute_List、0x2A Set_Instance_Attribute_List、
 0x2B Get_Instance_Attribute_List_All。
 
-**标签服务（4 个，Rockwell Logix 的 CIP 标签服务）**：0x4C Read_Tag、
-0x4D Write_Tag、0x4E Read_Modify_Write_Tag、0x4F Read_Modify_Write_Tag_Fragmented。
+**标签服务（4 个）**：0x4C Read_Tag、0x4D Write_Tag、0x4E Read_Modify_Write_Tag
+—— 这三个是 **Rockwell 口径**（pycomm 1.0.8 `cip_const.py:97` 佐证）；
+**0x4F Write_Tag_Structured 是 ODVA 口径**（ODVA CIP Vol 1：0x4F = Write Tag Structured）。
+⚠️ Wireshark 对 0x4C–0x4F 这 4 个码全显示 `Unknown Service`（第三方未实现标签服务）——
+这是事实，**不是缺陷**。
 
 **连接管理器服务（15 个）**：0x52 Unconnected_Send、0x54 Forward_Open、
-0x60 Forward_Close、0x61 Unconnected_Send_RRU、0x62 Set_Config_Parameter、
+0x60 CM_Forward_Close_Synthetic、0x61 Unconnected_Send_RRU、0x62 Set_Config_Parameter、
 0x63 Get_Config_Parameter、0x64 CIM_ListIdentity、0x65 CIM_ListServices、
 0x66 CIM_ListInterfaces、0x67 CIM_RegisterSession、0x68 CIM_UnRegisterSession、
 0x69 CIM_ListIdentity_All、0x6A CIM_ListInterfaces_All、0x6B Close_Forward_Open、
 0x6C Unconnected_Send_Common。
 
-> ODVA 只定义了连接管理器里的 `Forward_Open`（0x54）与 `Unconnected_Send`
-> （0x52），其余 13 个分配合成码 0x60–0x6C。合成码与 ENIP 封装命令
-> （0x0063–0x0066、0x006F）数值相近，但封装命令是 2 字节 `code_width`，
-> 两个数值空间靠 `code_width` 区分。
+> ODVA 定义了连接管理器里的 `Forward_Open`（0x54）、`Unconnected_Send`（0x52）
+> 与 `Forward_Close`（0x4E）等 7 个 CM 服务；本仓的 `0x60`–`0x6C` 里，
+> **只有 `0x60` 是合成码**（`CM_Forward_Close_Synthetic`）—— ODVA 的 Forward_Close 是
+> `0x4E`，而 `0x4E` 已被本仓 Rockwell 口径的 `Read_Modify_Write_Tag` 占用，
+> 故 Forward_Close **保留 `0x60`** 并改名，避免与 ODVA 直接撞名。
+> 合成码与 ENIP 封装命令（0x0063–0x0066、0x006F）数值相近，但封装命令是
+> 2 字节 `code_width`，两个数值空间靠 `code_width` 区分。
 
 ---
 
@@ -355,7 +361,7 @@ data            变长
 **CIP 标签服务（4 个）**
 
 `enip.read_tag`、`enip.read_modify_write_tag`、`enip.write_tag`、
-`enip.read_modify_write_tag_fragmented`
+`enip.write_tag_structured`
 
 **CIP 连接管理器服务（15 个）**
 

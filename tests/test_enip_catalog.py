@@ -1,7 +1,10 @@
 """ENIP 操作目录：条目数、覆盖条目数、服务码唯一性与布局引用。"""
 
 import pytest
+import yaml
+from jsonschema import Draft202012Validator
 
+from icsgen.protocols.enip import cip
 from icsgen.protocols.enip.layouts import LAYOUTS, get_layout
 from icsgen.spec.catalog import load_catalog
 from pathlib import Path
@@ -13,6 +16,12 @@ CATALOG = (
     / "enip"
     / "catalog.yaml"
 )
+
+#: 合成码的服务名与操作名不对应的少数几处 —— 服务名带族前缀（CM_），
+#: 操作名用的是规格 §6.1 的清单名。
+SYNTHETIC_SERVICE_NAMES = {
+    "CM_Forward_Close_Synthetic": "forward_close",
+}
 
 #: 规格 §6.1 的 48 个操作名
 EXPECTED_OPERATIONS = {
@@ -48,7 +57,7 @@ EXPECTED_OPERATIONS = {
     "enip.read_tag",
     "enip.write_tag",
     "enip.read_modify_write_tag",
-    "enip.read_modify_write_tag_fragmented",
+    "enip.write_tag_structured",
     "enip.forward_open",
     "enip.forward_close",
     "enip.unconnected_send",
@@ -135,3 +144,59 @@ def test_instance_id_upper_bound_fits_the_sixteen_bit_segment(catalog):
         schema = entry.params.get("instance_id")
         if schema is not None:
             assert schema["maximum"] == 0xFFFF, name
+
+
+def test_cip_service_codes_match_the_service_table(catalog):
+    """catalog 的 CIP 服务码集合必须等于 cip.SERVICE_ALL 的键集合。
+
+    6 个封装层命令是 ENIP 命令（2 字节），不在这条集合里，另算。
+    光断言「服务码唯一」不够 —— 改错一个码（0x4C → 0x4B）照样唯一。
+    """
+    codes = {
+        entry.func_code
+        for entry in catalog.operations.values()
+        if entry.code_width == 1
+    }
+    assert codes == set(cip.SERVICE_ALL)
+    assert len(codes) == 42
+
+
+def test_cip_operation_names_follow_their_service_names(catalog):
+    """CIP 操作名的后半段必须是 CIP 服务表里的服务名。
+
+    服务码改了而操作名没改（或反过来），目录与协议层就对不上了。
+    """
+    for name, entry in catalog.operations.items():
+        if entry.code_width != 1:
+            continue
+        service = cip.service_name(entry.func_code)
+        suffix = name.removeprefix("enip.")
+        if service in SYNTHETIC_SERVICE_NAMES:
+            assert suffix == SYNTHETIC_SERVICE_NAMES[service], name
+            continue
+        assert suffix.replace("_", "") == service.lower().replace("_", ""), name
+
+
+def test_param_defaults_satisfy_their_schema():
+    """每个参数的缺省值都要满足自己声明的 schema。
+
+    **直接读 YAML**、不走 load_catalog：加载期的守卫会把越界的缺省值变成
+    一次**加载失败**（fixture error），那不是断言失败。这条测试要给出的是
+    断言失败 —— 值域与类型两条都要当场咬住。
+    """
+    raw = yaml.safe_load(CATALOG.read_text(encoding="utf-8"))
+    for entry in raw["operations"]:
+        for param, schema in entry["params"].items():
+            where = f"{entry['name']}.{param}"
+            assert "default" in schema, where
+            value = schema["default"]
+            # 先过类型：类型不对时后面的值域比较会拿字符串跟整数比，
+            # 报出来的是 TypeError 而不是「缺省值不合法」。
+            errors = list(Draft202012Validator(schema).iter_errors(value))
+            assert not errors, f"{where}: {errors[0].message if errors else ''}"
+            minimum = schema.get("minimum")
+            maximum = schema.get("maximum")
+            if minimum is not None:
+                assert value >= minimum, where
+            if maximum is not None:
+                assert value <= maximum, where

@@ -81,12 +81,38 @@ class Catalog:
         return variants * len(self.transports)
 
 
+def _check_default(entry: OperationEntry, param: str, schema: dict, path: Path) -> None:
+    """缺省值必须落在自己声明的值域里，且类型正确。
+
+    ``check_schema`` 只回答「这个 schema 本身合不合法」，**不**回答
+    「缺省值合不合法」：``default`` 落在 ``minimum``/``maximum`` 之外、
+    或类型与 ``type`` 不符（整数写成字符串），一律放行。
+
+    缺省值是适配器填参数的权威来源 —— 越界的缺省值会一路走进帧里，
+    在最下游变成一个说不清来源的字节。
+    """
+    if "default" not in schema:
+        return
+    value = schema["default"]
+    errors = sorted(
+        Draft202012Validator(schema).iter_errors(value),
+        key=lambda err: list(err.absolute_path),
+    )
+    if errors:
+        raise ValueError(
+            f"catalog {path} 中操作 {entry.name!r} 的参数 {param!r} 的缺省值 "
+            f"{value!r} 不满足自己的 schema：{errors[0].message}"
+        )
+
+
 def _check_params_schema(entry: OperationEntry, path: Path) -> None:
     """自检 catalog 声明的参数 schema，把手写 YAML 的错误挡在加载期。
 
     params 是「参数名 -> 该参数的 JSON Schema 片段」的映射：片段不是对象，
     或引用了未知的类型关键字，交给 jsonschema 会抛出第三方异常甚至
     AttributeError，调用方难以判断是自己写错了 catalog。
+
+    缺省值也要过一遍自己的 schema —— **schema 合法**不等于**缺省值合法**。
     """
     for param, schema in entry.params.items():
         if not isinstance(schema, dict):
@@ -99,6 +125,7 @@ def _check_params_schema(entry: OperationEntry, path: Path) -> None:
             raise ValueError(
                 f"catalog {path} 中操作 {entry.name!r} 的参数 {param!r} 的 schema 非法：{exc.message}"
             ) from exc
+        _check_default(entry, param, schema, path)
 
 
 def load_catalog(path: Path) -> Catalog:

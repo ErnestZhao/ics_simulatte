@@ -61,6 +61,26 @@ _NET_PARAM_DEFAULT: dict[str, int] = {
     "redundant_owner": 0,
 }
 
+#: Forward_Open 的典型连接路径 —— Identity 实例 1 + 连接点 1，共 3 字 6 字节。
+#: 路径进布局（而不是由适配器往数据块尾部追加）—— 声明了「3 字」就必须把
+#: 3 个字的字节放在数据块里，否则帧在第三方解剖器眼里是残缺的。
+_FORWARD_OPEN_PATH = bytes.fromhex("200124012c01")
+
+
+def _bytes_to_words(count: int) -> int:
+    """连接路径长度：字节数 → 字数。
+
+    Forward_Open 的 Connection Path Size 字段在线上**以字计**
+    （Wireshark `packet-cip.c` 的 `dissect_cip_cm_fwd_open_req` 读出该字节后
+    乘 2 得到字节数），而数据块里跟在其后的是字节。
+    """
+    return count // 2
+
+
+def _words_to_bytes(count: int) -> int:
+    """连接路径长度：字数 → 字节数（Connection Path Size 的反变换）。"""
+    return count * 2
+
 LAYOUTS: dict[str, EnipLayout] = {
     # ---- 封装层命令 ----
     "enip_list_services": EnipLayout(Layout(request=(), response=())),
@@ -195,15 +215,33 @@ LAYOUTS: dict[str, EnipLayout] = {
     "cip_forward_open": EnipLayout(
         Layout(
             request=(
-                # 字段顺序与宽度照 ODVA CIP Vol 1 的 Forward_Open，
-                # 偏移对照 Wireshark 的 dissect_cip_cm_fwd_open_req。
-                Field("priority_tick", "uint16", endian="little", default=10),
-                Field("timeout_ticks", "uint16", endian="little", default=5),
+                # 字段顺序与宽度照 ODVA CIP Vol 1 的 Forward_Open。
+                # 偏移对照 Wireshark 4.6.4 的 dissect_cip_cm_fwd_open_req
+                # （配合 dissect_cip_cm_timeout / dissect_connection_triad /
+                #  dissect_net_param16 / dissect_transport_type_trigger）：
+                #   +0  priority / tick time        1 字节
+                #   +1  timeout ticks               1 字节
+                #   +2  O->T Network Connection ID  4 字节
+                #   +6  T->O Network Connection ID  4 字节
+                #   +10 Connection Serial Number    2 字节
+                #   +12 Originator Vendor ID        2 字节
+                #   +14 Originator Serial Number    4 字节（UDINT）
+                #   +18 Connection Timeout Multiplier 1 字节
+                #   +19 Reserved                    3 字节
+                #   +22 O->T RPI                     4 字节
+                #   +26 O->T Network Parameters      2 字节
+                #   +28 T->O RPI                     4 字节
+                #   +32 T->O Network Parameters      2 字节
+                #   +34 Transport Type + Trigger     1 字节
+                #   +35 Connection Path Size         1 字节（值以**字**计）
+                #   +36 Connection Path              变长
+                Field("priority_tick", "uint8", default=10),
+                Field("timeout_ticks", "uint8", default=5),
                 Field("oep_conn_id", "uint32", endian="little", default=0),
                 Field("t2o_conn_id", "uint32", endian="little", default=0),
                 Field("connection_serial", "uint16", endian="little", default=0),
                 Field("vendor_id", "uint16", endian="little", default=1),
-                Field("originator_serial", "uint16", endian="little", default=0),
+                Field("originator_serial", "uint32", endian="little", default=0),
                 Field("timeout_multiplier", "uint8", default=1),
                 Field("reserved", "array[uint8]", count=3, default=[0, 0, 0]),
                 Field("oep_rpi", "uint32", endian="little", default=49152),
@@ -227,10 +265,26 @@ LAYOUTS: dict[str, EnipLayout] = {
                     default=dict(_NET_PARAM_DEFAULT),
                 ),
                 # Transport Class + Trigger 是**一个字节**：bit7 方向、
-                # bit 4-6 触发方式、bit 0-3 传输类别。
-                Field("transport_class_trigger", "uint8", default=0),
-                # Connection Path Size 是**一个字节**，值以字计。
-                Field("connection_path_size", "uint8", default=3),
+                # bit 4-6 触发方式、bit 0-3 传输类别。缺省 0xa3 —— Wireshark
+                # 解作 Direction: Server / Trigger: Application Object /
+                # Class: 3（类别 0 是非法的传输类别，不能用）。
+                Field("transport_class_trigger", "uint8", default=0xA3),
+                # Connection Path Size 是**一个字节**，值以字计 —— 由连接路径
+                # 的字节数除以 2 推出，不是一个写死的常量。
+                Field(
+                    "connection_path_size",
+                    "uint8",
+                    count_of="connection_path",
+                    adjust=_bytes_to_words,
+                ),
+                # 连接路径的字节本身也在数据块里：声明了 3 个字就得给 3 个字。
+                Field(
+                    "connection_path",
+                    "bytes",
+                    count_from="connection_path_size",
+                    count_adjust=_words_to_bytes,
+                    default=_FORWARD_OPEN_PATH,
+                ),
             ),
             response=(),
         ),
@@ -240,14 +294,29 @@ LAYOUTS: dict[str, EnipLayout] = {
     "cip_unconnected_send": EnipLayout(
         Layout(
             request=(
-                Field("message_length", "uint16", endian="little", count_of="message"),
-                Field("message_type", "uint16", endian="little", default=0),
+                # 结构照 Wireshark 4.6.4 的 dissect_cip_cm_unconnected_send_req：
+                #   +0  priority / tick time          1 字节
+                #   +1  timeout ticks                 1 字节
+                #   +2  message request size          2 字节（内嵌 CIP 消息的字节数）
+                #   +4  内嵌 CIP 消息                 变长
+                #   +N  route path size               1 字节（值以字计）
+                #   +N+1 reserved                    1 字节
+                Field("priority_tick", "uint8", default=10),
+                Field("timeout_ticks", "uint8", default=5),
+                Field(
+                    "message_request_size",
+                    "uint16",
+                    endian="little",
+                    count_of="message",
+                ),
                 Field(
                     "message",
                     "bytes",
-                    count_from="message_length",
+                    count_from="message_request_size",
                     default=bytes.fromhex("0e03200125002c01"),
                 ),
+                Field("route_path_size", "uint8", default=0),
+                Field("reserved", "uint8", default=0),
             ),
             response=(),
         ),

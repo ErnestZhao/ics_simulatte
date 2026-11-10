@@ -23,6 +23,9 @@ FIELD_SIZES: dict[str, int] = {
 #: 数组类型的类型前缀：array[T]
 ARRAY_PREFIX = "array["
 
+#: 位域的合法位序取值
+_BIT_ORDERS = frozenset({"msb", "lsb"})
+
 
 def parse_array_type(ftype: str) -> str | None:
     """``array[T]`` → ``T``；不是数组类型则返回 None。
@@ -59,6 +62,7 @@ class Field:
                 字节。位域字段不可按相等性比较或用于成员查找。
     bit_order: 位域的位分配方向：msb（默认，成员从字节 0 的最高位开始，与端序无关）
                或 lsb（成员按声明顺序从数值的最低位开始，数值再按 endian 写出）
+               —— 只接受这两个取值，拼错（如 "LSB"）会被当场拒绝
     endian:    该字段的字节序：big（默认）或 little
     """
 
@@ -75,8 +79,23 @@ class Field:
     count: int | None = None
     bit_width: int | None = None
     bit_fields: dict[str, int] | None = None
-    bit_order: str = "msb"
     endian: str = "big"
+    #: 放在字段列表**末尾**：位置参数调用（Field("x", "uint16", 16, {...}, "little")）
+    #: 不会把端序错当成位序 —— 中间插入新字段会让老调用静默错位。
+    bit_order: str = "msb"
+
+    def __post_init__(self) -> None:
+        """校验位序取值。
+
+        取值只有 "msb" 与 "lsb" 两个。非法取值（如 "LSB"）若放过去，
+        编解码器会走 `== "lsb"` 的 else 分支**静默按 msb 解释** ——
+        字节碰巧不同时只有黄金字节能发现，字节碰巧相同时完全无声。
+        """
+        if self.bit_order not in _BIT_ORDERS:
+            raise ValueError(
+                f"字段 {self.name!r} 的 bit_order 非法：{self.bit_order!r}"
+                f"（只能是 'msb' 或 'lsb'）"
+            )
 
 
 @dataclass(frozen=True)

@@ -44,9 +44,13 @@ def test_odva_service_codes_are_used_where_odva_defines_them():
 
 
 def test_forward_close_avoids_the_tag_service_code():
-    """ODVA 的 Forward_Close 是 0x4E，与标签服务 Read_Modify_Write_Tag 撞车。"""
+    """ODVA 的 Forward_Close 是 0x4E，与标签服务 Read_Modify_Write_Tag 撞车。
+
+    故 0x60 用合成码，并改名 ``CM_Forward_Close_Synthetic`` —— 免得与
+    ODVA 的 0x4E 直接撞名（Task 9 修复轮 R1 / MINOR-3）。
+    """
     assert cip.service_name(0x4E) == "Read_Modify_Write_Tag"
-    assert cip.service_name(0x60) == "Forward_Close"
+    assert cip.service_name(0x60) == "CM_Forward_Close_Synthetic"
 
 
 def test_unknown_service_code_gets_a_readable_name():

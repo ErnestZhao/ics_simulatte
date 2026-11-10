@@ -10,7 +10,8 @@ CIP 的服务码占 1 字节，最高位留给响应标志（``CIP_SC_RESPONSE_M
 （规格 §6.1 要求全覆盖的操作）分配合成码。合成码落在 0x20–0x2B（通用）
 与 0x60–0x6C（连接管理器），与三个族的 ODVA 号互不重叠。三个族的码在同一个
 1 字节空间里，全局唯一 —— ``Forward_Close`` 的 ODVA 号 0x4E 与标签服务
-``Read_Modify_Write_Tag`` 撞车，故改用合成码 0x60。
+``Read_Modify_Write_Tag`` 撞车，故改用合成码 0x60，并改名
+``CM_Forward_Close_Synthetic`` 以免与 ODVA 的 0x4E 撞名。
 
 通用状态码表抄自 Wireshark ``packet-cip.h`` 的 ``CI_GRC_*``。
 """
@@ -49,19 +50,34 @@ SERVICE_COMMON: dict[int, str] = {
     0x2B: "Get_Instance_Attribute_List_All",
 }
 
-#: 标签服务（4 个，Rockwell Logix 的 CIP 标签服务）
+#: 标签服务（4 个）。
+#:
+#: 0x4C–0x4E 采用 **Rockwell 口径**（pycomm 1.0.8 的
+#: ``cip_const.py`` 的 ``TAG_SERVICES_REQUEST``：Read Tag 0x4C /
+#: Write Tag 0x4D / Read Modify Write Tag 0x4E）；
+#: 0x4F 采用 **ODVA 口径**（ODVA CIP Vol 1：0x4F = Write Tag Structured）。
+#:
+#: ⚠️ 两种口径在 0x4D / 0x4E 上互有出入（ODVA 里 0x4D 是 Read Tag
+#: Structured、0x4E 是 Write Tag），本仓按 Rockwell 口径取 0x4C–0x4E，
+#: 0x4F 因为 Rockwell 口径里叫 Write Tag Fragmented 且**码值是 0x53**，
+#: 保留 0x4F 并改用 ODVA 有出处的名字。
+#: Wireshark 对这 4 个码全部显示 ``Unknown Service``（第三方未实现），
+#: 字节层佐证不到。
 SERVICE_TAG: dict[int, str] = {
     0x4C: "Read_Tag",
     0x4D: "Write_Tag",
     0x4E: "Read_Modify_Write_Tag",
-    0x4F: "Read_Modify_Write_Tag_Fragmented",
+    0x4F: "Write_Tag_Structured",
 }
 
 #: 连接管理器服务（15 个）
 SERVICE_CONNECTION_MANAGER: dict[int, str] = {
     0x52: "Unconnected_Send",
     0x54: "Forward_Open",
-    0x60: "Forward_Close",
+    # 0x60 是合成码（ODVA 的 Forward_Close 是 0x4E，与标签服务撞车）。
+    # 名字带 CM_ 前缀，与既有的合成码命名风格一致，也避免与 ODVA 的
+    # 0x4E 直接撞名。
+    0x60: "CM_Forward_Close_Synthetic",
     0x61: "Unconnected_Send_RRU",
     0x62: "Set_Config_Parameter",
     0x63: "Get_Config_Parameter",

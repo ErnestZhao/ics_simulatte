@@ -329,3 +329,21 @@ def test_array_of_bytes_accepts_a_single_byte_integer():
     """整数按单字节写出 —— 与标量 bytes、变长 bytes 两条路径一致。"""
     fields = (Field("values", "array[bytes]", count=2),)
     assert encode(fields, {"values": [5, 6]}) == b"\x05\x06"
+
+
+def test_field_rejects_an_illegal_bit_order():
+    """bit_order 只认 "msb" 与 "lsb" —— 拼错（如 "LSB"）当场拒绝。
+
+    编解码器走的是 `== "lsb"` 的二分支：非法取值会被**静默按 msb 解释**，
+    字节碰巧不同时只有黄金字节能发现，字节碰巧相同时完全无声。
+    """
+    with pytest.raises(ValueError):
+        Field("flags", "bitfield", bit_width=16, bit_fields={"a": 8, "b": 8}, bit_order="LSB")
+
+
+def test_field_accepts_the_two_legal_bit_orders():
+    assert Field("flags", "bitfield", bit_width=16, bit_fields={"a": 8, "b": 8}).bit_order == "msb"
+    assert (
+        Field("flags", "bitfield", bit_width=16, bit_fields={"a": 8, "b": 8}, bit_order="lsb").bit_order
+        == "lsb"
+    )
