@@ -3,7 +3,7 @@
 from scapy.contrib.enipTCP import ENIPTCP
 
 from icsgen.protocols.base import BuildContext
-from icsgen.protocols.enip.adapter import load_enip_adapter
+from icsgen.protocols.enip.adapter import ENIP_STATUS_INVALID_COMMAND, load_enip_adapter
 from icsgen.protocols.enip import framing
 from icsgen.protocols.registry import available_protocols, get_adapter, get_protocol
 from icsgen.spec.model import Operation, Variant
@@ -185,3 +185,41 @@ def test_registry_adapter_is_usable():
     adapter = get_adapter("enip")
     assert adapter.name == "enip"
     assert len(adapter.operations) == 48
+
+
+def test_encapsulation_error_status_is_the_standard_invalid_command_code():
+    """封装层异常状态码必须是 0x0001 = INVALID_CMD（Wireshark packet-enip.c:70）。
+
+    全仓库对该常量的既有断言都是**与常量自比**（``== ENIP_STATUS_INVALID_COMMAND``）
+    —— 常量一改，断言跟着一起改，测试仍然全绿（复评变异体 R1 存活）。
+    这里钉的是**字面量**。
+    """
+    assert ENIP_STATUS_INVALID_COMMAND == 0x0001
+
+
+def test_encapsulation_exception_response_carries_the_literal_status_bytes():
+    """封装层异常响应的封装状态字段字节必须是 01 00 00 00（小端 0x0001）。
+
+    状态在封装头的第 8..12 字节（小端）—— CIP 的通用状态在另一处，两者别混。
+    """
+    adapter = load_enip_adapter()
+    op = Operation(op="enip.list_services", variant=Variant.EXCEPTION)
+    response = adapter.build_response(op, BuildContext())
+    assert response is not None
+    assert response.payload[8:12] == b"\x01\x00\x00\x00"
+
+
+def test_send_rr_data_carries_the_catalog_cip_service():
+    """封装层命令 send_rr_data 承载的 CIP 服务码取自 catalog 的 cip_service 参数。
+
+    偏移 36 的来历：封装头 24 字节（``framing.HEADER_LEN``）+ SendRRData 数据块
+    的接口句柄 4 + 超时 2 + 项数 2 + CPF 项类型 2 + CPF 项长 2 = 36，
+    其后才是 CIP 消息的第 1 字节（服务码）。
+
+    这个操作是「封装层命令 + 承载 CIP」—— 其余 41 个 CIP 操作的服务码都被
+    catalog / 黄金字节间接覆盖，唯独它既没有字面量断言、也没有跟 catalog 缺省值
+    挂钩的断言，是个盲区（复评变异体 R2 / R3 存活）。
+    """
+    frame = _build("enip.send_rr_data")
+    assert frame.payload[36] == 0x0E
+    assert frame.metadata["cip_service"] == 0x0E
