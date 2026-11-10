@@ -28,7 +28,7 @@ class ProtocolInfo:
     transports: tuple[str, ...]
     catalog_path: Path
     adapter_factory: Callable[[], ProtocolAdapter]
-    coverage_threshold: int = 0
+    coverage_threshold: int = 0  # 0 = 漏填，不是不限
 
 
 def _modbus_info() -> ProtocolInfo:

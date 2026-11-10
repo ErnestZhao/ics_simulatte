@@ -32,3 +32,10 @@ include = ["icsgen*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = [
+    "error",
+    "default::UserWarning:fastapi.*",
+    "default::UserWarning:starlette.*",
+    "default::DeprecationWarning:scapy.*",
+    "default::DeprecationWarning:pymodbus.*",
+]
