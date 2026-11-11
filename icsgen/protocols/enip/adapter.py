@@ -90,8 +90,14 @@ class EnipAdapter:
     def build_response(self, op: Operation, ctx: BuildContext) -> ProtocolFrame | None:
         """把一次操作构建成响应帧。
 
-        CIP 操作的异常变体回 CIP 错误响应（通用状态非 0）；封装层操作的异常
-        变体回一个封装状态非 0 的空数据块。畸形帧没有可解析的响应，返回 None。
+        **承载 CIP 的操作**（``layout.carries_cip``）的异常变体回 CIP 错误响应
+        （通用状态非 0）；**不承载 CIP 的操作**的异常变体回一个封装状态非 0 的
+        空数据块。畸形帧没有可解析的响应，返回 None。
+
+        ⚠️ 分支条件是 ``layout.carries_cip``，**不是**「是不是封装层操作」——
+        ``enip.send_rr_data`` 是封装层命令，但它承载 CIP 消息
+        （``carries_cip=True``），它的异常变体回的是 **CIP 通用状态非 0、
+        封装状态为 0** 的 SendRRData 响应。
         """
         entry = self.catalog.get(op.op)
         layout = get_layout(entry.layout)
