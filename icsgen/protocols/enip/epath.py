@@ -7,6 +7,12 @@
 属性 ``0x10`` / 特殊 ``0x14`` / 服务 id ``0x18`` / 扩展逻辑段 ``0x1C``），
 位 1-0 是取值的宽度（8 位 / 16 位 / 32 位）。
 
+其中 ``0x14``（特殊段）在 ODVA 里是 **Electronic Key Segment** —— 结构是
+「类型字节 | key_format | vendor_id(2) | device_type(2) | major_rev |
+minor_rev | …」，**变长**，与普通逻辑段的「类型字节 + 取值」结构无关
+（Wireshark ``packet-cip.c`` 走 ``dissect_segment_logical_special``）。本仓
+把它当普通逻辑段解析会**静默错分段**，因此显式拒绝。
+
 逻辑段采用 ODVA 的**非紧凑形式**：每个段的取值从字边界开始 —— 8 位段是
 「类型字节 | 取值」，16 位段是「类型字节 | 补齐字节 | 取值」，32 位段是
 「类型字节 | 补齐字节 | 取值」。这与 Wireshark ``packet-cip.c`` 的
@@ -41,6 +47,7 @@ KIND_INSTANCE = 0x04
 KIND_MEMBER = 0x08
 KIND_CONNECTION_POINT = 0x0C
 KIND_ATTRIBUTE = 0x10
+#: 特殊段 —— ODVA 定义为 Electronic Key Segment，结构与普通逻辑段无关，本期不实现
 KIND_SPECIAL = 0x14
 KIND_SERVICE_ID = 0x18
 #: 扩展逻辑段 —— ODVA 定义但本期不实现（真实 Logix 的标签路径用它）
@@ -62,13 +69,17 @@ DATA_SEG_SIMPLE = 0x00
 DATA_SEG_SYMBOL = 0x11
 
 #: 种类 → 名字
+#:
+#: 注意 ``KIND_SPECIAL``（``0x14``）**不在**这张表里 —— 它是 ODVA 的
+#: Electronic Key Segment，结构与普通逻辑段无关；把它列进来会让
+#: ``parse_path`` 把它当普通逻辑段解析（**静默错分段**）。它由
+#: ``_parse_logical`` 的显式分支拦下。
 KIND_NAMES: dict[int, str] = {
     KIND_CLASS: "class",
     KIND_INSTANCE: "instance",
     KIND_MEMBER: "member",
     KIND_CONNECTION_POINT: "connection_point",
     KIND_ATTRIBUTE: "attribute",
-    KIND_SPECIAL: "special",
     KIND_SERVICE_ID: "service_id",
 }
 
@@ -144,9 +155,19 @@ def build_port(port: int) -> bytes:
 
 
 def build_data(value: bytes) -> bytes:
-    """简单数据段：长度按字计。"""
+    """简单数据段：长度按字计。
+
+    **长度字段有显式的域校验**：长度字节是 1 字节，最多 255 字（510 字节）。
+    没有这道校验时越界只会撞上 ``bytes()`` 构造器的内建报错
+    （「bytes must be in range(0, 256)」）—— 类型对，但消息既没说哪个段、
+    也没说声明多少、实际多少。显式校验让消息与本模块其它段级消息一致。
+    """
     if len(value) % 2 != 0:
         raise ValueError(f"简单数据段的数据必须是偶数字节，实际 {len(value)}")
+    if len(value) // 2 > 0xFF:
+        raise ValueError(
+            f"简单数据段的长度字节最多 255（510 字节），实际 {len(value) // 2} 字"
+        )
     return bytes([FAMILY_DATA, len(value) // 2]) + value
 
 
@@ -158,7 +179,16 @@ def build_symbol(name: bytes) -> bytes:
 
 
 def build_extended_symbol(name: bytes) -> bytes:
-    """ANSI 扩展符号段：类型字节 | 长度字节 | 名字 | 补齐字节。"""
+    """ANSI 扩展符号段：类型字节 | 长度字节 | 名字 | 补齐字节。
+
+    **长度字段有显式的域校验**：长度字节是 1 字节，名字最长 255 字节。
+    与 ``build_data`` 同理 —— 不显式校验就只会撞上 ``bytes()`` 构造器的内建
+    报错，消息不可读。
+    """
+    if len(name) > 0xFF:
+        raise ValueError(
+            f"扩展符号段的长度字节最多 255，实际 {len(name)} 字节"
+        )
     out = bytes([FAMILY_DATA | DATA_SEG_SYMBOL, len(name)]) + name
     if len(name) % 2:
         out += b"\x00"
@@ -186,6 +216,16 @@ def _parse_logical(data: bytes, offset: int) -> tuple[dict, int]:
         # 调用方才能分辨「保留」与「已定义但本期没做」。
         raise ValueError(
             "扩展逻辑段（Extended Logical Segment，ODVA 定义）本期不实现：0x1c"
+        )
+    if kind == KIND_SPECIAL:
+        # 0x14 在 ODVA 里是 **Electronic Key Segment** —— 结构是
+        # 「类型字节 | key_format | vendor_id(2) | device_type(2) | major_rev |
+        # minor_rev | …」，**变长**，与普通逻辑段的「类型字节 + 取值」结构完全
+        # 无关（Wireshark 走 dissect_segment_logical_special）。把它当普通逻辑段
+        # 解析会**静默错分段**：同一串字节本仓会解析出「8 位特殊逻辑段 + 一个
+        # 端口段」，而真实语义根本不是这样。因此显式拒绝，与 0x1C 同等对待。
+        raise ValueError(
+            "特殊逻辑段（Electronic Key Segment，ODVA 定义）本期不实现：0x14"
         )
     if kind not in KIND_NAMES:
         raise ValueError(f"不支持的逻辑段种类 {kind:#04x}")
