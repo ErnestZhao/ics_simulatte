@@ -2,11 +2,40 @@
 
 from scapy.contrib.enipTCP import ENIPTCP
 
+from icsgen.codec.encoder import encode
+from icsgen.codec.fields import FIELD_SIZES, Field
 from icsgen.protocols.base import BuildContext
 from icsgen.protocols.enip.adapter import ENIP_STATUS_INVALID_COMMAND, load_enip_adapter
-from icsgen.protocols.enip import framing
+from icsgen.protocols.enip import cip, framing
+from icsgen.protocols.enip.layouts import get_layout
 from icsgen.protocols.registry import available_protocols, get_adapter, get_protocol
 from icsgen.spec.model import Operation, Variant
+
+
+def _layout_field_offsets(layout_name: str) -> dict[str, tuple[int, Field]]:
+    """按布局推导出请求数据块里各字段的（字节偏移, 字段声明）。
+
+    做法是把布局的请求字段**逐个前缀**交给编码器：前缀的编码长度就是下一个
+    字段的起始偏移。偏移因此来自布局声明本身（字段顺序 + 字段宽度），不是
+    写死的字节数 —— 布局改了（例如 Task 9 修复轮 R1 按 Wireshark 4.6.4 加的
+    priority/tick 前缀），偏移跟着改，断言仍然咬在同一个字段上。
+
+    取值用布局声明的缺省值（本仓 ENIP 请求布局的字段都带缺省值），长度字段
+    由 ``count_of`` 关系与被引用字段的缺省值解出。
+    """
+    layout = get_layout(layout_name)
+    fields = layout.layout.request
+    values = {field.name: field.default for field in fields if field.default is not None}
+    return {
+        field.name: (len(encode(fields[:index], values)), field)
+        for index, field in enumerate(fields)
+    }
+
+
+def _read_field(data: bytes, offset: int, field: Field) -> int:
+    """按字段声明的宽度与端序，从数据块里取出一个整数值。"""
+    width = FIELD_SIZES[field.type]
+    return int.from_bytes(data[offset : offset + width], field.endian)
 
 
 def _adapter():
@@ -98,16 +127,96 @@ def test_normal_variant_response_carries_the_attribute_value():
 def test_unconnected_send_carries_a_nested_cip_message():
     """非连接发送的数据块里嵌一段 CIP 消息，长度字段与实际长度一致。
 
-    CIP 消息头是「服务码 1 | 路径长度 1 | 路径 2×路径长度」—— 连接管理器
-    的路径是 3 个字（类 6 | 实例 1），所以数据从消息的第 8 字节开始。
+    锚点与偏移全部**按布局推导**，不写死字节位置：
+
+    - CIP 消息的起点由封装头长度与 SendRRData 数据块的结构给出
+      （``framing.parse_send_data`` 按结构切分，不靠人肉数偏移）；
+    - 路径长度（字）取自 CIP 消息自己的路径长度字段；
+    - 请求数据块里各字段的偏移由布局的字段顺序与宽度推出
+      （``_layout_field_offsets``）。
+
+    Task 9 修复轮 R1 按 Wireshark 4.6.4 给这个布局加了 priority/tick 前缀，
+    ``message_request_size`` 因此从数据块的第 0 字节挪到第 2 字节 ——
+    写死 ``body[8:10]`` 的旧断言会错位到 priority/tick 两个字节上
+    （读出 0x050A = 1290）。按布局推导则不会错位。
     """
     frame = _build("enip.unconnected_send")
-    body = frame.payload[36:]
-    assert body[0] == 0x52          # Unconnected_Send
-    assert body[1] == 0x03          # 路径长度 3 个字
-    message_length = int.from_bytes(body[8:10], "little")
+    header = framing.parse_frame(frame.payload)
+    send = framing.parse_send_data(header["payload"])
+    items = [
+        item for item in send["items"] if item["type_id"] == framing.ITEM_UNCONNECTED_DATA
+    ]
+    assert len(items) == 1, "SendRRData 数据块里恰有一个未连接数据项"
+    parsed = cip.parse_request(items[0]["data"])
+    assert parsed["service"] == 0x52      # Unconnected_Send
+    assert parsed["path_size"] == 3       # 路径 3 个字（类 6 | 实例 1）
+
+    data = parsed["data"]
+    fields = _layout_field_offsets("cip_unconnected_send")
+    size_offset, size_field = fields["message_request_size"]
+    message_offset, _ = fields["message"]
+    message_length = _read_field(data, size_offset, size_field)
     assert message_length == 8
-    assert body[12:12 + message_length] == bytes.fromhex("0e03200125002c01")
+    assert data[message_offset : message_offset + message_length] == bytes.fromhex(
+        "0e03200125002c01"
+    )
+    # 长度字段声明的字节数必须正好走到下一个布局字段（路由路径大小）为止
+    assert message_offset + message_length == fields["route_path_size"][0]
+    # 无路由路径 + 保留字节
+    route_offset, route_field = fields["route_path_size"]
+    reserved_offset, reserved_field = fields["reserved"]
+    assert _read_field(data, route_offset, route_field) == 0
+    assert _read_field(data, reserved_offset, reserved_field) == 0
+
+
+def test_unconnected_send_frame_golden_bytes():
+    """非连接发送请求帧的黄金字节 —— 整帧 58 字节逐字节钉死。
+
+    字节结构（Task 9 修复轮 R1 按 Wireshark 4.6.4 的
+    ``dissect_cip_cm_unconnected_send_req`` 校正过）：
+
+    ====== ========= ==========================================
+    偏移   长度    内容
+    ====== ========= ==========================================
+    0      2       命令 0x006F（SendRRData）
+    2      2       数据块长度 0x0022（34 字节）
+    4      4       会话句柄 0x00000001
+    8      4       封装状态 0
+    12     8       发送上下文
+    20     4       选项 0
+    24     4       接口句柄 0
+    28     2       超时 0xFFFF
+    30     2       项数 1
+    32     2       项类型 0x00B2（未连接数据）
+    34     2       项长 0x0016（22 字节）
+    36     1       CIP 服务码 0x52（Unconnected_Send）
+    37     1       路径长度 3（字）
+    38     6       路径：类 6（20 06）| 实例 1（25 00 01 00）
+    44     1       priority / tick time = 10
+    45     1       timeout ticks = 5
+    46     2       message request size = 8
+    48     8       内嵌 CIP 消息 0e 03 20 01 25 00 2c 01
+    56     1       路由路径大小 0
+    57     1       保留字节 0
+    ====== ========= ==========================================
+    """
+    frame = _build("enip.unconnected_send")
+    assert frame.payload == bytes.fromhex(
+        "6f002200"          # 命令 + 数据块长度
+        "01000000"          # 会话句柄
+        "00000000"          # 封装状态
+        "0000000000000000"  # 发送上下文
+        "00000000"          # 选项
+        "00000000"          # 接口句柄
+        "ffff"              # 超时
+        "0100"              # 项数
+        "b200"              # 项类型 0x00B2
+        "1600"              # 项长 22
+        "5203200625000100"  # CIP 服务码 + 路径长度 + 路径
+        "0a050800"          # priority/tick + timeout ticks + 消息长度
+        "0e03200125002c01"  # 内嵌 CIP 消息
+        "0000"              # 路由路径大小 + 保留字节
+    )
 
 
 def test_every_operation_builds_in_every_declared_variant():
@@ -223,3 +332,14 @@ def test_send_rr_data_carries_the_catalog_cip_service():
     frame = _build("enip.send_rr_data")
     assert frame.payload[36] == 0x0E
     assert frame.metadata["cip_service"] == 0x0E
+
+
+def test_send_rr_data_layout_declares_the_same_cip_service():
+    """布局声明的 CIP 服务码也必须是 0x0E。
+
+    适配器取的是 **catalog 参数**的缺省值（14 = 0x0E），布局里的
+    ``cip_service`` 只是「catalog 没声明该项时的兜底」—— 两者今天都是
+    0x0E，但只钉住 catalog 那一侧的话，把布局里的值改掉不会有任何用例
+    变红（复评变异体 R3b 存活）。这里把布局那一侧也钉死。
+    """
+    assert get_layout("enip_send_rr_data").cip_service == 0x0E
