@@ -7,11 +7,16 @@ CIP 的服务码占 1 字节，最高位留给响应标志（``CIP_SC_RESPONSE_M
 ``服务码 | 0x80``，失败由通用状态承载。
 
 服务码表以 ODVA CIP Vol 1 为准：ODVA 已定义的服务用 ODVA 号，其余
-（规格 §6.1 要求全覆盖的操作）分配合成码。合成码落在 0x20–0x2B（通用）
-与 0x60–0x6C（连接管理器），与三个族的 ODVA 号互不重叠。三个族的码在同一个
-1 字节空间里，全局唯一 —— ``Forward_Close`` 的 ODVA 号 0x4E 与标签服务
-``Read_Modify_Write_Tag`` 撞车，故改用合成码 0x60，并改名
-``CM_Forward_Close_Synthetic`` 以免与 ODVA 的 0x4E 撞名。
+（规格 §6.1 要求全覆盖的操作）分配合成码。合成码落在 0x20–0x2B（通用）；
+连接管理器 0x60–0x6C 里**只有 0x60 是合成码** —— ``0x61``–``0x6C``
+（Unconnected_Send_RRU / Set_Config_Parameter / Get_Config_Parameter /
+CIM_ListIdentity / CIM_ListServices / CIM_ListInterfaces / CIM_RegisterSession /
+CIM_UnRegisterSession / CIM_ListIdentity_All / CIM_ListInterfaces_All /
+Close_Forward_Open / Unconnected_Send_Common）是**真实的 Rockwell CIP 连接
+管理器服务码**，不是合成码。三个族的码在同一个 1 字节空间里，全局唯一 ——
+``Forward_Close`` 的 ODVA 号 0x4E 与标签服务 ``Read_Modify_Write_Tag``
+撞车，故改用合成码 0x60，并改名 ``CM_Forward_Close_Synthetic`` 以免与 ODVA
+的 0x4E 撞名。
 
 通用状态码表抄自 Wireshark ``packet-cip.h`` 的 ``CI_GRC_*``。
 """
