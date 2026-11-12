@@ -50,11 +50,10 @@ COTP_PARAM_CALLED_TSAP = 0xC2
 #: —— type(1) + dst_ref(2) + src_ref(2) + class_opt(1)
 _COTP_FIXED_LEN = 6
 
-#: ISO 8073 的 TPDU 长度参数只允许指数形式（2^n 字节），合法指数 7..13
-_TPDU_EXPONENT_MIN = 7
-_TPDU_EXPONENT_MAX = 13
+#: COTP 变参总长上限 —— 长度字节（LI）只有 1 字节，固定部分 6 + 变参 ≤ 255
+_COTP_PARAMS_MAX = 0xFF - _COTP_FIXED_LEN
 
-#: TPDU 长度的字节数形式：128..8192 的 2 的幂
+#: TPDU 长度的字节数形式：128..8192 的 2 的幂（对应 ISO 8073 的指数 7..13）
 _TPDU_BYTES_MIN = 128
 _TPDU_BYTES_MAX = 8192
 
@@ -81,26 +80,25 @@ def build_cotp_dt(data: bytes, *, eot: bool = True) -> bytes:
 
 
 def _pdu_size_exponent(pdu_size: int) -> int:
-    """协商的 PDU 长度 → ISO 8073 的指数形式（2^n 字节）。
+    """协商的 PDU 长度（**字节数**）→ ISO 8073 的指数形式（2^n 字节）。
 
     变参里放的是**指数**而不是字节数 —— snap7 的 `tpdu_size` 就是指数
-    （0x0A = 2^10 = 1024 字节）。为免调用方在「字节数」与「指数」之间
-    踩坑，两种都收：字节数必须是 128..8192 的 2 的幂。两组取值不重叠
-    （7..13 与 128..8192），不会歧义。
+    （0x0A = 2^10 = 1024 字节）。本函数的入参只收**字节数**：必须是
+    128..8192 范围内的 2 的幂。指数写法不收 —— 一个参数两套语义会静默
+    把错值编成完全不同的 TPDU 长度（`pdu_size=10` 会变成 1024 字节），
+    对字节级必须正确的模块来说，静默错值比报错更糟。
 
     480 **不是**合法的 COTP TPDU 长度 —— 它是 S7 报文层协商的 PDU 长度
     （snap7 的 `Parameter.PDURequest`），属于报文层的事。
     """
-    if _TPDU_EXPONENT_MIN <= pdu_size <= _TPDU_EXPONENT_MAX:
-        return pdu_size
     if (
         _TPDU_BYTES_MIN <= pdu_size <= _TPDU_BYTES_MAX
         and pdu_size & (pdu_size - 1) == 0
     ):
         return pdu_size.bit_length() - 1
     raise ValueError(
-        f"PDU 长度非法：{pdu_size}（COTP 的 TPDU 长度只能是 128..8192 的 2 的幂，"
-        "或 ISO 8073 的指数 7..13；S7 报文层的 PDU 长度如 480 不在这一层）"
+        f"PDU 长度非法：{pdu_size}（COTP 的 TPDU 长度只能是 128..8192 的 2 的幂；"
+        "S7 报文层的 PDU 长度如 480 不在这一层）"
     )
 
 
@@ -109,6 +107,18 @@ def _tsap_param(code: int, tsap: bytes) -> bytes:
     if len(tsap) > 0xFF:
         raise ValueError(f"TSAP 过长：{len(tsap)} 字节（长度字段只有 1 字节，上限 255）")
     return struct.pack(">BB", code, len(tsap)) + tsap
+
+
+def _check_params_len(params: bytes) -> None:
+    """变参总长要装进 1 字节的长度字段 —— 越界要报 ValueError，不能漏出 struct.error。
+
+    单个变参各自的长度字段都是 1 字节，合起来仍然可能顶出长度字节。
+    """
+    if len(params) > _COTP_PARAMS_MAX:
+        raise ValueError(
+            f"COTP 变参过长：{len(params)} 字节（LI 字段只有 1 字节，"
+            f"固定部分 6 字节 + 变参最多 {_COTP_PARAMS_MAX} 字节）"
+        )
 
 
 def _check_ref(name: str, value: int) -> None:
@@ -130,6 +140,8 @@ def build_cotp_cr(
     变参排布照 snap7 客户端 `snap7/connection.py` 的 `_build_cotp_cr`
     （第 293-339 行）：**Calling TSAP → Called TSAP → PDU 长度**。
 
+    `pdu_size` 是 TPDU 长度（**字节数**），必须是 128..8192 范围内的 2 的幂。
+
     长度字节的值是「固定部分 6 字节 + 变参长度」—— 它不含长度字节本身。
     """
     _check_ref("目的引用", dst_ref)
@@ -139,6 +151,7 @@ def build_cotp_cr(
         + _tsap_param(COTP_PARAM_CALLED_TSAP, called_tsap)
         + struct.pack(">BBB", COTP_PARAM_PDU_SIZE, 1, _pdu_size_exponent(pdu_size))
     )
+    _check_params_len(params)
     return (
         struct.pack(
             ">BBHHB",
@@ -165,6 +178,8 @@ def build_cotp_cc(
     变参排布照 snap7 服务端 `snap7/server/__init__.py` 的 `_build_cotp_cc`
     （第 2922-2947 行）：**PDU 长度 → Calling TSAP → Called TSAP** ——
     与客户端构造 CR 的顺序**不同**，本模块两边各自对齐参照系。
+
+    `pdu_size` 是 TPDU 长度（**字节数**），必须是 128..8192 范围内的 2 的幂。
     """
     _check_ref("目的引用", dst_ref)
     _check_ref("源引用", src_ref)
@@ -173,6 +188,7 @@ def build_cotp_cc(
         + _tsap_param(COTP_PARAM_CALLING_TSAP, calling_tsap)
         + _tsap_param(COTP_PARAM_CALLED_TSAP, called_tsap)
     )
+    _check_params_len(params)
     return (
         struct.pack(
             ">BBHHB",

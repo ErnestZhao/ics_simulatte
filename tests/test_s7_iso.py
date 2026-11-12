@@ -10,6 +10,8 @@ S7 全链路是**大端**（TPKT / COTP / S7 头）—— 这与 ENIP 的小端�
 不在测试里 import 它。
 """
 
+import struct
+
 import pytest
 
 from icsgen.protocols.s7 import iso
@@ -261,23 +263,20 @@ def test_cotp_pdu_size_parameter_is_the_iso_8073_exponent():
     assert cr[-3:] == bytes.fromhex("c0010a")
 
 
-def test_cotp_pdu_size_accepts_the_exponent_form_too():
-    """指数形式（7..13）与字节数形式的取值不重叠 —— 两种都收，不会歧义。"""
-    by_bytes = iso.build_cotp_cr(
-        dst_ref=0,
-        src_ref=1,
-        pdu_size=1024,
-        calling_tsap=b"\x01\x00",
-        called_tsap=b"\x01\x02",
-    )
-    by_exponent = iso.build_cotp_cr(
-        dst_ref=0,
-        src_ref=1,
-        pdu_size=0x0A,
-        calling_tsap=b"\x01\x00",
-        called_tsap=b"\x01\x02",
-    )
-    assert by_bytes == by_exponent
+def test_cotp_rejects_the_exponent_form_of_the_pdu_size():
+    """`pdu_size` 只收**字节数** —— 指数写法（10 = 2^10）必须报错。
+
+    两种语义混收会静默把错值编成完全不同的 TPDU 长度：指数 10 会被当成
+    1024 字节，而本意可能只是「10 字节」。
+    """
+    with pytest.raises(ValueError, match="PDU 长度"):
+        iso.build_cotp_cr(
+            dst_ref=0,
+            src_ref=1,
+            pdu_size=0x0A,
+            calling_tsap=b"\x01\x00",
+            called_tsap=b"\x01\x02",
+        )
 
 
 def test_cotp_rejects_a_pdu_size_that_is_not_a_power_of_two():
@@ -354,6 +353,56 @@ def test_cotp_rejects_an_over_long_tsap():
             calling_tsap=b"\x00" * 256,
             called_tsap=b"\x01\x02",
         )
+
+
+# ---- 长度字节（LI）的容量边界 ----
+
+
+def test_cotp_rejects_parameters_that_overflow_the_length_byte():
+    """LI 字节只有 1 字节 —— 变参总长上限 249（固定部分 6 + 变参 ≤ 255）。
+
+    单个 TSAP 的 0xFF 上限挡不住这一类：两个 TSAP 各自合法，合起来仍可能
+    把 LI 顶出 1 字节。这里必须报 `ValueError`，不能漏出 `struct.error`
+    —— 后者不是 `ValueError` 的子类，调用方的 `except ValueError` 接不住。
+    """
+    with pytest.raises(ValueError, match="变参过长") as excinfo:
+        iso.build_cotp_cr(
+            dst_ref=0,
+            src_ref=1,
+            pdu_size=1024,
+            calling_tsap=b"\x00" * 243,
+            called_tsap=b"",
+        )
+    assert not isinstance(excinfo.value, struct.error)
+
+
+def test_cotp_cc_rejects_parameters_that_overflow_the_length_byte():
+    """CC 侧同样受限 —— 两个各 122 字节的 TSAP 合起来就顶出 LI。"""
+    with pytest.raises(ValueError, match="变参过长") as excinfo:
+        iso.build_cotp_cc(
+            dst_ref=0,
+            src_ref=1,
+            pdu_size=1024,
+            calling_tsap=b"\x00" * 122,
+            called_tsap=b"\x00" * 122,
+        )
+    assert not isinstance(excinfo.value, struct.error)
+
+
+def test_cotp_accepts_the_largest_parameter_block_that_fits():
+    """边界内合法：两个 TSAP 合计 242 字节 → LI = 255（1 字节的最大值）。
+
+    用 `>=` 判越界的变异体会把这一条误伤，所以要钉住。
+    """
+    cr = iso.build_cotp_cr(
+        dst_ref=0,
+        src_ref=1,
+        pdu_size=1024,
+        calling_tsap=b"\x00" * 242,
+        called_tsap=b"",
+    )
+    assert cr[0] == 0xFF
+    assert len(cr) == 256
 
 
 # ---- 端到端 ----
