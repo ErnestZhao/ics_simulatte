@@ -15,9 +15,11 @@ snap7 不是本仓的依赖，故这里只引用其字节布局，不在测试�
 """
 
 import struct
+from pathlib import Path
 
 import pytest
 
+from icsgen.protocols.s7 import item as item_mod
 from icsgen.protocols.s7 import s7
 
 
@@ -252,6 +254,43 @@ def test_build_parameters_accepts_the_response_form_without_items():
     assert s7.build_parameters(0x04, 2) == bytes.fromhex("0402")
 
 
+def test_build_parameters_does_not_check_item_length_for_other_functions():
+    """**非**变量规格类功能码不做项长校验 —— 它们的参数块不是项列表。
+
+    `0x1A` Request Download 的参数块是 9 字节的文件标识，不是「项列表」——
+    用「项长 = 项数 × 12」去卡它会误伤一条合法的报文。项长校验只对
+    0x04 Read Var / 0x05 Write Var 生效（它们的参数块真的是项列表）。
+    """
+    file_id = bytes.fromhex("000102030405060708")
+    params = s7.build_parameters(0x1A, 1, file_id)
+    assert params == bytes.fromhex("1a01" "000102030405060708")
+
+
+def test_build_parameters_still_checks_item_length_for_read_and_write_var():
+    """0x04 / 0x05 仍要校验项长 —— 它们的参数块就是「项列表」。"""
+    items = bytes.fromhex("120a10020004000184000000")
+    with pytest.raises(ValueError):
+        s7.build_parameters(0x04, 1, b"\x00" * 11)
+    with pytest.raises(ValueError):
+        s7.build_parameters(0x05, 2, items)
+
+
+def test_request_item_length_constant_has_a_single_definition():
+    """请求项长度（12 字节）全仓**只有一处**定义 —— `item.py` 的 `ITEM_LEN`。
+
+    `s7.py` 直接引用它，不再抄一份：两处各写一个 12，改一处就与另一处
+    不一致了，而这种不一致不会让任何测试变红。
+    """
+    assert s7.ITEM_LEN == item_mod.ITEM_LEN == 12
+    # 拼出来是为了让本测试的源码本身不含那个名字（否则会匹配到自己）
+    legacy_name = "REQUEST_" + "ITEM_LEN"
+    root = Path(__file__).resolve().parents[1]
+    for path in sorted(root.rglob("*.py")):
+        if ".venv" in path.parts or ".git" in path.parts:
+            continue
+        assert legacy_name not in path.read_text(encoding="utf-8"), path
+
+
 def test_build_parameters_reports_a_non_integer_function_code_clearly():
     """功能码不是整数时，报错消息要说得清 —— 不是 struct 的「Unknown format code」。"""
     with pytest.raises(TypeError) as excinfo:
@@ -288,10 +327,42 @@ def test_data_item_of_an_error_carries_no_data():
     """出错的数据项：返回码非 0xFF、长度为 0。
 
     传输尺寸 0x00（NULL）在 snap7 的解析规则里属「按字节计长」那一档 ——
-    长度是 0，两种单位数值相同，但单位必须显式声明（见 `length_unit`）。
+    长度是 0，两种单位数值相同，单位无从体现（见 `length_unit`）。
     """
     item = s7.build_data_item(0x05, 0x00, b"", length_unit=s7.LENGTH_UNIT_BYTE)
     assert item == bytes.fromhex("05000000")
+
+
+def test_data_item_of_zero_length_accepts_either_length_unit():
+    """长度为 0 时**两种单位都放行** —— 单位无从体现，不该报错。
+
+    snap7 的错误项是 `struct.pack(">BBH", rc, 0x00, 0)` —— 传输尺寸 0x00
+    属「按字节计长」那一档。若此时仍按档校验单位，默认的
+    `length_unit='bit'` 就会把这条**合法**的错误项挡下来（ValueError）。
+    """
+    assert s7.build_data_item(0x05, 0x00, b"") == bytes.fromhex("05000000")
+    assert s7.build_data_item(0x05, 0x00, b"", length_unit=s7.LENGTH_UNIT_BYTE) == bytes.fromhex(
+        "05000000"
+    )
+    # 按字节计长的另一档（0x09 = USERDATA）同样放行
+    assert s7.build_data_item(0xFF, 0x09, b"") == bytes.fromhex("ff090000")
+
+
+def test_data_item_of_zero_length_with_a_bit_sized_transport_is_unchanged():
+    """按位计长的传输尺寸 + 空数据 —— 原来就放行，别被改坏。"""
+    item = s7.build_data_item(0xFF, 0x04, b"")
+    assert item == bytes.fromhex("ff040000")
+
+
+def test_data_item_length_unit_error_names_the_unit_to_pass():
+    """单位报错要说清该传哪个 —— 免得调用方猜。
+
+    传输尺寸 0x00 按 snap7 的规则是按「字节」计长，故声明成 `'bit'` 时
+    报错消息里要写明「请显式传 `length_unit='byte'`」。
+    """
+    with pytest.raises(ValueError) as excinfo:
+        s7.build_data_item(0xFF, 0x00, b"\x00")
+    assert "length_unit='byte'" in str(excinfo.value)
 
 
 def test_data_item_rejects_data_that_does_not_fit_the_length_field():

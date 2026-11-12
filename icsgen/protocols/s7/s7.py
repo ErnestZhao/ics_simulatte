@@ -1,7 +1,9 @@
 """S7 报文层 —— S7 头、参数块、数据块与 USERDATA。
 
 本模块只管 S7comm 的**报文**本身；传输层（TPKT + COTP）在 `iso.py`，
-地址项（item spec / 区域码 / 传输尺寸）不在本模块。本模块**不依赖** `iso`。
+地址项（item spec / 区域码 / 传输尺寸）在 `item.py` —— 本模块只从那里取
+**请求项长度**这一个常量（`ITEM_LEN`），地址项本身不在本模块。
+本模块**不依赖** `iso`。
 
 事实依据：python-snap7 3.5.0（母规格 §4.2 指定的语义参照系），逐处核实如下：
 
@@ -55,6 +57,8 @@
     写请求构造（`s7protocol.py` 第 369 行）用的是 {0x03, 0x07, 0x09} ——
     那是上面那档的**子集**（差 0x00 与 0x06，而这两个在写请求里压根不出现），
     故按上面那档做交叉校验不会与写请求构造打架。
+    ⚠️ **长度为 0 时不判单位**（两种单位算出的长度都是 0）—— snap7 的错误项
+    `struct.pack(">BBH", rc, 0x00, 0)` 就靠这条才造得出来。
 
     ⚠️ **奇数长度的项之间要补一个 `0x00` 填充字节**（最后一项不补）—— 那是
     **应答构造侧**的规则，本模块**不**实现（由 Task 6 的 `build_response` 负责）。
@@ -103,6 +107,12 @@ from __future__ import annotations
 
 import struct
 
+#: 请求项长度（字节）—— 变量规格恒为 12 字节：
+#: 0x12 | 0x0A | 语法 | 尺寸 | 个数(2) | DB(2) | 区域 | 地址(3)
+#: ⚠️ 这个常量**只在 `item.py` 里定义一份**（`ITEM_LEN`）—— 本模块引用它，
+#: 不许再抄一份（两处各写一个 12，改一处就与另一处不一致了）。
+from .item import ITEM_LEN
+
 #: 协议标识 —— 恒为 0x32
 PROTOCOL_ID = 0x32
 
@@ -126,10 +136,6 @@ HEADER_LEN_REQUEST = 10
 #: 应答头长度（字节）—— 请求头 + errcls + errcod
 HEADER_LEN_RESPONSE = 12
 
-#: S7 请求项长度（字节）—— 变量规格恒为 12 字节：
-#: 0x12 | 0x0A | 语法 | 尺寸 | 个数(2) | DB(2) | 区域 | 地址(3)
-REQUEST_ITEM_LEN = 12
-
 #: 数据项长度单位 —— 按**位**计（`len(data) * 8`）
 LENGTH_UNIT_BIT = "bit"
 
@@ -142,6 +148,12 @@ LENGTH_UNIT_BYTE = "byte"
 #: 写请求构造（`s7protocol.py` 第 369 行）用的 {0x03, 0x07, 0x09} 是它的子集 ——
 #: 差的那两个（0x00 NULL、0x06 DWORD）在写请求里压根不出现，故按本档做
 #: 交叉校验不会与写请求构造打架。
+#:
+#: ⚠️ **0x03 是 snap7 与 tshark 的分歧点**：snap7 的**两处解析器**把 0x03 当
+#: **字节**计长，本表取 snap7 那一档；**tshark 把 0x03 当「位」计长**。
+#: 本仓模拟器**不产 0x03 的数据项**（snap7 服务端的读应答恒用 0x04、USERDATA
+#: 用 0x09、错误项用 0x00），故不受这个分歧影响；**真要产 0x03 的数据项时
+#: 改用 0x04**（WORD），别踩这条分歧。
 BYTE_LENGTH_TRANSPORT_SIZES = frozenset({0x00, 0x03, 0x06, 0x07, 0x09})
 
 #: 功能码（snap7 `S7Function`；tshark 的 `s7comm.param.func` 与之一致，
@@ -160,6 +172,15 @@ FUNCTIONS = {
     0x29: "PLC Stop",
     0xF0: "Setup Communication",
 }
+
+#: **变量规格类**功能码 —— 只有这两个功能码的参数块是「请求项列表」
+#: （每项恒 12 字节的变量规格，见 `item.py`）。
+#:
+#: 其余功能码（0x1A Request Download、0x1B Download Block、0x1C Download
+#: Ended、0x1D Start Upload、0x1E Upload、0x1F End Upload、0x28 PI-Service
+#: 等）的参数块**各有各的格式**，压根不是项列表 —— 对它们做「项长 = 项数 ×
+#: 12」的校验会误伤（例如 0x1A 的参数块是 9 字节的文件标识）。
+VARIABLE_SPEC_FUNCTIONS = frozenset({0x04, 0x05})
 
 #: 应答数据项的返回码（snap7 `S7_RETURN_CODES`，**21 条**）
 RETURN_CODES = {
@@ -381,12 +402,22 @@ def parse_header(data: bytes) -> dict:
 def build_parameters(func: int, item_count: int, items: bytes = b"") -> bytes:
     """构造参数块：功能码(1) + 项数(1) + 各请求项。
 
-    应答的参数块只有前两字节（项数恒为实际返回的项数，没有请求项）。
+    ⚠️ **本函数只用于「请求形态」** —— 请求形态必须**传满** `items`
+    （项数与项字节数对得上）。
 
-    ⚠️ **请求项恒为 12 字节**（S7 变量规格：0x12 | 0x0A | 语法 | 尺寸 |
-    个数(2) | DB(2) | 区域 | 地址(3)）—— `items` 非空时其长度必须是
-    `item_count * 12`，否则报错：一份「项数说 2、实际只给 1 项」的参数块，
-    对端按项数去切就会切错。
+    ⚠️ **应答形态不要调用本函数** —— 应答的参数块只有「功能码 + 项数」两
+    字节（项数恒为实际返回的项数，**没有请求项字节**），而本函数的签名
+    **分不清请求与应答**：`items` 为空时项长校验被跳过，于是
+    `build_parameters(0x04, 1)` 会产出「项数说 1、实际无项」的 2 字节参数块
+    —— 这在应答形态下是对的，在请求形态下是错的，签名无法消解这个歧义。
+    应答侧请自己拼 `struct.pack(">BB", func, item_count)`（或用 Task 6 的
+    应答构造）。
+
+    ⚠️ **变量规格类功能码的请求项恒为 12 字节**（S7 变量规格：0x12 | 0x0A |
+    语法 | 尺寸 | 个数(2) | DB(2) | 区域 | 地址(3)）—— 这条校验**只对
+    `VARIABLE_SPEC_FUNCTIONS`（0x04 Read Var / 0x05 Write Var）** 生效，
+    因为只有它们的参数块是「项列表」；其余功能码（0x1A Request Download
+    等）的参数块不是项列表，不做项长校验（详见该常量的注释）。
     """
     _check_int("功能码", func)
     if func not in FUNCTIONS:
@@ -397,10 +428,15 @@ def build_parameters(func: int, item_count: int, items: bytes = b"") -> bytes:
         )
     _check_u8("项数", item_count)
     items = _check_bytes("请求项", items)
-    if items and len(items) != item_count * REQUEST_ITEM_LEN:
+    if (
+        func in VARIABLE_SPEC_FUNCTIONS
+        and items
+        and len(items) != item_count * ITEM_LEN
+    ):
         raise ValueError(
-            f"请求项数与项字节数不符：项数 {item_count}、项字节 {len(items)}"
-            f"（S7 请求项恒为 {REQUEST_ITEM_LEN} 字节）"
+            f"变量规格类功能码 0x{func:02X}（{FUNCTIONS[func]}）的请求项数与"
+            f"项字节数不符：项数 {item_count}、项字节 {len(items)}"
+            f"（S7 请求项恒为 {ITEM_LEN} 字节）"
         )
     return struct.pack(">BB", func, item_count) + items
 
@@ -431,6 +467,12 @@ def build_data_item(
 
     声明的单位与传输尺寸对不上时**报 ValueError** —— 不许静默造出错帧。
 
+    ⚠️ **长度为 0 时不做单位交叉校验** —— 长度是 0 时「按位」与「按字节」
+    算出来的长度**都是 0**，单位无从体现，报错只会挡住合法报文。典型例子
+    是 snap7 的**错误项**：`struct.pack(">BBH", rc, 0x00, 0)` —— 传输尺寸
+    0x00 属「按字节计长」那一档，而 0x00 的数据项长度恒为 0，故它必须能
+    用默认的 `length_unit='bit'` 构造出来（两种单位产出的字节完全相同）。
+
     ⚠️ 本函数**不**做项间补零：奇数长度的项之间要补 `0x00`、最后一项不补，
     那是**应答构造侧**的规则（由 Task 6 的 `build_response` 负责）。
     """
@@ -443,16 +485,18 @@ def build_data_item(
             f"{LENGTH_UNIT_BIT!r} / {LENGTH_UNIT_BYTE!r}）"
         )
     byte_sized = transport_size in BYTE_LENGTH_TRANSPORT_SIZES
-    if length_unit == LENGTH_UNIT_BYTE and not byte_sized:
-        raise ValueError(
-            f"传输尺寸 0x{transport_size:02X} 按 snap7 的规则是按「位」计长，"
-            f"不能声明为 {LENGTH_UNIT_BYTE!r}"
-        )
-    if length_unit == LENGTH_UNIT_BIT and byte_sized:
-        raise ValueError(
-            f"传输尺寸 0x{transport_size:02X} 按 snap7 的规则是按「字节」计长，"
-            f"不能声明为 {LENGTH_UNIT_BIT!r}"
-        )
+    # 长度为 0 时单位无从体现（两种单位算出的长度都是 0）—— 不做交叉校验。
+    if data:
+        if length_unit == LENGTH_UNIT_BYTE and not byte_sized:
+            raise ValueError(
+                f"传输尺寸 0x{transport_size:02X} 按 snap7 的规则是按「位」计长，"
+                f"不能声明为 {LENGTH_UNIT_BYTE!r}；请显式传 `length_unit='bit'`"
+            )
+        if length_unit == LENGTH_UNIT_BIT and byte_sized:
+            raise ValueError(
+                f"传输尺寸 0x{transport_size:02X} 按 snap7 的规则是按「字节」计长，"
+                f"不能声明为 {LENGTH_UNIT_BIT!r}；请显式传 `length_unit='byte'`"
+            )
 
     if length_unit == LENGTH_UNIT_BYTE:
         length = len(data)

@@ -232,6 +232,18 @@ def test_byte_length_for_bit_is_one_byte_regardless_of_the_count():
     assert item_mod.byte_length(0x01, 8) == 1
 
 
+def test_byte_length_for_bit_stays_one_byte_for_sixteen_bits():
+    """BIT 恒 1 字节 —— **不**改成 `ceil(count/8)`。
+
+    真实协议里 16 个位是 2 字节，tshark 也把请求项里 BIT 项的 `count` 当
+    **位数**解（`count=16` 显示为 `BIT 16`，占 2 字节）；但已裁定的 S3-6 与
+    规格 §1.5 走 snap7 **服务端**的口径（只读 1 字节），这一口径只对
+    `count ≤ 8` 成立。这一条把那个口径钉住 —— 将来有人「顺手修正」成
+    `(count + 7) // 8` 时，这里会红。
+    """
+    assert item_mod.byte_length(0x01, 16) == 1
+
+
 def test_byte_length_for_the_remaining_sizes_is_one_byte_per_element():
     """其余尺寸（CHAR/TOD/TIME/S5TIME/DATE_AND_TIME/IEC TIMER/IEC COUNTER）按
     1 字节一个元素算 —— 服务端它们落到 `else` 分支（`byte_count = count`）。"""
@@ -331,6 +343,25 @@ def test_parse_item_rejects_a_non_bytes_buffer():
     """类型不对要报 TypeError。"""
     with pytest.raises(TypeError):
         item_mod.parse_item("120a10020004000184000000")
+
+
+def test_parse_item_accepts_an_area_code_outside_the_table():
+    """解析面对的是**对端发来的字节** —— 表外的区域码要照实报出。
+
+    `build_item` 校验白名单（不许拼出对端不认的地址项），`parse_item`
+    **故意不**校验（对端的陌生码不是「非法报文」，只是本仓不认识）。这个
+    **有意的**不对称必须钉住 —— 将来有人做「一致性重构」给 `parse_item`
+    也加上白名单，Task 8 服务端对陌生码的容忍度会**静默**消失，而测试
+    不红。
+    """
+    parsed = item_mod.parse_item(bytes.fromhex("120a10020004000199000000"))
+    assert parsed["area"] == 0x99
+
+
+def test_parse_item_accepts_a_transport_size_outside_the_table():
+    """传输尺寸同理 —— 表外的尺寸照实报出（本仓不认识 ≠ 对端发错了）。"""
+    parsed = item_mod.parse_item(bytes.fromhex("120a10990200040084000000"))
+    assert parsed["transport_size"] == 0x99
 
 
 # ---- 区域码与传输尺寸表 ----

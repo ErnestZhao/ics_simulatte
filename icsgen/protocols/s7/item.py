@@ -42,9 +42,24 @@
   `120a10020004000184000000`（DB1、BYTE、4 个）。
 
   ⚠️ **地址不做「字节地址 × 8」的换算** —— 那是 snap7 `encode_address`
-  （`datatypes.py` 第 92-110 行）按传输尺寸做的换算：位访问是「字节地址 × 8
-  + 位号」，字访问是「字节地址 × 8」，定时器/计数器是「元素序号」。
-  本模块的 `address` 是**线上原值**，换算留给调用方（布局层）。
+  （`datatypes.py` 第 92-110 行）按传输尺寸做的换算。本模块的 `address` 是
+  **线上原值**，换算留给调用方（布局层）。
+
+  ### 三条地址换算规则（供 Task 5/6 的布局与适配器直接引用）
+
+  换算的**责任在知道 transport_size 的那一层**（Task 5/6 的布局与适配器），
+  **不在 `item.py`** —— 本模块的 `address` 是**线上原值**，照给的值写。
+
+  | transport_size | 线上地址 = |
+  |---|---|
+  | BIT (`0x01`) | **位序号**（= 字节地址 × 8 + 位号）—— snap7 的 BIT 分支（`datatypes.py` 第 99-102 行）对单个 start 是恒等变换 |
+  | BYTE / CHAR / WORD / INT / DWORD / DINT / REAL | **字节地址 × 8** |
+  | TIMER / COUNTER (`0x1C` / `0x1D`) | **元素序号**（不乘 8）|
+  | `0x1E` / `0x1F`（IEC TIMER / IEC COUNTER）| 按 snap7 同一个 `else` 分支：**元素序号**（不乘 8）|
+
+  依据：tshark 把 24 位地址一律当**位地址**解（`address.byte` = addr >> 3、
+  `address.bit` = addr & 7），snap7 服务端 `server/__init__.py` 第 1619-1625
+  行用同一套还原。
 
   ⚠️ **DB 号照调用方给的值写**：snap7 客户端对非 DB 区域把 DB 号清零
   （`datatypes.py` 第 119 行），但线上码 `0x85`（实例 DB）同样要带 DB 号，
@@ -90,7 +105,8 @@ snap7 的枚举里没有、来自 tshark 的：`0x0A` TOD、`0x0B` TIME、`0x0C`
 `byte_length` 的口径 = **snap7 服务端把传输尺寸换算成字节数的那段代码**
 （`server/__init__.py` 第 941-949 行、第 1009-1017 行，两处一致）：
 
-  · BIT → **恒 1 字节**（不乘个数）；
+  · BIT → **恒 1 字节**（不乘个数）—— 这一口径只对 `count ≤ 8` 成立，
+    真实协议是 `ceil(count/8)`（详见 `byte_length` 的 docstring）；
   · WORD / INT / TIMER / COUNTER → 个数 × 2；
   · DWORD / DINT / REAL → 个数 × 4；
   · 其余（CHAR / TOD / TIME / S5TIME / DATE_AND_TIME / IEC TIMER /
@@ -184,7 +200,9 @@ TRANSPORT_SIZES: dict[int, str] = {
 
 #: 传输尺寸 → 每个元素的字节宽度 —— 口径照 snap7 服务端
 #: （`server/__init__.py` 第 941-949 行、第 1009-1017 行）。
-#: 表里没有的尺寸按 1 字节一个元素算（服务端的「其余」那档）。
+#: **已登记但未单列宽度的**尺寸按 1 字节一个元素算（服务端的「其余」那档）——
+#: 注意兜底只对**已登记**的尺寸生效：**未知**的尺寸直接报 ValueError
+#: （见 `byte_length`），不会落到这档里。
 _TRANSPORT_SIZE_WIDTH: dict[int, int] = {
     0x04: 2,  # WORD
     0x05: 2,  # INT
@@ -312,6 +330,10 @@ def parse_item(data: bytes) -> dict[str, Any]:
 
     ⚠️ 区域码与传输尺寸**不**校验是否在表里 —— 解析面对的是对端发来的
     字节，遇到表外的新码应当照实报出来，而不是把整个参数块判成非法。
+
+    ⚠️ `syntax_id` **原样报出**，本模块只解析 S7ANY —— 别的语法 ID（0x11、
+    0x12、0x13 …）是**另一种地址项格式**，它们的地址规格长度不是 0x0A，
+    故会在 `spec_len` 校验处报错（不会走到「按 S7ANY 解」的路径上）。
     """
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError(f"地址项必须是字节串，收到 {data!r}（{type(data).__name__}）")
@@ -347,6 +369,12 @@ def byte_length(transport_size: int, count: int) -> int:
 
     ⚠️ 与 snap7 客户端的宽度表 `S7DataTypes.WORD_LEN_SIZE` 有三处不一致
     （BIT、`0x1E`/`0x1F`、TOD 等）—— 详见模块 docstring。**以服务端为准。**
+
+    ⚠️ **BIT 这一口径只对 `count ≤ 8` 成立** —— 真实协议是 `ceil(count/8)`
+    （16 个位占 2 字节）。tshark 把请求项里 BIT 项的 `count` 当**位数**解读
+    （`count=16` 显示为 `BIT 16`，占 2 字节），而 snap7 **服务端**只读 1 字节。
+    本模块维持已裁定的 snap7 服务端口径（裁定 S3-6、规格 §1.5），
+    **不**改成 `(count + 7) // 8`。
     """
     _check_u8("传输尺寸", transport_size)
     if transport_size not in TRANSPORT_SIZES:
