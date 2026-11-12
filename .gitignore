@@ -227,3 +227,6 @@ ics_simulatte/
 
 # Superpowers SDD 工作区（ledger / brief / review package 等草稿）
 .superpowers/
+
+# Claude Code 的本地配置（settings.local.json 是本机权限，不属于源码）
+.claude/
