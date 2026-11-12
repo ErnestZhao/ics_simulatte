@@ -12,9 +12,14 @@
   · `snap7/s7protocol.py` 第 155-192 行 —— 读请求构造（请求头 10 字节）；
   · `snap7/s7protocol.py` 第 291-375 行 —— 写请求构造（请求头 10 字节 + 数据项）；
   · `snap7/s7protocol.py` 第 764-833 行 —— USERDATA 请求的参数块构造；
+  · `snap7/s7protocol.py` 第 1082-1110 行 —— USERDATA 续传请求（12 字节）；
+  · `snap7/s7protocol.py` 第 1636-1641 行 —— USERDATA 应答参数块「必须正好 12 字节」；
+  · `snap7/s7protocol.py` 第 1735-1740 行 —— 数据项长度的分档规则（解析侧）；
   · `snap7/server/__init__.py` 第 844-916 行 —— 应答构造（应答头 12 字节）；
   · `snap7/server/__init__.py` 第 922-980 行 —— 多项读应答（项间补零规则）；
-  · `snap7/server/__init__.py` 第 1533-1583 行 —— USERDATA 请求参数块解析。
+  · `snap7/server/__init__.py` 第 1533-1583 行 —— USERDATA 请求参数块解析；
+  · `snap7/server/__init__.py` 第 1654-1660 行 —— 数据项长度的分档规则（解析侧）；
+  · `snap7/server/__init__.py` 第 2345-2360 行 —— USERDATA 应答参数块（12 字节）。
 
 ⚠️ **S7 全链路是大端**（网络序）—— 与 ENIP 的小端相反，是本项目最容易写错
 的地方。头里的每个多字节字段都是大端。
@@ -39,31 +44,59 @@
 
   · 应答数据项 = **4 字节头 + 数据**：
 
-        struct.pack(">BBH", return_code, transport_size, len(data) * 8) + data
-        #            返回码        传输尺寸      长度（按「位」计）
+        struct.pack(">BBH", return_code, transport_size, length) + data
+        #            返回码        传输尺寸      长度
 
-    ⚠️ **长度按位计**（`len * 8`），不是按字节 —— 照抄 snap7 服务端的应答
-    构造（`server/__init__.py` 第 903 行）。
+    ⚠️ **长度单位随传输尺寸分档**（见 `build_data_item` 的 `length_unit`）：
+    snap7 的**两处解析器**用的是同一档 —— 服务端 `server/__init__.py`
+    第 1654-1660 行、客户端 `s7protocol.py` 第 1735-1740 行都是
+    传输尺寸 ∈ {0x00, 0x03, 0x06, 0x07, 0x09} 按**字节**计长，
+    其余（0x04 / 0x05 …）按**位**计长（`len * 8`）。
+    写请求构造（`s7protocol.py` 第 369 行）用的是 {0x03, 0x07, 0x09} ——
+    那是上面那档的**子集**（差 0x00 与 0x06，而这两个在写请求里压根不出现），
+    故按上面那档做交叉校验不会与写请求构造打架。
 
     ⚠️ **奇数长度的项之间要补一个 `0x00` 填充字节**（最后一项不补）—— 那是
     **应答构造侧**的规则，本模块**不**实现（由 Task 6 的 `build_response` 负责）。
 
-    ⚠️ **USERDATA 的数据项按「字节」计长度**（传输尺寸 `0x09`），不是按位 ——
-    见 `build_data_item` 的说明。
-
 ## USERDATA（rosctr = 0x07，设计规格 §1.6）
 
-参数块有两种形态，**都是线上真实存在的**，选错就与对端不通：
+线上真实存在的参数块**只有一种**：「UC」8 字节形式 —— snap7 的客户端与服务端
+只认这一种（`server/__init__.py` 第 1533-1583 行：`len < 8` 直接放弃解析），
+tshark 也能正确解出（`Parameter: (Request) ->(Block functions) ->(List blocks)`）。
 
-  1. **经典 5 字节形式**：type(1)=0x00 | redundancy(1) | group(1) | subfunction(1) | seq(1)
-     —— 由 `build_userdata_parameters()` 构造。
-  2. **「UC」8 字节形式**：0x00 | 0x01 | 0x12 | len | method | type|group | subfunction | data_ref
-     —— 由 `build_userdata_uc_parameters()` 构造，**snap7 的客户端与服务端
-     只认这一种**（`server/__init__.py` 第 1533-1583 行：`len < 8` 直接放弃解析）。
-     真实 CPU 的 SZL / 块信息请求也走这一种。
+| 用途 | 长度 | 字节 | 出处 |
+|---|---|---|---|
+| 请求（首包） | 8 | `00 01 12 04 11 4X sub 00` | `snap7/s7protocol.py` 第 764-833 行 |
+| 续传请求（follow-up） | 12 | `00 01 12 08 12 4X sub seq 00 00 0000` | `snap7/s7protocol.py` 第 1082-1110 行 |
+| 应答 | 12 | `00 01 12 08 12 8X sub seq ref last errHi errLo` | `snap7/server/__init__.py` 第 2345-2360 行 |
+
+  · 请求与应答由 `build_userdata_uc_parameters()` / `build_userdata_uc_response_parameters()`
+    构造；**续传请求的解析留给 Task 8**（它是多包应答的续问，method 也是 0x12、
+    type|group 高半字节仍是 0x4，区别只在 type|group 与后续四个字段）。
+
+  ⚠️ snap7 **客户端** `s7protocol.py` 第 1636-1641 行对 USERDATA 应答参数块
+  写死「必须**正好 12 字节**」，否则抛 `S7ProtocolError` —— 所以 Task 8 的
+  服务端不能只发 8 字节应答。
+
+另有一处**规格书里的写法**，本仓保留但要知道它的真实地位：
+
+  · **经典 5 字节形式**：type(1)=0x00 | redundancy(1) | group(1) | subfunction(1) | seq(1)
+     —— 由 `build_userdata_parameters()` 构造。**snap7 会拒绝**（不足 8 字节，
+     回错误项 `81 00 00 00`），**tshark 解不出**（解成
+     `Parameter: (Indication) ->(Unknown function group: 0x0a)`）。
+     它只保留以兼容规格 §1.6 的**字面描述**，**不得用于任何真实链路**。
 
 组号与子功能号的取值两处一致（snap7 `S7UserDataGroup` /
-`S7UserDataSubfunction`）—— 见 `USERDATA_GROUPS` / `USERDATA_SUBFUNCTIONS`。
+`S7UserDataSubfunction`）—— 见 `USERDATA_GROUPS` / `USERDATA_SUBFUNCTIONS`；
+其中 Programmer 与 Cyclic Data 两组**本仓暂不支持**（snap7 的子功能表里
+没有它们的子功能号）—— 见 `USERDATA_UNSUPPORTED_GROUPS`。
+
+## 对拍结论
+
+本模块的黄金字节已于 2026-11-12 与 snap7 3.5.0 逐字节对拍：请求头 10 字节、
+应答头 12 字节、`build_parameters`、`build_data_item(0x04)`、
+UC 8 字节请求参数块与 12 字节应答参数块 —— 组 × 子功能全组合 9 组。
 """
 
 from __future__ import annotations
@@ -92,6 +125,24 @@ HEADER_LEN_REQUEST = 10
 
 #: 应答头长度（字节）—— 请求头 + errcls + errcod
 HEADER_LEN_RESPONSE = 12
+
+#: S7 请求项长度（字节）—— 变量规格恒为 12 字节：
+#: 0x12 | 0x0A | 语法 | 尺寸 | 个数(2) | DB(2) | 区域 | 地址(3)
+REQUEST_ITEM_LEN = 12
+
+#: 数据项长度单位 —— 按**位**计（`len(data) * 8`）
+LENGTH_UNIT_BIT = "bit"
+
+#: 数据项长度单位 —— 按**字节**计（`len(data)`）
+LENGTH_UNIT_BYTE = "byte"
+
+#: 按**字节**计长的传输尺寸 —— snap7 两处解析器一致的那一档：
+#: 服务端 `snap7/server/__init__.py` 第 1654-1660 行、客户端
+#: `snap7/s7protocol.py` 第 1735-1740 行都是 {0x00, 0x03, 0x06, 0x07, 0x09}。
+#: 写请求构造（`s7protocol.py` 第 369 行）用的 {0x03, 0x07, 0x09} 是它的子集 ——
+#: 差的那两个（0x00 NULL、0x06 DWORD）在写请求里压根不出现，故按本档做
+#: 交叉校验不会与写请求构造打架。
+BYTE_LENGTH_TRANSPORT_SIZES = frozenset({0x00, 0x03, 0x06, 0x07, 0x09})
 
 #: 功能码（snap7 `S7Function`；tshark 的 `s7comm.param.func` 与之一致，
 #: 另列 `0x00` = CPU services）
@@ -145,6 +196,12 @@ USERDATA_GROUPS = {
     0x07: "Clock",
 }
 
+#: **本仓暂不支持**的 USERDATA 组 —— snap7 的 `S7UserDataSubfunction` 里
+#: 没有给 Programmer（0x01）与 Cyclic Data（0x02）两组列出任何子功能号，
+#: 故这两组造不出合法参数块。表里留着它们是为了与 snap7 的组表对齐，
+#: 但必须标出来 —— 不许让人以为能造。
+USERDATA_UNSUPPORTED_GROUPS = frozenset({0x01, 0x02})
+
 #: USERDATA 子功能号（snap7 `S7UserDataSubfunction`）—— 组号 → {子功能号: 名称}
 USERDATA_SUBFUNCTIONS = {
     0x03: {
@@ -176,9 +233,30 @@ USERDATA_UC_METHOD_RESPONSE = 0x12
 #: USERDATA「UC」形式里 type|group 字节的高半字节（请求）
 USERDATA_UC_TYPE_REQUEST = 0x4
 
+#: USERDATA「UC」形式里 type|group 字节的高半字节（应答）
+USERDATA_UC_TYPE_RESPONSE = 0x8
+
+
+def _check_int(name: str, value: int) -> None:
+    """字段必须是整数 —— 类型不对抛 TypeError，不许漏出 struct.error。
+
+    为什么类型错用 TypeError、取值越界用 ValueError：前者是「传错了东西」，
+    后者是「东西不对」；Python 内置（`int`、`struct` 等）也是这个分法，
+    本仓 `icsgen/transport/session.py` 的 `_check_isn` 同样以 TypeError
+    报类型错。调用方 `except (TypeError, ValueError)` 两种都能抓住。
+
+    `bool` 是 `int` 的子类，但 `True` 不会是合法的协议字段值 —— 与
+    `icsgen/transport/session.py` 一致，把 bool 拒掉。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"{name}必须是整数，收到 {value!r}（{type(value).__name__}）"
+        )
+
 
 def _check_rosctr(rosctr: int) -> None:
     """rosctr 只能是 1/2/3/7 —— 别的值是拼错的，不许编出去。"""
+    _check_int("rosctr", rosctr)
     if rosctr not in ROSCTR_NAMES:
         raise ValueError(
             f"rosctr 非法：{rosctr}（只能是 "
@@ -189,14 +267,25 @@ def _check_rosctr(rosctr: int) -> None:
 
 def _check_u16(name: str, value: int) -> None:
     """2 字节字段的取值域 —— 越界要报 ValueError，不能漏出 struct.error。"""
+    _check_int(name, value)
     if not 0 <= value <= 0xFFFF:
         raise ValueError(f"{name}越界：{value}（取值 0..65535）")
 
 
 def _check_u8(name: str, value: int) -> None:
     """1 字节字段的取值域 —— 同上。"""
+    _check_int(name, value)
     if not 0 <= value <= 0xFF:
         raise ValueError(f"{name}越界：{value}（取值 0..255）")
+
+
+def _check_bytes(name: str, value: bytes) -> bytes:
+    """数据本体必须是字节串 —— 类型不对抛 TypeError。"""
+    if not isinstance(value, (bytes, bytearray)):
+        raise TypeError(
+            f"{name}必须是字节串，收到 {value!r}（{type(value).__name__}）"
+        )
+    return bytes(value)
 
 
 def build_header(
@@ -293,7 +382,13 @@ def build_parameters(func: int, item_count: int, items: bytes = b"") -> bytes:
     """构造参数块：功能码(1) + 项数(1) + 各请求项。
 
     应答的参数块只有前两字节（项数恒为实际返回的项数，没有请求项）。
+
+    ⚠️ **请求项恒为 12 字节**（S7 变量规格：0x12 | 0x0A | 语法 | 尺寸 |
+    个数(2) | DB(2) | 区域 | 地址(3)）—— `items` 非空时其长度必须是
+    `item_count * 12`，否则报错：一份「项数说 2、实际只给 1 项」的参数块，
+    对端按项数去切就会切错。
     """
+    _check_int("功能码", func)
     if func not in FUNCTIONS:
         raise ValueError(
             f"功能码非法：0x{func:02X}（已知："
@@ -301,40 +396,94 @@ def build_parameters(func: int, item_count: int, items: bytes = b"") -> bytes:
             + "）"
         )
     _check_u8("项数", item_count)
+    items = _check_bytes("请求项", items)
+    if items and len(items) != item_count * REQUEST_ITEM_LEN:
+        raise ValueError(
+            f"请求项数与项字节数不符：项数 {item_count}、项字节 {len(items)}"
+            f"（S7 请求项恒为 {REQUEST_ITEM_LEN} 字节）"
+        )
     return struct.pack(">BB", func, item_count) + items
 
 
-def build_data_item(return_code: int, transport_size: int, data: bytes) -> bytes:
+def build_data_item(
+    return_code: int,
+    transport_size: int,
+    data: bytes,
+    *,
+    length_unit: str = LENGTH_UNIT_BIT,
+) -> bytes:
     """构造应答数据项：返回码(1) + 传输尺寸(1) + 长度(2) + 数据。
 
-    ⚠️ **长度按「位」计**（`len(data) * 8`）—— 照 snap7 服务端的应答构造
-    （`snap7/server/__init__.py` 第 903 行）。
+    ⚠️ **长度单位随传输尺寸分档** —— 这一档必须与 snap7 对齐，否则是
+    **静默错帧**（不报错、不告警，对端按另一档切片只拿到 1/8 的数据）：
+
+      · `length_unit="byte"`（按字节，`len(data)`）—— 用于传输尺寸
+        ∈ {0x00, 0x03, 0x06, 0x07, 0x09}；
+      · `length_unit="bit"`（按位，`len(data) * 8`）—— 用于其余传输尺寸
+        （0x04 / 0x05 …）。
+
+    那档尺寸集合取自 snap7 的**两处解析器**（服务端
+    `snap7/server/__init__.py` 第 1654-1660 行、客户端 `snap7/s7protocol.py`
+    第 1735-1740 行）—— 两处一致，都是 {0x00, 0x03, 0x06, 0x07, 0x09}。
+    写请求构造（`s7protocol.py` 第 369 行）用的是 {0x03, 0x07, 0x09}，那是
+    上面那档的**子集**（差 0x00 与 0x06，而这两个在写请求里压根不出现），
+    故按上面那档做校验不会与写请求构造打架。
+
+    声明的单位与传输尺寸对不上时**报 ValueError** —— 不许静默造出错帧。
 
     ⚠️ 本函数**不**做项间补零：奇数长度的项之间要补 `0x00`、最后一项不补，
     那是**应答构造侧**的规则（由 Task 6 的 `build_response` 负责）。
-
-    ⚠️ **USERDATA 的数据项按「字节」计长度**（传输尺寸 `0x09`）—— 与这里的
-    「按位」不同（snap7 服务端 `server/__init__.py` 第 2367 行）。本函数只按位计，
-    USERDATA 的数据项要另构造。
     """
     _check_u8("返回码", return_code)
     _check_u8("传输尺寸", transport_size)
-    bit_length = len(data) * 8
-    if bit_length > 0xFFFF:
+    data = _check_bytes("数据", data)
+    if length_unit not in (LENGTH_UNIT_BIT, LENGTH_UNIT_BYTE):
         raise ValueError(
-            f"数据项过长：{len(data)} 字节（长度字段只有 2 字节且按位计，"
-            "上限 8191 字节）"
+            f"长度单位非法：{length_unit!r}（只能是 "
+            f"{LENGTH_UNIT_BIT!r} / {LENGTH_UNIT_BYTE!r}）"
         )
-    return struct.pack(">BBH", return_code, transport_size, bit_length) + data
+    byte_sized = transport_size in BYTE_LENGTH_TRANSPORT_SIZES
+    if length_unit == LENGTH_UNIT_BYTE and not byte_sized:
+        raise ValueError(
+            f"传输尺寸 0x{transport_size:02X} 按 snap7 的规则是按「位」计长，"
+            f"不能声明为 {LENGTH_UNIT_BYTE!r}"
+        )
+    if length_unit == LENGTH_UNIT_BIT and byte_sized:
+        raise ValueError(
+            f"传输尺寸 0x{transport_size:02X} 按 snap7 的规则是按「字节」计长，"
+            f"不能声明为 {LENGTH_UNIT_BIT!r}"
+        )
+
+    if length_unit == LENGTH_UNIT_BYTE:
+        length = len(data)
+        max_bytes = 0xFFFF
+        unit_name = "字节"
+    else:
+        length = len(data) * 8
+        max_bytes = 0xFFFF // 8
+        unit_name = "位"
+    if len(data) > max_bytes:
+        raise ValueError(
+            f"数据项过长：{len(data)} 字节（长度字段只有 2 字节且按{unit_name}计，"
+            f"上限 {max_bytes} 字节）"
+        )
+    return struct.pack(">BBH", return_code, transport_size, length) + data
 
 
 def _check_userdata(group: int, subfunction: int) -> None:
     """组号与子功能号必须是表里的组合 —— 子功能号在组之间是重复的。"""
+    _check_int("USERDATA 组号", group)
+    _check_int("USERDATA 子功能号", subfunction)
     if group not in USERDATA_GROUPS:
         raise ValueError(
             f"USERDATA 组号非法：0x{group:02X}（已知："
             + " / ".join(f"0x{k:02X}" for k in USERDATA_GROUPS)
             + "）"
+        )
+    if group in USERDATA_UNSUPPORTED_GROUPS:
+        raise ValueError(
+            f"USERDATA 组号 0x{group:02X}（{USERDATA_GROUPS[group]}）本仓暂不支持"
+            "—— snap7 的子功能表里没有这一组的子功能号"
         )
     if subfunction not in USERDATA_SUBFUNCTIONS.get(group, {}):
         raise ValueError(
@@ -354,8 +503,10 @@ def build_userdata_parameters(
 
     布局：type(1)=0x00 | redundancy(1) | group(1) | subfunction(1) | seq(1)。
 
-    ⚠️ **snap7 的客户端与服务端只认「UC」8 字节形式**（见
-    `build_userdata_uc_parameters`）—— 要与 snap7 互通必须用那一种。
+    ⚠️ **这不是线上形态** —— snap7 的客户端与服务端只认「UC」8 字节形式
+    （见 `build_userdata_uc_parameters`）：不足 8 字节直接放弃解析，tshark 也
+    解不出（解成 `Unknown function group`）。本函数只保留以兼容规格 §1.6 的
+    **字面描述**，**不得用于任何真实链路**。
     """
     _check_userdata(group, subfunction)
     _check_u8("冗余标识", redundancy_id)
@@ -392,4 +543,55 @@ def build_userdata_uc_parameters(group: int, subfunction: int, *, data_ref: int 
         type_group,
         subfunction,
         data_ref,
+    )
+
+
+def build_userdata_uc_response_parameters(
+    group: int,
+    subfunction: int,
+    *,
+    seq: int = 0,
+    data_ref: int = 0,
+    last_data_unit: int = 0,
+    error_code: int = 0,
+) -> bytes:
+    """构造 USERDATA 的**「UC」12 字节应答**参数块 —— snap7 服务端发的那一种。
+
+    布局：`00 | 01 | 12 | 08 | 12 | 8X | sub | seq | ref | last | errHi | errLo`
+
+      · 第 3 字节是类型头 `0x12`，第 4 字节的长度恒为 `0x08`（其后 8 字节）；
+      · 第 5 字节是方法 `0x12`（应答）—— 请求是 `0x11`；
+      · 第 6 字节是 type|group —— 高半字节 `0x8`（应答），低半字节是组号；
+      · 第 7 字节是序列号，第 8 字节是数据单元引用，第 9 字节是末块标志；
+      · 末尾两字节是错误码（高字节在前）。
+
+    ⚠️ **必须正好 12 字节** —— snap7 客户端 `s7protocol.py` 第 1636-1641 行
+    写死这个长度，少一个字节就抛 `S7ProtocolError`（8 字节的应答参数块必被拒）。
+
+    字节依据：`snap7/server/__init__.py` 第 2345-2360 行。
+
+    📌 同长度的**续传请求**（多包应答的续问，`s7protocol.py` 第 1082-1110 行）
+    布局相同，但 method 也是 `0x12`、type|group 高半字节仍是 `0x4`（请求），
+    且 data_ref 落在序列号那一字节 —— 它的**解析**留给 Task 8。
+    """
+    _check_userdata(group, subfunction)
+    _check_u8("序列号", seq)
+    _check_u8("数据单元引用", data_ref)
+    _check_u8("末块标志", last_data_unit)
+    _check_u16("错误码", error_code)
+    type_group = (USERDATA_UC_TYPE_RESPONSE << 4) | group
+    return struct.pack(
+        ">BBBBBBBBBBBB",
+        0x00,
+        0x01,
+        USERDATA_UC_TYPE_HEADER,
+        0x08,
+        USERDATA_UC_METHOD_RESPONSE,
+        type_group,
+        subfunction,
+        seq,
+        data_ref,
+        last_data_unit,
+        (error_code >> 8) & 0xFF,
+        error_code & 0xFF,
     )

@@ -6,9 +6,11 @@ S7 全链路是**大端**（网络序）—— 与 ENIP 的小端相反，这是
 
 黄金值的出处：python-snap7 3.5.0 的
   · `snap7/s7protocol.py`（枚举与请求构造：第 20-100 行、第 155-192 行、
-    第 291-375 行、第 764-833 行），
+    第 291-375 行、第 764-833 行、第 1082-1110 行、第 1636-1641 行、
+    第 1735-1740 行），
   · `snap7/server/__init__.py`（应答构造：第 844-916 行、USERDATA 解析：
-    第 1533-1583 行）。
+    第 1533-1583 行、长度分档规则：第 1654-1660 行、USERDATA 应答：
+    第 2345-2360 行）。
 snap7 不是本仓的依赖，故这里只引用其字节布局，不在测试里 import 它。
 """
 
@@ -131,6 +133,14 @@ def test_parse_header_reads_a_request_header():
     assert parsed["errcod"] == 0
 
 
+def test_parse_header_reports_the_request_header_length():
+    """`header_len` 是调用方唯一能知道「参数块从哪开始」的依据 —— 头长随 rosctr
+    在 10 / 12 字节之间变（请求与 USERDATA 是 10，应答是 12）。"""
+    parsed = s7.parse_header(bytes.fromhex("320100000001000e0000"))
+    assert parsed["header_len"] == s7.HEADER_LEN_REQUEST
+    assert parsed["header_len"] == 10
+
+
 def test_parse_header_reads_a_response_header():
     """应答头多两字节错误类/错误码。"""
     parsed = s7.parse_header(bytes.fromhex("320300000001000200088104"))
@@ -139,6 +149,23 @@ def test_parse_header_reads_a_response_header():
     assert parsed["datlg"] == 8
     assert parsed["errcls"] == 0x81
     assert parsed["errcod"] == 0x04
+
+
+def test_parse_header_reports_the_response_header_length():
+    """应答头 12 字节 —— 参数块从第 13 字节开始。"""
+    parsed = s7.parse_header(bytes.fromhex("320300000001000200088104"))
+    assert parsed["header_len"] == s7.HEADER_LEN_RESPONSE
+    assert parsed["header_len"] == 12
+
+
+def test_parse_header_reads_a_userdata_header():
+    """USERDATA 走 10 字节头那条分支 —— 它的头里没有错误类/错误码两字节。"""
+    parsed = s7.parse_header(bytes.fromhex("32070000000100080004"))
+    assert parsed["rosctr"] == s7.ROSCTR_USERDATA
+    assert parsed["header_len"] == s7.HEADER_LEN_REQUEST
+    assert parsed["header_len"] == 10
+    assert parsed["errcls"] == 0
+    assert parsed["errcod"] == 0
 
 
 def test_parse_header_rejects_a_wrong_protocol_id():
@@ -205,6 +232,35 @@ def test_build_parameters_rejects_an_unknown_function_code():
         s7.build_parameters(0x99, 1)
 
 
+def test_build_parameters_rejects_an_item_count_that_does_not_match_the_items():
+    """项数与项字节数对不上必须报错 —— 静默产出一份「项数说 2、实际只给 1 项」的
+    参数块，对端按项数去切就会切错。"""
+    items = bytes.fromhex("120a10020004000184000000")
+    with pytest.raises(ValueError) as excinfo:
+        s7.build_parameters(0x04, 2, items)
+    assert not isinstance(excinfo.value, struct.error)
+
+
+def test_build_parameters_rejects_items_that_are_not_twelve_bytes_each():
+    """S7 的请求项恒为 12 字节（变量规格）—— 长度不是 12 的倍数要报错。"""
+    with pytest.raises(ValueError):
+        s7.build_parameters(0x04, 1, b"\x00" * 11)
+
+
+def test_build_parameters_accepts_the_response_form_without_items():
+    """应答的参数块只有功能码与项数 —— 没有项字节可校验，不许报错。"""
+    assert s7.build_parameters(0x04, 2) == bytes.fromhex("0402")
+
+
+def test_build_parameters_reports_a_non_integer_function_code_clearly():
+    """功能码不是整数时，报错消息要说得清 —— 不是 struct 的「Unknown format code」。"""
+    with pytest.raises(TypeError) as excinfo:
+        s7.build_parameters(0.04, 1)
+    message = str(excinfo.value)
+    assert "功能码" in message
+    assert "float" in message
+
+
 # ---- 数据块 ----
 
 
@@ -229,8 +285,12 @@ def test_data_item_matches_the_snap7_server_golden_bytes():
 
 
 def test_data_item_of_an_error_carries_no_data():
-    """出错的数据项：返回码非 0xFF、长度为 0。"""
-    item = s7.build_data_item(0x05, 0x00, b"")
+    """出错的数据项：返回码非 0xFF、长度为 0。
+
+    传输尺寸 0x00（NULL）在 snap7 的解析规则里属「按字节计长」那一档 ——
+    长度是 0，两种单位数值相同，但单位必须显式声明（见 `length_unit`）。
+    """
+    item = s7.build_data_item(0x05, 0x00, b"", length_unit=s7.LENGTH_UNIT_BYTE)
     assert item == bytes.fromhex("05000000")
 
 
@@ -242,6 +302,67 @@ def test_data_item_rejects_data_that_does_not_fit_the_length_field():
     with pytest.raises(ValueError) as excinfo:
         s7.build_data_item(0xFF, 0x04, b"\x00" * 8192)
     assert not isinstance(excinfo.value, struct.error)
+
+
+# ---- 数据项的长度单位（按位 / 按字节） ----
+
+
+def test_data_item_byte_unit_counts_the_length_in_bytes():
+    """USERDATA 的数据项按**字节**计长 —— 28 字节的数据长度字段是 0x1c，不是 0xe0。
+
+    写错的后果是「静默错帧」：不报错、不告警，对端按字节切片只拿到 1/8 的数据。
+    """
+    item = s7.build_data_item(0xFF, 0x09, b"\x00" * 28, length_unit=s7.LENGTH_UNIT_BYTE)
+    assert item[:4] == bytes.fromhex("ff09001c")
+    assert len(item) == 4 + 28
+
+
+def test_data_item_byte_unit_matches_the_snap7_userdata_golden_bytes():
+    """snap7 服务端 USERDATA 应答的数据项是 `struct.pack(">BBH", 0xFF, 0x09, len(data))`
+    （server/__init__.py 第 2367 行）—— 长度是**字节**。"""
+    data = bytes(range(28))
+    item = s7.build_data_item(0xFF, 0x09, data, length_unit=s7.LENGTH_UNIT_BYTE)
+    assert item == bytes.fromhex("ff09001c") + data
+
+
+def test_data_item_rejects_the_bit_unit_for_a_byte_sized_transport():
+    """按字节计长的传输尺寸配「按位」声明 —— 必须报错，不许静默造出错帧。"""
+    for transport_size in sorted(s7.BYTE_LENGTH_TRANSPORT_SIZES):
+        with pytest.raises(ValueError) as excinfo:
+            s7.build_data_item(0xFF, transport_size, b"\x00" * 28)
+        assert not isinstance(excinfo.value, struct.error)
+
+
+def test_data_item_rejects_the_byte_unit_for_a_bit_sized_transport():
+    """按位计长的传输尺寸配「按字节」声明 —— 同样要报错（交叉校验是双向的）。"""
+    for transport_size in (0x01, 0x02, 0x04, 0x05, 0x08):
+        with pytest.raises(ValueError):
+            s7.build_data_item(
+                0xFF, transport_size, b"\x00" * 28, length_unit=s7.LENGTH_UNIT_BYTE
+            )
+
+
+def test_data_item_byte_unit_allows_the_full_length_field():
+    """按字节计长时上限是 65535 字节（不是按位的 8191）。"""
+    item = s7.build_data_item(
+        0xFF, 0x09, b"\x00" * 0xFFFF, length_unit=s7.LENGTH_UNIT_BYTE
+    )
+    assert item[2:4] == b"\xff\xff"
+
+
+def test_data_item_byte_unit_rejects_data_that_does_not_fit():
+    """按字节计长时超过 65535 字节要报 ValueError —— 不能漏出 struct.error。"""
+    with pytest.raises(ValueError) as excinfo:
+        s7.build_data_item(
+            0xFF, 0x09, b"\x00" * 0x10000, length_unit=s7.LENGTH_UNIT_BYTE
+        )
+    assert not isinstance(excinfo.value, struct.error)
+
+
+def test_data_item_rejects_an_unknown_length_unit():
+    """长度单位只能是 bit / byte —— 别的写法是拼错了。"""
+    with pytest.raises(ValueError):
+        s7.build_data_item(0xFF, 0x04, b"", length_unit="bits")
 
 
 # ---- 功能码与返回码表 ----
@@ -353,8 +474,13 @@ def test_userdata_subfunctions_match_snap7():
     }
 
 
-def test_userdata_parameter_block_is_five_bytes():
-    """USERDATA 参数块：type(1)=0x00 | redundancy(1) | group(1) | subfunction(1) | seq(1)。"""
+def test_userdata_parameter_block_is_five_bytes_spec_literal_form():
+    """USERDATA 的**经典 5 字节**参数块 —— 规格 §1.6 的**字面形态**。
+
+    ⚠️ 这**不是线上形态**：snap7 不足 8 字节就放弃解析（回错误项
+    `81 00 00 00`），tshark 也解不出（解成 `Unknown function group`）。
+    保留它只为兼容规格 §1.6 的字面描述，**不得用于任何真实链路**。
+    """
     params = s7.build_userdata_parameters(0x04, 0x01, seq=0x11)
     assert params == bytes.fromhex("0000040111")
     assert len(params) == 5
@@ -397,3 +523,123 @@ def test_build_userdata_parameters_rejects_an_unknown_subfunction():
     with pytest.raises(ValueError, match="子功能号"):
         s7.build_userdata_parameters(0x04, 0x03)
     assert s7.build_userdata_parameters(0x03, 0x03) == bytes.fromhex("0000030300")
+
+
+# ---- USERDATA 12 字节应答参数块 ----
+
+
+def test_userdata_uc_response_parameter_block_matches_the_snap7_server_golden_bytes():
+    """snap7 服务端的 USERDATA 应答参数块（server/__init__.py 第 2345-2360 行）
+    —— 12 字节：`00 01 12 08 12 8X sub seq ref last errHi errLo`。
+
+    snap7 客户端 `s7protocol.py` 第 1636-1641 行写死「USERDATA 应答参数块必须
+    正好 12 字节」，少一个字节就抛 `S7ProtocolError` —— 8 字节应答必被拒。
+    """
+    params = s7.build_userdata_uc_response_parameters(0x04, 0x01, seq=0x03)
+    assert params == bytes.fromhex("000112081284010300000000")
+    assert len(params) == 12
+
+
+def test_userdata_uc_response_parameter_block_marks_the_type_as_response():
+    """应答的 type|group 字节高半字节是 0x8（请求是 0x4）。"""
+    params = s7.build_userdata_uc_response_parameters(0x03, 0x02)
+    assert params[4] == s7.USERDATA_UC_METHOD_RESPONSE
+    assert params[5] == 0x83
+
+
+def test_userdata_uc_response_parameter_block_carries_the_data_unit_reference():
+    """seq / data_ref / last_data_unit 依次落在第 8、9、10 字节（0 基）。"""
+    params = s7.build_userdata_uc_response_parameters(
+        0x04, 0x01, seq=0x07, data_ref=0x05, last_data_unit=0x01
+    )
+    assert params[7] == 0x07
+    assert params[8] == 0x05
+    assert params[9] == 0x01
+
+
+def test_userdata_uc_response_parameter_block_carries_the_error_code():
+    """错误码占末尾两字节 —— 高字节在前。"""
+    params = s7.build_userdata_uc_response_parameters(0x04, 0x01, error_code=0x1234)
+    assert params[10:12] == bytes.fromhex("1234")
+
+
+def test_userdata_uc_response_method_constant_is_not_dead():
+    """USERDATA_UC_METHOD_RESPONSE 必须真的被构造用上 —— 死常量说明这块做了一半。"""
+    assert s7.USERDATA_UC_METHOD_RESPONSE == 0x12
+    params = s7.build_userdata_uc_response_parameters(0x03, 0x01)
+    assert params[4] == s7.USERDATA_UC_METHOD_RESPONSE
+
+
+def test_userdata_uc_response_parameter_block_rejects_an_unknown_group():
+    """组号校验对 12 字节应答参数块同样生效。"""
+    with pytest.raises(ValueError, match="组号"):
+        s7.build_userdata_uc_response_parameters(0x06, 0x01)
+
+
+# ---- 异常类型 ----
+
+
+def test_build_header_rejects_a_non_integer_rosctr():
+    """类型不对要报 TypeError —— 不能漏出 struct.error（后者不是 TypeError）。"""
+    with pytest.raises(TypeError) as excinfo:
+        s7.build_header(1.0)
+    assert not isinstance(excinfo.value, struct.error)
+
+
+def test_build_header_rejects_non_integer_field_values():
+    """头里的每个数值字段都要挡住非整数。"""
+    with pytest.raises(TypeError):
+        s7.build_header(s7.ROSCTR_JOB, parlg=1.5)
+    with pytest.raises(TypeError):
+        s7.build_header(s7.ROSCTR_JOB, pduref="1")
+    with pytest.raises(TypeError):
+        s7.build_header(s7.ROSCTR_JOB, errcls=0.0)
+
+
+def test_build_parameters_rejects_non_integer_fields():
+    """参数块的两个数值字段都要挡住非整数。"""
+    with pytest.raises(TypeError):
+        s7.build_parameters(4, 1.0)
+    with pytest.raises(TypeError):
+        s7.build_parameters(0x04, "1")
+
+
+def test_build_data_item_rejects_non_integer_fields():
+    """数据项的返回码与传输尺寸都要挡住非整数。"""
+    with pytest.raises(TypeError):
+        s7.build_data_item(0xFF, 4.0, b"")
+    with pytest.raises(TypeError):
+        s7.build_data_item(0.5, 0x04, b"")
+
+
+def test_build_userdata_parameters_rejects_non_integer_fields():
+    """USERDATA 的组号与子功能号也要挡住非整数 —— 报错消息里要看得见类型。"""
+    with pytest.raises(TypeError) as excinfo:
+        s7.build_userdata_parameters(0.04, 1)
+    message = str(excinfo.value)
+    assert "组号" in message
+    assert "float" in message
+
+
+def test_build_userdata_uc_response_parameters_rejects_non_integer_fields():
+    """12 字节应答参数块的数值字段同样要挡住非整数。"""
+    with pytest.raises(TypeError):
+        s7.build_userdata_uc_response_parameters(0x04, 0x01, error_code=1.5)
+    with pytest.raises(TypeError):
+        s7.build_userdata_uc_response_parameters(0x04, 0x01, seq="1")
+
+
+# ---- 暂不支持的 USERDATA 组 ----
+
+
+def test_userdata_groups_without_subfunctions_are_marked_unsupported():
+    """Programmer（0x01）与 Cyclic Data（0x02）两组在 snap7 的
+    `S7UserDataSubfunction` 里没有任何子功能号 —— 表里 advertise 了用不了的码，
+    必须标出来，不许让人以为能造。"""
+    assert s7.USERDATA_UNSUPPORTED_GROUPS == frozenset({0x01, 0x02})
+    with pytest.raises(ValueError, match="暂不支持"):
+        s7.build_userdata_parameters(0x01, 0x01)
+    with pytest.raises(ValueError, match="暂不支持"):
+        s7.build_userdata_uc_parameters(0x02, 0x01)
+    with pytest.raises(ValueError, match="暂不支持"):
+        s7.build_userdata_uc_response_parameters(0x01, 0x01)
