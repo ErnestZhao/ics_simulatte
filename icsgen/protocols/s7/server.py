@@ -34,6 +34,10 @@ snap7 的服务端是**纯 Python 的 ISO-on-TCP 实现**（`snap7/server/__init
 
 ⚠️ snap7 服务端**没有实例 DB（0x85）**那一档 —— 换算不成，明确报错。
 
+换算表与换算函数在 **`areas.py`**（**不依赖 snap7** 的小模块）—— 这样
+「线上 0x84 → 服务端 5」这条裁定在**没装 snap7 的环境里也测得到**，不必
+让整个测试文件跟着 snap7 一起跳过。本模块从这里导入。
+
 ## 客户端侧的握手辅助
 
 互通校验要「本仓自研编码 → snap7 服务端 → snap7 客户端读回同样的值」，
@@ -58,28 +62,24 @@ from collections.abc import Callable
 from typing import Any
 
 from . import iso
+from .areas import AREA_DB, NON_DB_AREAS, WIRE_TO_SRV_AREA, srv_area_value
 
 logger = logging.getLogger(__name__)
 
-#: **线上区域码 → snap7 服务端区域码（`SrvArea` 的取值）** —— 裁定 S3-3。
-#:
-#: ⚠️ 这两套码**不是一回事**：线上 DB 是 `0x84`（132），服务端 DB 是 5。
-#: 传错直接 `ValueError: Unsupported area: 132`（snap7 的
-#: `register_area` 找不到映射就抛这个）。
-WIRE_TO_SRV_AREA: dict[int, int] = {
-    0x81: 0,  # PE —— 过程输入 I
-    0x82: 1,  # PA —— 过程输出 Q
-    0x83: 2,  # MK —— 标志位 M
-    0x1C: 3,  # CT —— 计数器 C
-    0x1D: 4,  # TM —— 定时器 T
-    0x84: 5,  # DB —— 数据块（**不是 4**，4 是 TM）
-}
-
-#: 线上 DB 区域码
-AREA_DB = 0x84
-
-#: 非 DB 的区域（线上码）—— 这些区域没有 DB 号，服务端按索引 0 注册。
-NON_DB_AREAS: tuple[int, ...] = (0x81, 0x82, 0x83, 0x1C, 0x1D)
+__all__ = [
+    "AREA_DB",
+    "AREA_SIZE",
+    "DEFAULT_DB_NUMBERS",
+    "NON_DB_AREAS",
+    "S7PlcServer",
+    "Snap7UnavailableError",
+    "WIRE_TO_SRV_AREA",
+    "exchange",
+    "open_iso_session",
+    "run_s7_server",
+    "srv_area",
+    "srv_area_value",
+]
 
 #: 区域大小（字节）—— **依据本仓 catalog 的参数上界**：
 #: `address` 的上界是 2097151（字节地址）、`count` 的上界是 8（BYTE 传输
@@ -113,24 +113,12 @@ def _require_snap7() -> Any:
     return snap7
 
 
-def srv_area_value(wire_area: int) -> int:
-    """线上区域码 → snap7 服务端区域码（`SrvArea` 的整数值）。
-
-    换算不成（snap7 服务端没有那一档）就抛 ValueError —— 静默当成别的区域
-    去注册，会把数据写进错误的地方。
-    """
-    try:
-        return WIRE_TO_SRV_AREA[wire_area]
-    except KeyError:
-        known = " / ".join(f"0x{code:02X}" for code in sorted(WIRE_TO_SRV_AREA))
-        raise ValueError(
-            f"区域码 0x{wire_area:02X} 没有对应的 snap7 服务端区域"
-            f"（服务端只支持：{known}）"
-        ) from None
-
-
 def srv_area(wire_area: int) -> Any:
-    """线上区域码 → snap7 的 `SrvArea` 枚举（注册内存区时用）。"""
+    """线上区域码 → snap7 的 `SrvArea` 枚举（注册内存区时用）。
+
+    ⚠️ 本函数**要 snap7**（返回的是 snap7 的枚举）—— 不依赖 snap7 的
+    纯换算在 `areas.py` 的 `srv_area_value`。
+    """
     snap7 = _require_snap7()
     return snap7.SrvArea(srv_area_value(wire_area))
 

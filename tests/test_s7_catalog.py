@@ -25,6 +25,21 @@ from icsgen.protocols.s7 import item, s7
 from icsgen.protocols.s7.layouts import LAYOUTS, build_wire_item, get_layout
 from icsgen.spec.catalog import load_catalog
 
+try:
+    import snap7  # noqa: F401 —— 只为判断在不在
+
+    HAVE_SNAP7 = True
+except ImportError:  # pragma: no cover —— 取决于环境有没有装
+    HAVE_SNAP7 = False
+
+#: 下面「黄金字节对照」那一组要**拿 snap7 自己的构造器**逐字节比 ——
+#: snap7 没装时只跳**这一组**，本文件其余的纯数据断言照常执行。
+#: （snap7 是可选依赖：`pip install 'icsgen[s7]'`）
+requires_snap7 = pytest.mark.skipif(
+    not HAVE_SNAP7,
+    reason="snap7 是可选依赖（pip install 'icsgen[s7]'）",
+)
+
 CATALOG = (
     Path(__file__).resolve().parents[1]
     / "icsgen"
@@ -315,6 +330,7 @@ def _request_frame(layout_name: str, **values) -> bytes:
     return layout.encode_request({"pduref": 1, **values})
 
 
+@requires_snap7
 def test_read_var_matches_snap7_byte_for_byte():
     from snap7.datatypes import S7Area, S7WordLen
 
@@ -329,6 +345,7 @@ def test_read_var_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_write_var_matches_snap7_byte_for_byte():
     from snap7.datatypes import S7Area, S7WordLen
 
@@ -344,6 +361,7 @@ def test_write_var_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_setup_communication_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_setup_communication_request(1, 1, 480)
@@ -351,6 +369,7 @@ def test_setup_communication_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_plc_control_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_plc_control_request("hot_start")
@@ -358,6 +377,7 @@ def test_plc_control_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_plc_stop_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_plc_control_request("stop")
@@ -365,6 +385,7 @@ def test_plc_stop_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_start_upload_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_start_upload_request(0x41, 1)
@@ -372,6 +393,7 @@ def test_start_upload_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_upload_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_upload_request(1)
@@ -379,6 +401,7 @@ def test_upload_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_end_upload_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_end_upload_request(1)
@@ -386,6 +409,7 @@ def test_end_upload_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_request_download_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_download_request(0x41, 1, b"")
@@ -393,6 +417,7 @@ def test_request_download_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_read_szl_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_read_szl_request(0x0011, 0)
@@ -400,6 +425,7 @@ def test_read_szl_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_get_clock_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_get_clock_request()
@@ -407,6 +433,7 @@ def test_get_clock_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_set_clock_matches_snap7_byte_for_byte():
     import datetime
 
@@ -416,6 +443,7 @@ def test_set_clock_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_set_password_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_set_session_password_request(snap.encode_password("a"))
@@ -423,6 +451,7 @@ def test_set_password_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_clear_password_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_clear_session_password_request()
@@ -430,6 +459,7 @@ def test_clear_password_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_list_blocks_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_list_blocks_request()
@@ -437,6 +467,7 @@ def test_list_blocks_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_list_blocks_of_type_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_list_blocks_of_type_request(0x41)
@@ -444,6 +475,7 @@ def test_list_blocks_of_type_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_block_info_matches_snap7_byte_for_byte():
     snap = _snap7_protocol()
     expected = snap.build_get_block_info_request(0x41, 1)
@@ -451,6 +483,7 @@ def test_block_info_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+@requires_snap7
 def test_the_list_blocks_response_payload_is_a_legal_block_count_response():
     """「列出全部块」的应答载荷必须是 7 个**合法的块计数项**。
 
@@ -509,6 +542,7 @@ def test_plc_control_summary_states_the_constant_and_drops_the_false_claims():
         assert lie not in summary, f"摘要里不该再有「{lie}」这个说法"
 
 
+@requires_snap7
 def test_plc_control_keeps_the_fd00_bytes_on_the_wire():
     """常量在线上仍是 `fd 00` —— 改的是解释，不是字节。"""
     frame = _request_frame("s7_plc_control")
@@ -684,6 +718,7 @@ def _catalog_defaults(name: str) -> dict:
     return {param: schema["default"] for param, schema in entry.params.items()}
 
 
+@requires_snap7
 def test_read_var_frame_from_catalog_defaults_matches_snap7():
     """catalog 的缺省参数 + 布局 → 的帧与 snap7 逐字节相同。"""
     from snap7.datatypes import S7Area, S7WordLen
@@ -705,6 +740,7 @@ def test_read_var_frame_from_catalog_defaults_matches_snap7():
     assert layout.encode_request(values) == expected
 
 
+@requires_snap7
 def test_write_var_frame_from_catalog_defaults_matches_snap7():
     """写帧的数据段传输尺寸是 0x04（数据项那一档），不是地址项的 0x02。"""
     from snap7.datatypes import S7Area, S7WordLen

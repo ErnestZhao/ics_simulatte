@@ -26,12 +26,17 @@ jobs:
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,web]"
+          # `s7` 组装的是 python-snap7 —— 它是**纯 Python** 的（3.5.0 的 wheel
+          # 是 py3-none-any，Requires-Python >= 3.10，覆盖 3.11–3.14），
+          # 故装上它就能让 S7 的**互通测试**在 CI 上真跑（而不是整文件跳过）。
+          pip install -e ".[dev,web,s7]"
       - name: 跑全套测试
         run: python -m pytest -q
       - name: 跑 CLI 列协议目录
         run: |
           icsgen catalog
           icsgen catalog --protocol enip --count
+          # s7 的 catalog.yaml 在干净环境里必须能加载（68 条覆盖条目）
+          icsgen catalog --protocol s7 --count
       - name: 列出各协议的覆盖条目数
         run: python -c "from icsgen.protocols.registry import available_protocols, get_catalog; [print(i.name, get_catalog(i.name).count(), get_catalog(i.name).coverage_count()) for i in available_protocols()]"

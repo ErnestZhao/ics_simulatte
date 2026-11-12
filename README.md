@@ -11,6 +11,13 @@ python -m pip install -e ".[dev,web]"
 `web` 组是 Web 界面的运行时依赖（fastapi / uvicorn / jinja2），`dev` 组是测试依赖
 （pytest / httpx）。只跑命令行、不开 Web 界面时装 `".[dev]"` 即可。
 
+`s7` 组是 S7 **服务端**（`python-snap7`）的运行时依赖 —— 帧的生成与变异**不依赖**
+它，只有跑 `icsgen serve --protocol s7` 和与服务端对拍的互通用例才需要：
+
+```bash
+python -m pip install -e ".[dev,web,s7]"
+```
+
 ## 快速开始
 
 ```bash
@@ -46,7 +53,7 @@ icsgen catalog --protocol s7
 |---|---|---|---|---|
 | Modbus | TCP / RTU | 41 | 192 | 含 PLC 服务端模拟 |
 | EtherNet/IP + CIP | TCP | 48 | 112 | |
-| S7comm | TCP（ISO-on-TCP，端口 102） | 24 | 68 | 服务端模拟尚未交付 |
+| S7comm | TCP（ISO-on-TCP，端口 102） | 24 | 68 | 含 PLC 服务端模拟（snap7 驱动）|
 
 ## 产物布局
 
@@ -106,7 +113,18 @@ icsgen serve --protocol modbus --transport tcp --port 5020 --role plc
 
 # 主动请求，产出成对的请求/响应会话
 icsgen serve --protocol modbus --transport tcp --port 5020 --role client
+
+# S7comm 的 PLC 服务端（snap7 驱动，需先装可选依赖：pip install 'icsgen[s7]'）
+icsgen serve --protocol s7 --port 102
 ```
+
+⚠️ **S7comm 的标准端口是 102 —— 那是特权端口**，普通用户绑不上，要 root（或
+`setcap`）。上面的 `--port 102` 是「标准端口」的原貌；**免特权的落脚点是 CLI
+默认的 5020**（`icsgen serve --protocol s7 --port 5020`），它不是 S7 的标准端口，
+只是本机自测时好用的一个高位端口。
+
+S7 服务端只实现 **plc** 角色（被动应答），且只走 **ISO-on-TCP** 一条传输路径 ——
+`--transport serial` 会被明确拒绝。
 
 ## Web 交互界面
 
@@ -158,5 +176,5 @@ Web 层是库之上的薄壳：生成走 `icsgen.generator.build_dataset`，校�
 ## 后续阶段
 
 P1 已交付 Modbus TCP/RTU，P2 已交付 EtherNet/IP + CIP（48 个操作类型、112 条覆盖条目），
-P3 正在交付 S7comm（24 个操作类型、68 条覆盖条目已就绪，S7 服务端还在路上）。
+P3 已交付 S7comm（24 个操作类型、68 条覆盖条目，含 snap7 驱动的 PLC 服务端）。
 后续按 P4（Profinet / OPC UA / IEC104）推进，核心抽象不变。
