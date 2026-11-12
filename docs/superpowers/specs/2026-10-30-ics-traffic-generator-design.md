@@ -38,6 +38,12 @@
 
 后续阶段的协议编解码与服务端选型见 §4.2，但**不改变**本 spec 冻结的核心抽象（§6、§7、§8）。
 
+**P3 的规格与计划**（2026-11-12 已写）：
+`docs/superpowers/specs/2026-11-12-p3-s7comm-design.md`（本期规格，冻结
+ISO-on-TCP 传输层 / S7 报文层 / 地址项三层、24 个操作类型 / 68 条覆盖条目、
+tshark 交叉校验与 snap7 服务端两重口径）与
+`docs/superpowers/plans/2026-11-12-p3-s7comm.md`（8 个任务的实施计划）。
+
 ### 2.3 非目标
 
 - 不做协议逆向与流量还原（那是 Netzob / Wireshark 的职责）
