@@ -341,6 +341,39 @@ def test_field_rejects_an_illegal_bit_order():
         Field("flags", "bitfield", bit_width=16, bit_fields={"a": 8, "b": 8}, bit_order="LSB")
 
 
+def test_uint24_round_trips_with_three_bytes():
+    """24 位字段占 3 字节 —— S7 的地址项就是 3 字节（区域内偏移）。"""
+    fields = (Field("address", "uint24", endian="big"),)
+    data = encode(fields, {"address": 0xABCDEF})
+    assert data == bytes.fromhex("abcdef")
+    assert decode(fields, data) == {"address": 0xABCDEF}
+
+
+def test_uint24_rejects_a_value_above_its_range():
+    """0x1000000 装不进 3 字节 —— 必须报错，不许静默截断。"""
+    fields = (Field("address", "uint24", endian="big"),)
+    # 先钉住类型本身是已知且可编码的 —— 否则「未知字段类型」也会抛
+    # CodecError，下面的断言就成了空转。
+    assert encode(fields, {"address": 0xFFFFFF}) == b"\xff\xff\xff"
+    with pytest.raises(CodecError):
+        encode(fields, {"address": 0x1000000})
+
+
+def test_uint24_rejects_a_negative_value():
+    """uint24 无符号 —— 负数同样越界，必须报错而不是绕回。"""
+    fields = (Field("address", "uint24", endian="big"),)
+    with pytest.raises(CodecError):
+        encode(fields, {"address": -1})
+
+
+def test_uint24_honors_the_endian_of_its_own_field():
+    """端序是每字段属性 —— 小端字段写出的是反序的 3 字节。"""
+    fields = (Field("address", "uint24", endian="little"),)
+    data = encode(fields, {"address": 0xABCDEF})
+    assert data == bytes.fromhex("efcdab")
+    assert decode(fields, data) == {"address": 0xABCDEF}
+
+
 def test_field_accepts_the_two_legal_bit_orders():
     assert Field("flags", "bitfield", bit_width=16, bit_fields={"a": 8, "b": 8}).bit_order == "msb"
     assert (

@@ -15,6 +15,7 @@ FIELD_SIZES: dict[str, int] = {
     "int8": 1,
     "uint16": 2,
     "int16": 2,
+    "uint24": 3,
     "uint32": 4,
     "int32": 4,
     "bytes": 1,
