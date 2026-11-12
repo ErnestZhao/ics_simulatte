@@ -301,7 +301,7 @@ def test_inspect_rejects_a_truncated_data_block():
 
 
 def test_registry_lists_the_enip_protocol():
-    assert [info.name for info in available_protocols()] == ["enip", "modbus"]
+    assert [info.name for info in available_protocols()] == ["enip", "modbus", "s7"]
     info = get_protocol("enip")
     assert info.coverage_threshold == 110
     assert info.transports == ("tcp",)

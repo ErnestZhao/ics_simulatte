@@ -61,10 +61,30 @@ def _enip_info() -> ProtocolInfo:
     )
 
 
+def _s7_info() -> ProtocolInfo:
+    """S7comm 的注册信息。传输名取自 catalog，避免第二事实源。
+
+    `coverage_threshold` 是 60 —— catalog 的 24 个操作共 68 条覆盖条目，
+    留 8 条余量。
+    """
+    from .s7.adapter import CATALOG_PATH, load_s7_adapter
+
+    catalog = load_catalog(CATALOG_PATH)
+    return ProtocolInfo(
+        name=catalog.protocol,
+        summary="S7comm（ISO-on-TCP）",
+        transports=catalog.transports,
+        catalog_path=CATALOG_PATH,
+        adapter_factory=load_s7_adapter,
+        coverage_threshold=60,
+    )
+
+
 #: 已注册协议。新增协议在此登记一行即可。
 _REGISTRY: dict[str, ProtocolInfo] = {
     "enip": _enip_info(),
     "modbus": _modbus_info(),
+    "s7": _s7_info(),
 }
 
 
