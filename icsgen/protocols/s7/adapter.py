@@ -28,8 +28,9 @@ catalog 的参数拼好，再按布局里的字段名灌进取值字典 —— �
   · **USERDATA 应答是 10 字节头** —— 它的错误码在**参数块**里，头里没有
     那两个字节（别给 USERDATA 塞 12 字节应答头）。
 
-⚠️ 布局的头声明了应答的 rosctr 缺省值（读 0x03、写与其它 0x02），那是**兜底**；
-本模块按上面的裁定**显式覆盖**它 —— 事实来源只有这一处。
+⚠️ 正常应答的 rosctr **只声明在布局的头里**（`layouts._HEADER_JOB`）——
+本模块**不注入**第二份。2026-11-12 的复评就抓到过布局写 0x02、适配器写
+0x03 的两份互相矛盾的说法（两份测试还各自断言了一份）。
 """
 
 from __future__ import annotations
@@ -46,12 +47,14 @@ from . import asm, iso
 from .inspect import inspect_frame
 from .item import byte_length
 from .layouts import S7Layout, build_wire_item, get_layout
-from .s7 import ROSCTR_ACK, ROSCTR_ACK_DATA, ROSCTR_JOB
+from .s7 import ROSCTR_ACK, ROSCTR_ACK_DATA, build_data_item
 
 #: catalog 文件位置
 CATALOG_PATH = Path(__file__).resolve().parent / "catalog.yaml"
 
-#: Job 层**正常**应答的 PDU 类型 —— ACK_DATA(0x03)
+#: Job 层**正常**应答的 PDU 类型 —— ACK_DATA(0x03)。
+#: ⚠️ 这只是 `s7.ROSCTR_ACK_DATA` 的别名：**声明处**在布局的头里
+#: （`layouts._HEADER_JOB`），本模块不再注入第二份。
 RESPONSE_ROSCTR = ROSCTR_ACK_DATA
 
 #: Job 层**异常**应答的 PDU 类型 —— ACK(0x02)
@@ -133,7 +136,7 @@ class S7Adapter:
 
         if plan.is_exception:
             body = self._error_body(layout)
-            rosctr = ERROR_ROSCTR if layout.rosctr == ROSCTR_JOB else layout.rosctr
+            rosctr = ERROR_ROSCTR if not layout.is_userdata else layout.response_rosctr
         else:
             values = self._response_values(layout, entry, params)
             parameter = encode(layout.parameter.response, values)
@@ -143,7 +146,7 @@ class S7Adapter:
                 {**values, "parameter_block": parameter, "data_block": data},
             )
             body = header + parameter + data
-            rosctr = values.get("rosctr", layout.rosctr)
+            rosctr = layout.response_rosctr
 
         payload = iso.build_tpkt(iso.build_cotp_dt(body))
         metadata: dict[str, Any] = {
@@ -296,13 +299,33 @@ class S7Adapter:
         ⚠️ 取的是**布局的缺省值**而不是变体规划算出来的响应取值 ——
         后者的变长数组是照**请求**的长度推的（USERDATA 的请求长度与应答长度
         毫无关系），推出来的应答载荷会是空的。
+
+        ⚠️ 这里**不注入 `rosctr`** —— 应答的 PDU 类型由**头布局**声明
+        （`layout.response_rosctr`），再注入一份就成了第二个事实来源。
         """
         values: dict[str, Any] = {}
-        if layout.rosctr == ROSCTR_JOB:
-            # Job 层的正常应答一律 ACK_DATA —— 见模块 docstring 的裁定。
-            values["rosctr"] = RESPONSE_ROSCTR
         if entry.func_code in (FUNCTION_READ_VAR, FUNCTION_WRITE_VAR):
             values["item_count"] = self._item_count(params)
+        response_fields = {field.name for field in layout.data.response}
+        # SZL 读的应答要**回显请求里的 SZL ID 与索引** —— 写死一个固定值
+        # 会让边界变体的请求与应答对不上（请求问 0xFFFF、应答答 0x0011）。
+        if "szl_id" in response_fields and "szl_id" in params:
+            values["szl_id"] = int(params["szl_id"])
+        if "szl_index" in response_fields and "szl_index" in params:
+            values["szl_index"] = int(params["szl_index"])
+        # 设时钟的应答回显**刚设进去的那个时刻** —— 时钟是一个有值的字段，
+        # 应答里给它另一个值就与请求对不上了。
+        if "clock" in response_fields and "year" in params:
+            values["clock"] = list(
+                asm.build_clock(
+                    year=int(params["year"]),
+                    month=int(params["month"]),
+                    day=int(params["day"]),
+                    hour=int(params["hour"]),
+                    minute=int(params["minute"]),
+                    second=int(params["second"]),
+                )
+            )
         return values
 
     def _response_data(
@@ -360,7 +383,7 @@ class S7Adapter:
             `_build_userdata_error_response`，`server/__init__.py` 第
             2311 行）。
         """
-        if layout.rosctr == ROSCTR_JOB:
+        if not layout.is_userdata:
             return encode(
                 layout.header.response,
                 {
@@ -374,10 +397,9 @@ class S7Adapter:
         parameter = encode(
             layout.parameter.response, {"error_code": S7_EXCEPTION_CODE}
         )
-        data = encode(
-            layout.data.response,
-            {"return_code": ERROR_CLASS, "transport_size": 0x00, "data": b""},
-        )
+        # 错误数据项恒是 4 字节（返回码 + 传输尺寸 0 + 长度 0）—— 与操作无关，
+        # 故**不**用该操作的数据块布局拼（那会把 SZL 的字段也编进去）。
+        data = build_data_item(ERROR_CLASS, 0x00, b"")
         header = encode(
             layout.header.response,
             {"parameter_block": parameter, "data_block": data},

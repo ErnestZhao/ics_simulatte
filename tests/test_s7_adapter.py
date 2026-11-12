@@ -26,7 +26,7 @@ from icsgen.protocols.s7.asm import (
     encode_password,
 )
 from icsgen.protocols.s7.inspect import inspect_frame
-from icsgen.protocols.s7.layouts import get_layout
+from icsgen.protocols.s7.layouts import BOUNDARY_SAME_FRAME_OPERATIONS, get_layout
 from icsgen.protocols.s7.s7 import ROSCTR_JOB
 from icsgen.spec.model import Operation, Variant
 
@@ -257,33 +257,26 @@ def test_exception_metadata_carries_the_wire_error_code():
 # ---- 边界变体 ----
 
 
-def _degenerate_ops() -> set[str]:
-    """参数全是「值域是一个点」的操作。
+def _registered_same_frame_operations() -> set[str]:
+    """**显式登记**的「边界变体与正常变体同帧」例外集。
 
-    它们的边界变体必然与正常变体同帧 —— 没有可顶的维度。catalog 里唯一的
-    这种操作是 `s7.plc_control`（`pi_block_count` 是常量 FD00H，catalog 明说
-    「边界变体也不许把它顶到别处去」）。
+    例外集写在 `layouts.BOUNDARY_SAME_FRAME_OPERATIONS` 里 —— 不是靠
+    「从 catalog 推导」这种隐式办法：例外要在代码里看得见，还要与
+    catalog 摘要里的登记一致（由 `tests/test_s7_catalog.py` 钉住两者一致）。
     """
-    catalog = get_catalog("s7")
-    result = set()
-    for name, entry in catalog.operations.items():
-        if "boundary" not in entry.variants or not entry.params:
-            continue
-        if all(
-            isinstance(spec, dict)
-            and spec.get("minimum") is not None
-            and spec.get("minimum") == spec.get("maximum")
-            for spec in entry.params.values()
-        ):
-            result.add(name)
-    return result
+    return set(BOUNDARY_SAME_FRAME_OPERATIONS)
 
 
 def test_every_boundary_variant_differs_from_the_normal_variant():
-    """遍历 catalog 的全部操作，断言正常变体与边界变体的帧不相同。"""
+    """遍历 catalog 的全部操作，断言正常变体与边界变体的帧不相同。
+
+    例外只有登记在案的那些（`s7.plc_control`）—— PI 服务的参数块在 snap7
+    里有 16/18/20/22 四种长度，本仓只产热启动（20 字节）形态，那个操作
+    没有可变的参数维度。
+    """
     adapter = load_s7_adapter()
     catalog = get_catalog("s7")
-    degenerate = _degenerate_ops()
+    same_frame = _registered_same_frame_operations()
     checked = []
     for name, entry in catalog.operations.items():
         if "boundary" not in entry.variants:
@@ -292,17 +285,17 @@ def test_every_boundary_variant_differs_from_the_normal_variant():
         boundary = adapter.build(
             Operation(op=name, variant=Variant.BOUNDARY), BuildContext()
         ).payload
-        if name in degenerate:
-            assert normal == boundary, f"{name} 是退化操作，却与边界变体不同"
+        if name in same_frame:
+            assert normal == boundary, f"{name} 是登记在案的例外，却与边界变体不同"
             continue
         assert normal != boundary, f"{name} 的边界变体与正常变体逐字节相同"
         checked.append(name)
     assert len(checked) == 19
 
 
-def test_the_only_degenerate_operation_is_plc_control():
-    """退化操作只有一个 —— 它是 catalog 声明的常量参数，不是漏顶。"""
-    assert _degenerate_ops() == {"s7.plc_control"}
+def test_the_only_registered_same_frame_operation_is_plc_control():
+    """登记在案的例外只有一个 —— 它是 catalog 声明的常量参数，不是漏顶。"""
+    assert _registered_same_frame_operations() == {"s7.plc_control"}
 
 
 # ---- 帧解析 ----
@@ -353,6 +346,148 @@ def test_inspect_of_a_frame_with_a_wrong_protocol_id_fails():
     layout = get_layout("s7_read_var")
     frame = bytearray(_request(load_s7_adapter(), "s7.read_var", BuildContext()))
     frame[7] = 0x33
+    view = inspect_frame(layout, bytes(frame), BuildContext(), "request")
+    assert "解析失败" in view.summary
+    assert [f.name for f in view.fields] == []
+
+
+# ---- 复评订正：应答的 PDU 类型只有一个事实来源 ----
+
+
+def test_the_response_pdu_type_comes_from_the_layout():
+    """线上那个 PDU 类型字节必须等于**布局声明**的值。
+
+    布局的头是唯一的事实来源 —— 适配器不许再注入第二份（两份可能对不上的
+    说法，迟早会有一份是错的；2026-11-12 的复评就抓到过布局写 0x02、
+    适配器写 0x03 的这么一处）。
+    """
+    adapter = load_s7_adapter()
+    catalog = get_catalog("s7")
+    for name, entry in catalog.operations.items():
+        layout = get_layout(entry.layout)
+        frame = adapter.build_response(Operation(op=name), BuildContext())
+        assert frame.payload[8] == layout.response_rosctr, f"{name} 的应答 PDU 类型与布局不符"
+        assert frame.metadata["rosctr"] == layout.response_rosctr, f"{name} 的 metadata 与布局不符"
+
+
+def test_no_job_response_carries_the_bare_ack():
+    """Job 层的正常应答里不该再出现 ACK(0x02) —— 那是异常应答的形状。"""
+    adapter = load_s7_adapter()
+    catalog = get_catalog("s7")
+    for name, entry in catalog.operations.items():
+        if get_layout(entry.layout).rosctr != ROSCTR_JOB:
+            continue
+        payload = _response(adapter, name, BuildContext())
+        assert payload[8] != ERROR_ROSCTR, f"{name} 的正常应答用了 ACK(0x02)"
+
+
+# ---- 复评订正：USERDATA 的 SZL 应答回显请求里的 SZL ID ----
+
+
+def _userdata_data_block(frame: bytes) -> bytes:
+    """USERDATA 帧的数据块 —— 头(10) + 参数块(parlg) 之后的那一段。"""
+    parameter_length = int.from_bytes(frame[13:15], "big")
+    start = 7 + 10 + parameter_length
+    return frame[start : start + int.from_bytes(frame[15:17], "big")]
+
+
+@pytest.mark.parametrize(
+    ("op", "szl_id"),
+    [("s7.read_szl", b"\x00\x11"), ("s7.system_state", b"\x04\x24")],
+)
+def test_the_szl_response_echoes_the_requested_szl_id(op, szl_id):
+    """SZL 读的应答必须回显请求里的 SZL ID —— 写死一个固定值就与请求对不上。
+
+    边界变体请求的是 0xFFFF，应答也得是 0xFFFF。
+    """
+    adapter = load_s7_adapter()
+    normal = _response(adapter, op, BuildContext())
+    boundary = _response(adapter, op, BuildContext(), variant=Variant.BOUNDARY)
+    # 数据项：返回码(1) + 传输尺寸(1) + 长度(2)，之后才是载荷
+    assert _userdata_data_block(normal)[4:6] == szl_id
+    assert _userdata_data_block(boundary)[4:6] == b"\xff\xff"
+
+
+def test_the_system_state_response_echoes_its_own_szl_id():
+    """`s7.system_state` 的 SZL ID 是 0x0424 —— 与 `read_szl` 的 0x0011 不同。"""
+    adapter = load_s7_adapter()
+    payload = _response(adapter, "s7.system_state", BuildContext())
+    assert _userdata_data_block(payload)[4:6] == b"\x04\x24"
+
+
+# ---- 复评订正：USERDATA 的异常应答要在预览里被标出来 ----
+
+
+def test_inspect_flags_a_userdata_exception_response():
+    """USERDATA 应答的错误码在**参数块末尾两字节**里 —— 预览必须认出来。
+
+    认不出来的话，web 预览会把异常帧显示成正常帧（`is_exception` 是
+    `icsgen/web/service.py` 唯一的判据）。
+    """
+    adapter = load_s7_adapter()
+    payload = _response(adapter, "s7.read_szl", BuildContext(), variant=Variant.EXCEPTION)
+    view = adapter.inspect("s7.read_szl", payload, BuildContext(), "response")
+    assert view.is_exception
+    assert view.exception_code == S7_EXCEPTION_CODE
+    assert "解析失败" not in view.summary
+
+
+def test_a_normal_userdata_response_is_not_flagged_as_an_exception():
+    adapter = load_s7_adapter()
+    payload = _response(adapter, "s7.read_szl", BuildContext())
+    view = adapter.inspect("s7.read_szl", payload, BuildContext(), "response")
+    assert not view.is_exception
+
+
+# ---- 复评订正：内层的两处「撒谎」也要查出来 ----
+
+
+def test_inspect_rejects_a_parameter_block_whose_item_count_lies():
+    """参数块说 3 项却只带 1 项 —— 把截断的帧显示成完整的帧就是在编造字段。"""
+    layout = get_layout("s7_read_var")
+    frame = bytearray(_request(load_s7_adapter(), "s7.read_var", BuildContext()))
+    frame[18] = 0x03  # 项数撒谎
+    view = inspect_frame(layout, bytes(frame), BuildContext(), "request")
+    assert "解析失败" in view.summary
+    assert "项数" in view.summary
+    assert [f.name for f in view.fields] == []
+
+
+def test_inspect_rejects_a_data_item_whose_length_lies():
+    """数据项说 65535 字节而实际只有 4 字节 —— 同上。"""
+    layout = get_layout("s7_read_var")
+    frame = bytearray(_response(load_s7_adapter(), "s7.read_var", BuildContext()))
+    frame[23:25] = b"\xff\xff"  # 数据项的长度字段撒谎
+    view = inspect_frame(layout, bytes(frame), BuildContext(), "response")
+    assert "解析失败" in view.summary
+    assert [f.name for f in view.fields] == []
+
+
+def test_inspect_rejects_a_frame_whose_data_block_length_lies():
+    """头里的数据块长度撒谎 —— 报文被截断。"""
+    layout = get_layout("s7_read_var")
+    frame = bytearray(_request(load_s7_adapter(), "s7.read_var", BuildContext()))
+    frame[15:17] = b"\x00\x05"
+    view = inspect_frame(layout, bytes(frame), BuildContext(), "request")
+    assert "解析失败" in view.summary
+    assert [f.name for f in view.fields] == []
+
+
+def test_inspect_rejects_a_frame_whose_cotp_type_is_wrong():
+    """COTP 类型不对 —— 不是 DT 就不是 S7comm 的帧。"""
+    layout = get_layout("s7_read_var")
+    frame = bytearray(_request(load_s7_adapter(), "s7.read_var", BuildContext()))
+    frame[5] = 0xE0  # COTP CR，不是 DT
+    view = inspect_frame(layout, bytes(frame), BuildContext(), "request")
+    assert "解析失败" in view.summary
+    assert [f.name for f in view.fields] == []
+
+
+def test_inspect_rejects_a_tpkt_frame_that_is_truncated():
+    """TPKT 声明的长度比实际长 —— 帧被截断了。"""
+    layout = get_layout("s7_read_var")
+    frame = bytearray(_request(load_s7_adapter(), "s7.read_var", BuildContext()))
+    frame[2:4] = b"\x00\xff"
     view = inspect_frame(layout, bytes(frame), BuildContext(), "request")
     assert "解析失败" in view.summary
     assert [f.name for f in view.fields] == []

@@ -451,6 +451,32 @@ def test_block_info_matches_snap7_byte_for_byte():
     assert actual == expected
 
 
+def test_the_list_blocks_response_payload_is_a_legal_block_count_response():
+    """「列出全部块」的应答载荷必须是 7 个**合法的块计数项**。
+
+    snap7 的 `parse_list_blocks_response` 要求载荷正好 28 字节，每项是
+    `0x30 | 块类型 | 计数(2)`，块类型取遍 0x38/0x41/0x42/0x43/0x44/0x45/
+    0x46 —— 全零的载荷它会判 "Invalid block-count response entry"。
+    """
+    from snap7.s7protocol import S7Protocol
+
+    layout = get_layout("s7_userdata_list_blocks")
+    frame = layout.encode_response({})
+    parameter_length = struct.unpack(">H", frame[6:8])[0]
+    data = frame[10 + parameter_length :]
+    payload = data[4:]
+    assert len(payload) == 28, payload.hex()
+    types = [payload[offset + 1] for offset in range(0, 28, 4)]
+    assert types == [0x38, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46], payload.hex()
+    for offset in range(0, 28, 4):
+        assert payload[offset] == 0x30, payload.hex()
+
+    # snap7 自己的客户端解析器要认得这个应答
+    response = S7Protocol().parse_response(frame)
+    counts = S7Protocol().parse_list_blocks_response(response)
+    assert counts["DBCount"] == 0
+
+
 @pytest.mark.parametrize(
     "name",
     sorted(LAYOUTS),
@@ -523,11 +549,22 @@ def test_read_responses_carry_ack_data():
         assert get_layout(name).encode_response({})[1] == 0x03, name
 
 
-def test_non_read_job_responses_carry_ack():
+def test_every_job_response_carries_ack_data():
+    """Job 层的**成功**应答一律是 0x03（Ack_Data）。
+
+    依据：snap7 服务端对读、写、建立通信、PI 服务与块传送的应答全是
+    ACK_DATA（`server/__init__.py` 的 847/891/975/1095/1180/1221/1250/
+    2443/2521/2569/2650 行）；**只有** `_build_error_response`（第 1679 行）
+    用 Ack(0x02)，那是异常应答，由适配器单独编码。
+
+    ⚠️ 这条断言与「写与其它操作是 0x02」的旧说法**互相矛盾** —— 旧说法把
+    「没有数据」当成了 Ack 的判据，而 snap7 的事实是 Ack 只出现在异常应答
+    里（2026-11-12 的复评订正）。
+    """
     for name, layout in LAYOUTS.items():
-        if name.startswith("s7_userdata") or name == "s7_read_var":
+        if name.startswith("s7_userdata"):
             continue
-        assert layout.encode_response({})[1] == 0x02, name
+        assert layout.encode_response({})[1] == 0x03, name
 
 
 def test_userdata_response_header_is_ten_bytes():
@@ -556,9 +593,23 @@ def _response_field(name: str, field: str):
 
 
 def test_list_blocks_response_default_is_seven_block_types_of_four_bytes():
-    """「列出全部」的应答是 7 种块类型 × 4 字节（snap7 服务端）。"""
+    """「列出全部」的应答是 7 种块类型 × 4 字节（snap7 服务端）。
+
+    每项是 `0x30 | 块类型 | 计数(2)` —— 全零不是合法的块计数表
+    （snap7 的 `parse_list_blocks_response` 会拒收）。
+    """
     default = _response_field("s7_userdata_list_blocks", "data").default
-    assert bytes(default) == bytes(28)
+    assert len(default) == 28
+    assert [default[offset + 1] for offset in range(0, 28, 4)] == [
+        0x38,
+        0x41,
+        0x42,
+        0x43,
+        0x44,
+        0x45,
+        0x46,
+    ]
+    assert all(default[offset] == 0x30 for offset in range(0, 28, 4))
 
 
 def test_list_blocks_of_type_response_default_is_not_the_copied_28():
@@ -678,3 +729,147 @@ def test_write_var_frame_from_catalog_defaults_matches_snap7():
     parameter_length = struct.unpack(">H", frame[6:8])[0]
     assert frame[10 + parameter_length] == 0x00  # 返回码
     assert frame[10 + parameter_length + 1] == 0x04  # 数据项的传输尺寸
+
+
+# --------------------------- 复评订正：tshark 零告警的载荷形状
+
+
+def test_start_upload_response_parameter_block_is_sixteen_bytes():
+    """开始上传的应答参数块恒是 16 字节。
+
+    依据：snap7 服务端 `_handle_start_upload`（`server/__init__.py` 第
+    2437-2439 行）回的参数块是「功能码 + 6 保留 + 上传 ID + 3 保留 +
+    5 位 ASCII 块长度」；tshark 4.4.14 要求正好 16 字节，短于此判
+    Malformed（实测）。
+    """
+    layout = get_layout("s7_start_upload")
+    frame = layout.encode_response({})
+    parameter_length = struct.unpack(">H", frame[6:8])[0]
+    assert parameter_length == 16, frame.hex()
+    assert frame[12 : 12 + parameter_length] == (
+        bytes([0x1D]) + bytes(6) + bytes([0x01]) + bytes(3) + b"00000"
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["s7_userdata_szl", "s7_userdata_system_state"],
+)
+def test_szl_response_payload_is_at_least_eight_bytes(name):
+    """SZL 读的应答载荷至少 8 字节 —— tshark 短于此判 Malformed（实测）。
+
+    载荷的形状是「SZL ID(2) + 索引(2) + 记录长度(2) + 记录个数(2)」。
+    """
+    layout = get_layout(name)
+    frame = layout.encode_response({})
+    data_length = struct.unpack(">H", frame[8:10])[0]
+    data = frame[10 + struct.unpack(">H", frame[6:8])[0] :][:data_length]
+    # 数据项：返回码(1) + 传输尺寸(1) + 长度(2) + 载荷
+    declared = struct.unpack(">H", data[2:4])[0]
+    assert declared >= 8, f"{name} 的 SZL 载荷只有 {declared} 字节"
+    assert len(data) - 4 == declared
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["s7_userdata_get_clock", "s7_userdata_set_clock"],
+)
+def test_clock_response_carries_a_valid_bcd_timestamp(name):
+    """时钟应答的时刻必须是合法 BCD —— snap7 的 `parse_get_clock_response`
+    对全零时刻报 "invalid BCD timestamp"（互验时会炸）。"""
+    layout = get_layout(name)
+    frame = layout.encode_response({})
+    parameter_length = struct.unpack(">H", frame[6:8])[0]
+    data = frame[10 + parameter_length :]
+    clock = data[4:]
+    assert len(clock) == 10
+    assert clock[:2] == bytes([0x00, 0x19]), clock.hex(" ")
+    for byte in clock[2:9]:
+        assert byte >> 4 <= 9 and byte & 0x0F <= 9, f"非法 BCD：{clock.hex(' ')}"
+
+
+# --------------------------- 复评订正：system_state 的子功能勘误
+
+
+def test_system_state_uses_the_szl_read_subfunction():
+    """`s7.system_state` 走组 0x04 / 子功能 0x01（Read SZL）。
+
+    规格 §5 第 16 行原写的子功能 0x02 在 snap7 侧**没有请求构造器**
+    （`S7UserDataSubfunction.SYSTEM_STATE` 定义了却没人用），且 tshark
+    4.4.14 会把它解成 Message service 而判 Malformed（实测）。改用
+    组 0x04 / 子功能 0x01 + SZL ID 0x0424 —— 依据是 snap7 的
+    `get_cpu_state` 实际走 `read_szl(0x0424, 0)`。
+    """
+    entry = catalog.get("s7.system_state")
+    assert entry.func_code == 0x0401
+    assert entry.func_code >> 8 == 0x04
+    assert entry.func_code & 0xFF == 0x01
+    assert entry.params["szl_id"]["default"] == 0x0424
+    layout = get_layout(entry.layout)
+    # 参数块里的 type|group 与子功能字节也要跟上
+    # （USERDATA 请求头 10 字节，参数块第 6 字节是 type|group、第 7 字节是子功能）
+    frame = _request_frame(entry.layout)
+    assert frame[15] == 0x44, frame.hex()  # 0x4 << 4 | 组 0x04
+    assert frame[16] == 0x01, frame.hex()  # 子功能 0x01
+
+
+def test_system_state_summary_registers_the_spec_erratum():
+    """勘误必须**登记在案** —— 摘要里要写清为什么改、依据是什么。"""
+    summary = catalog.get("s7.system_state").summary
+    assert "勘误" in summary
+    assert "0x02" in summary, "摘要得写清规格原写的子功能 0x02"
+    assert "0x0424" in summary, "摘要得写清改用的 SZL ID"
+    assert "get_cpu_state" in summary, "摘要得写清 snap7 的依据"
+
+
+def test_system_state_shares_the_function_code_with_read_szl():
+    """两个操作共享功能码 0x0401 —— 靠 **SZL ID** 区分。
+
+    这与 `read_szl` / `read_multi_szl` 共享 0x0401 的既有模式一致。
+    """
+    read_szl = catalog.get("s7.read_szl")
+    system_state = catalog.get("s7.system_state")
+    assert read_szl.func_code == system_state.func_code == 0x0401
+    assert read_szl.params["szl_id"]["default"] != system_state.params["szl_id"]["default"]
+
+
+# --------------------------- 复评订正：PI 服务的边界变体例外
+
+
+def test_plc_control_summary_registers_the_boundary_exception():
+    """「边界变体与正常变体同帧」这条例外必须**登记在案**。"""
+    summary = catalog.get("s7.plc_control").summary
+    assert "例外" in summary
+    assert "边界变体" in summary
+    assert "热启动" in summary
+    for length in ("16", "18", "20", "22"):
+        assert length in summary, f"摘要里没有提参数块的 {length} 字节形态"
+
+
+def test_boundary_same_frame_operations_is_the_registered_exception():
+    """例外集是**显式登记**的常量 —— 不是靠从 catalog 推导出来的。"""
+    from icsgen.protocols.s7.layouts import BOUNDARY_SAME_FRAME_OPERATIONS
+
+    assert BOUNDARY_SAME_FRAME_OPERATIONS == frozenset({"s7.plc_control"})
+
+
+def test_the_registered_exception_matches_the_catalog_degenerate_operations():
+    """显式登记的例外集与 catalog 里「参数值域是一个点」的操作必须一致。
+
+    两者对不上就是有人改了一处没改另一处 —— 那种不一致正是「例外被藏起来」
+    的开始。
+    """
+    from icsgen.protocols.s7.layouts import BOUNDARY_SAME_FRAME_OPERATIONS
+
+    degenerate = set()
+    for name, entry in catalog.operations.items():
+        if "boundary" not in entry.variants or not entry.params:
+            continue
+        if all(
+            isinstance(spec, dict)
+            and spec.get("minimum") is not None
+            and spec.get("minimum") == spec.get("maximum")
+            for spec in entry.params.values()
+        ):
+            degenerate.add(name)
+    assert degenerate == set(BOUNDARY_SAME_FRAME_OPERATIONS)

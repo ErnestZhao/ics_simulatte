@@ -43,7 +43,19 @@ python-snap7 3.5.0 逐处核实：
     （12 字节）；
   · `snap7/server/__init__.py` 第 2225-2243 行 —— 块信息请求的数据段
     （`0x30 | 类型 | 5 位 ASCII 块号 | 'A'`）；
-  · `snap7/server/__init__.py` 第 891/975 行 —— 读应答是 ACK_DATA（0x03）。
+  · `snap7/server/__init__.py` 第 891/975 行 —— 读应答是 ACK_DATA（0x03）；
+  · `snap7/server/__init__.py` 第 2437-2439 行 —— 开始上传的应答参数块
+    （16 字节：功能码 + 6 保留 + 上传 ID + 3 保留 + 5 位 ASCII 块长度）；
+  · `snap7/server/__init__.py` 第 1873 行 —— SZL 应答的载荷形状
+    （SZL ID + 索引 + SZL 数据）。
+
+## 应答的 PDU 类型只有一个事实来源
+
+Job 层的**成功**应答一律是 ACK_DATA(0x03) —— snap7 服务端对读、写、建立
+通信、PI 服务、块传送的应答全是 ACK_DATA；**只有** `_build_error_response`
+用 ACK(0x02)。这个值写在**头布局的应答部分**里（`_HEADER_JOB`），适配器
+不许再注入第二份 —— 2026-11-12 的复评就抓到过布局写 0x02、适配器写 0x03
+的两份互相矛盾的说法。
 """
 
 from __future__ import annotations
@@ -54,10 +66,9 @@ from typing import Any, Mapping
 from icsgen.codec.encoder import encode
 from icsgen.codec.fields import Field, Layout
 
-from . import item
+from . import asm, item
 from .s7 import (
     PROTOCOL_ID,
-    ROSCTR_ACK,
     ROSCTR_ACK_DATA,
     ROSCTR_JOB,
     ROSCTR_USERDATA,
@@ -176,8 +187,8 @@ class S7Layout:
     data: 数据块。
     rosctr: 该操作请求的 PDU 类型（Job 0x01 / Userdata 0x07）。
 
-    应答的 PDU 类型不在这里 —— 它由**头布局的应答部分**声明（读操作
-    0x03 Ack_Data、写与其它 0x02 Ack、USERDATA 0x07），见 `_job_header`。
+    应答的 PDU 类型不在这里 —— 它由**头布局的应答部分**声明（见
+    `response_rosctr`），那是唯一的事实来源。
 
     `layout` 属性把参数块与数据块合并成一份布局 —— 变体规划
     （`icsgen.protocols.variants.plan_variant`）用它取值；两个块分开留着，
@@ -197,6 +208,20 @@ class S7Layout:
             response=self.parameter.response + self.data.response,
         )
 
+    @property
+    def is_userdata(self) -> bool:
+        """这个操作是不是走 USERDATA 层（rosctr 0x07）。"""
+        return self.rosctr == ROSCTR_USERDATA
+
+    @property
+    def response_rosctr(self) -> int:
+        """应答的 PDU 类型 —— 取**头布局里声明的缺省值**。
+
+        声明处只有这一个：适配器不许再注入一份（两份可能对不上的说法，
+        迟早会有一份是错的）。
+        """
+        return int(self.header.response[1].default)
+
     def encode_request(self, values: Mapping[str, Any]) -> bytes:
         """按布局拼出请求帧：S7 头 + 参数块 + 数据块。
 
@@ -215,9 +240,8 @@ class S7Layout:
     def encode_response(self, values: Mapping[str, Any]) -> bytes:
         """按布局拼出应答帧：S7 头 + 参数块 + 数据块。
 
-        应答头的 `rosctr` 缺省取**头布局里声明的值**（读操作 0x03
-        Ack_Data、写与其它操作 0x02 Ack、USERDATA 0x07）；取值字典里带了
-        `rosctr` 时以取值为准。
+        应答头的 `rosctr` 缺省取**头布局里声明的值**（Job 0x03
+        Ack_Data、USERDATA 0x07）；取值字典里带了 `rosctr` 时以取值为准。
         """
         parameter = encode(self.parameter.response, values)
         data = encode(self.data.response, values)
@@ -228,15 +252,19 @@ class S7Layout:
         return header + parameter + data
 
 
-def _job_header(response_rosctr: int) -> Layout:
+def _job_header() -> Layout:
     """Job 层的头 —— 请求 10 字节，应答 12 字节（多错误类/错误码）。
 
-    应答的 `rosctr` 按操作性质分两档：读回数据的操作是 0x03（Ack_Data，
-    snap7 服务端对读回的是 `S7PDUType.ACK_DATA`，`server/__init__.py` 第
-    891/975 行），不带回数据的写与其它操作是 0x02（Ack）。
+    应答的 `rosctr` **一律**是 0x03（Ack_Data）—— snap7 服务端对读、写、
+    建立通信、PI 服务、块传送的**成功**应答全是 Ack_Data
+    （`snap7/server/__init__.py` 第 847/891/975/1095/1180/1221/1250/
+    2443/2521/2569/2650 行）；**只有** `_build_error_response`（第 1679 行）
+    用 Ack(0x02) —— 那一条是异常应答，由适配器单独编码。
 
     ⚠️ 这个值必须落在**头布局的缺省值里**，不能靠编码时临时注入 ——
-    头布局是对外声明的事实来源，另开一个字段就会出现两份可能对不上的说法。
+    头布局是对外声明的事实来源，另开一个字段就会出现两份可能对不上的说法
+    （2026-11-12 的复评就抓到过这么一处：布局写 0x02、适配器写 0x03，
+    两份测试还各自断言了一份）。
     """
     return Layout(
         request=(
@@ -249,7 +277,7 @@ def _job_header(response_rosctr: int) -> Layout:
         ),
         response=(
             Field("protid", "uint8", default=PROTOCOL_ID),
-            Field("rosctr", "uint8", default=response_rosctr),
+            Field("rosctr", "uint8", default=ROSCTR_ACK_DATA),
             Field("redid", "uint16", default=0),
             Field("pduref", "uint16", default=1),
             Field("parlg", "uint16", count_of="parameter_block"),
@@ -260,11 +288,8 @@ def _job_header(response_rosctr: int) -> Layout:
     )
 
 
-#: Job 层的头 —— 应答不带数据（写与其它操作），`rosctr` 是 0x02（Ack）。
-_HEADER_JOB = _job_header(ROSCTR_ACK)
-
-#: Job 层的头 —— 应答带回数据（读操作），`rosctr` 是 0x03（Ack_Data）。
-_HEADER_JOB_ACK_DATA = _job_header(ROSCTR_ACK_DATA)
+#: Job 层的头 —— 应答是 ACK_DATA(0x03)（读、写、PI 服务、块传送都一样）。
+_HEADER_JOB = _job_header()
 
 #: USERDATA 的头 —— 请求与应答都是 10 字节（应答的错误码在参数块里）。
 _HEADER_USERDATA = Layout(
@@ -368,7 +393,9 @@ def _read_data() -> Layout:
     )
 
 
-def _block_address_layout(function: int, suffix: str) -> Layout:
+def _block_address_layout(
+    function: int, suffix: str, response_fields: tuple[Field, ...] | None = None
+) -> Layout:
     """块地址类请求的参数块：功能码(1) + 7 保留 + 地址长度(1) + 块地址(9)。
 
     块地址是 9 个 ASCII 字节：`_0` + 块类型(1) + 5 位块号 + 结尾符
@@ -377,6 +404,9 @@ def _block_address_layout(function: int, suffix: str) -> Layout:
     （`server/__init__.py` 第 2666-2671 行）。
 
     ⚠️ 块号是 ASCII 数字，**由适配器拼装**（catalog 给的是十进制块号）。
+
+    `response_fields` 缺省是「只有功能码」的一字节应答（下载三件套与结束
+    上传都是这样）；开始上传的应答另有形状，见 `_start_upload_response`。
     """
     return Layout(
         request=(
@@ -391,8 +421,32 @@ def _block_address_layout(function: int, suffix: str) -> Layout:
             ),
         ),
         response=(
-            Field("function", "uint8", default=function),
+            (Field("function", "uint8", default=function),)
+            if response_fields is None
+            else response_fields
         ),
+    )
+
+
+def _start_upload_response_fields() -> tuple[Field, ...]:
+    """开始上传的**应答**参数块 —— 16 字节。
+
+    布局：功能码(1) + 6 保留 + 上传 ID(1) + 3 保留 + 5 位 ASCII 块长度。
+
+    依据：snap7 服务端 `_handle_start_upload`
+    （`snap7/server/__init__.py` 第 2437-2439 行）：
+    `TResFunStartUploadParams: function, six reserved bytes, upload ID,
+    three reserved bytes, and five ASCII length digits`。
+
+    ⚠️ tshark 4.4.14 要求这个参数块**正好 16 字节** —— 短于此它判
+    Malformed（实测）。
+    """
+    return (
+        Field("function", "uint8", default=0x1D),
+        Field("reserved", "array[uint8]", count=6, default=[0] * 6),
+        Field("upload_id", "uint8", default=1),
+        Field("reserved_tail", "array[uint8]", count=3, default=[0] * 3),
+        Field("block_length_ascii", "array[uint8]", count=5, default=list(b"00000")),
     )
 
 
@@ -486,6 +540,74 @@ def _userdata_data(request_fields: tuple[Field, ...], response_default: bytes) -
     )
 
 
+#: SZL 应答的**载荷头长度**（字节）—— SZL ID(2) + 索引(2) + 记录长度(2)
+#: + 记录个数(2)。
+_SZL_HEADER_LEN = 8
+
+
+def _szl_data_len(count: int) -> int:
+    """SZL 应答数据项的长度字段 —— 载荷字节数 + 固定的头。
+
+    长度字段量的是**数据项头之后**的字节数，而 SZL 的载荷前面还跟着
+    8 字节的固定头（SZL ID / 索引 / 记录长度 / 记录个数）—— 少算这 8 字节，
+    帧里的长度字段就会与实际载荷对不上。
+    """
+    return count + _SZL_HEADER_LEN
+
+
+def _userdata_szl_data(request_fields: tuple[Field, ...], szl_id: int) -> Layout:
+    """SZL 读的**应答**数据块 —— 返回码(1) + 传输尺寸(1) + 长度(2) + 载荷。
+
+    载荷的形状照 snap7 服务端 `_handle_szl`（`server/__init__.py` 第 1873 行）：
+    `SZL ID(2) + 索引(2) + SZL 数据`，而 SZL 数据本身是
+    `记录长度(2) + 记录个数(2) + 记录本体`。
+
+    ⚠️ tshark 4.4.14 的 SZL 解码要求**载荷 ≥ 8 字节** —— 短于此它判
+    Malformed（实测：4 字节与 6 字节的载荷都判 Malformed，8 字节起正常）。
+    故缺省载荷给到 8 字节：ID(2) + 索引(2) + 记录长度(2) + 记录个数(2)。
+
+    ⚠️ 应答里的 **SZL ID 要回显请求里的那个**（由适配器灌值）—— 写死一个
+    固定值会让边界变体的请求与应答对不上（请求问 0xFFFF、应答答 0x0011）。
+    """
+    return Layout(
+        request=request_fields,
+        response=(
+            Field("return_code", "uint8", default=0xFF),
+            Field("transport_size", "uint8", default=0x09),
+            Field("length", "uint16", count_of="szl_payload", adjust=_szl_data_len),
+            Field("szl_id", "uint16", default=szl_id),
+            Field("szl_index", "uint16", default=0x0000),
+            # 记录长度与记录个数：本仓不建模 SZL 的记录本体，两者都是 0
+            Field("szl_record_length", "uint16", default=0x0000),
+            Field("szl_record_count", "uint16", default=0x0000),
+            Field("szl_payload", "bytes", count_from="length", default=b""),
+        ),
+    )
+
+
+def _userdata_clock_data(request_fields: tuple[Field, ...]) -> Layout:
+    """USERDATA 的时钟数据块：请求载荷 + 应答的 10 字节 BCD 时刻。
+
+    ⚠️ 应答的时刻必须是**合法 BCD** —— snap7 的 `parse_get_clock_response`
+    对全零时刻报 "invalid BCD timestamp"（与 snap7 互验时会炸）；tshark
+    不深解 USERDATA 时钟，但也不能拿一个非法 BCD 充数。
+    """
+    return Layout(
+        request=request_fields,
+        response=(
+            Field("return_code", "uint8", default=0xFF),
+            Field("transport_size", "uint8", default=0x09),
+            Field("length", "uint16", count_of="clock"),
+            Field(
+                "clock",
+                "array[uint8]",
+                count=10,
+                default=list(asm.build_clock(90, 1, 1)),
+            ),
+        ),
+    )
+
+
 #: SZL 请求的载荷 —— SZL ID(2) + 索引(2)，恒 4 字节。
 def _szl_request_fields(szl_id: int = 0x0011) -> tuple[Field, ...]:
     """SZL 请求的载荷 —— `FF 09 0004` + SZL ID(2) + 索引(2)，恒 8 字节。
@@ -528,6 +650,24 @@ _BLOCK_INFO_REQUEST_FIELDS = (
     Field("suffix", "uint8", default=0x41),
 )
 
+#: 「列出全部块」的应答载荷 —— 7 种块类型 × 4 字节（0x30 | 块类型 | 计数(2)）。
+#: 块类型的取值与顺序照 snap7 的 `parse_list_blocks_response`（它按
+#: 0x38/0x41/0x42/0x43/0x44/0x45/0x46 逐项认，顺序错一项它就判
+#: "Duplicate block type in block-count response"）。
+_BLOCK_COUNT_TYPES = (0x38, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46)
+
+
+def _block_count_payload() -> bytes:
+    """7 个块计数项 —— 指示字 0x30 + 块类型 + 计数(2)，共 28 字节。
+
+    全零的载荷 snap7 的客户端解析器不认（"Invalid block-count response
+    entry"），tshark 也不深解 USERDATA 的块列表 —— 但那不等于零就是合法的。
+    """
+    return b"".join(
+        bytes((0x30, block_type)) + (0).to_bytes(2, "big")
+        for block_type in _BLOCK_COUNT_TYPES
+    )
+
 #: 会话口令请求的载荷 —— 8 字节编码口令（snap7 的 `encode_password`）。
 _PASSWORD_REQUEST_FIELDS = (
     Field("return_code", "uint8", default=0xFF),
@@ -561,7 +701,7 @@ _CLOCK_REQUEST_FIELDS = (
 LAYOUTS: dict[str, S7Layout] = {
     # ---- 读/写变量（Job）----
     "s7_read_var": S7Layout(
-        header=_HEADER_JOB_ACK_DATA,
+        header=_HEADER_JOB,
         parameter=_var_parameter(0x04),
         data=_read_data(),
     ),
@@ -613,7 +753,7 @@ LAYOUTS: dict[str, S7Layout] = {
     ),
     "s7_start_upload": S7Layout(
         header=_HEADER_JOB,
-        parameter=_block_address_layout(0x1D, "A"),
+        parameter=_block_address_layout(0x1D, "A", _start_upload_response_fields()),
         data=Layout(),
     ),
     "s7_upload": S7Layout(
@@ -687,13 +827,19 @@ LAYOUTS: dict[str, S7Layout] = {
     "s7_userdata_szl": S7Layout(
         header=_HEADER_USERDATA,
         parameter=_userdata_parameter(0x04, 0x01),
-        data=_userdata_data(_szl_request_fields(), b"\x00\x11\x00\x00"),
+        # 应答载荷是结构化的（SZL ID / 索引 / 记录长度 / 记录个数 / 记录本体），
+        # 载荷至少 8 字节 —— tshark 的 SZL 解码短于此判 Malformed。
+        data=_userdata_szl_data(_szl_request_fields(), 0x0011),
         rosctr=ROSCTR_USERDATA,
     ),
     "s7_userdata_system_state": S7Layout(
         header=_HEADER_USERDATA,
-        parameter=_userdata_parameter(0x04, 0x02),
-        data=_userdata_data(_szl_request_fields(0x0424), b"\x00\x00\x00\x00"),
+        # 组 0x04（SZL）/ 子功能 0x01（Read SZL）—— 与 `s7_userdata_szl` 同子
+        # 功能，靠 **SZL ID 0x0424** 区分（规格 §5 第 16 行写的子功能 0x02
+        # 在 snap7 侧没有请求构造器，且 tshark 4.4.14 会把它解成 Message
+        # service 而判 Malformed —— 详见 `catalog.yaml` 的勘误登记）。
+        parameter=_userdata_parameter(0x04, 0x01),
+        data=_userdata_szl_data(_szl_request_fields(0x0424), 0x0424),
         rosctr=ROSCTR_USERDATA,
     ),
     "s7_userdata_list_blocks": S7Layout(
@@ -701,8 +847,9 @@ LAYOUTS: dict[str, S7Layout] = {
         parameter=_userdata_parameter(0x03, 0x01),
         # 「列出全部」的应答是 **7 种块类型 × 4 字节**（每种 4 字节：
         # 0x30 | 块类型 | 计数(2)，snap7 服务端 `server/__init__.py` 的
-        # `_handle_list_blocks`）。
-        data=_userdata_data(_EMPTY_REQUEST_FIELDS, bytes(28)),
+        # `_handle_list_blocks`）—— 全零不是合法的块计数表（snap7 的
+        # `parse_list_blocks_response` 会拒收）。
+        data=_userdata_data(_EMPTY_REQUEST_FIELDS, _block_count_payload()),
         rosctr=ROSCTR_USERDATA,
     ),
     "s7_userdata_list_blocks_of_type": S7Layout(
@@ -737,16 +884,31 @@ LAYOUTS: dict[str, S7Layout] = {
     "s7_userdata_get_clock": S7Layout(
         header=_HEADER_USERDATA,
         parameter=_userdata_parameter(0x07, 0x01),
-        data=_userdata_data(_EMPTY_REQUEST_FIELDS, bytes(10)),
+        data=_userdata_clock_data(_EMPTY_REQUEST_FIELDS),
         rosctr=ROSCTR_USERDATA,
     ),
     "s7_userdata_set_clock": S7Layout(
         header=_HEADER_USERDATA,
         parameter=_userdata_parameter(0x07, 0x02),
-        data=_userdata_data(_CLOCK_REQUEST_FIELDS, bytes(10)),
+        data=_userdata_clock_data(_CLOCK_REQUEST_FIELDS),
         rosctr=ROSCTR_USERDATA,
     ),
 }
+
+
+#: 「边界变体与正常变体必然同帧」的**操作例外集** —— 登记在案的例外，
+#: 不是生成器缺陷。
+#:
+#: PI 服务的参数块在 snap7 里有 **16 / 18 / 20 / 22 四种长度**（取决于服务
+#: 类型与程序块名）：热启动是 20 字节，冷启动是 22 字节（多出 `43 20`），
+#: 压缩与拷贝又是别的长度。要正确表达就得引入**变长条件字段**，而 codec
+#: 没有这个能力（加它要动内核）。本仓只产**热启动**形态（20 字节），而
+#: `s7.plc_control` 的参数**没有可变的维度**（唯一那个参数是常量 FD00H），
+#: 因此它的边界变体与正常变体产出相同的帧。
+#:
+#: ⚠️ 这条例外**必须显式登记在这里**（并在 `catalog.yaml` 的摘要里说明）——
+#: 靠「从 catalog 推导」那种隐式办法，例外就藏起来了。
+BOUNDARY_SAME_FRAME_OPERATIONS = frozenset({"s7.plc_control"})
 
 
 def get_layout(name: str) -> S7Layout:
