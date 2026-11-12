@@ -252,23 +252,48 @@ def serve(
     port: int = typer.Option(5020, "--port", help="监听端口"),
     role: str = typer.Option("plc", "--role", help="plc 被动应答 / client 主动请求"),
 ) -> None:
-    """启动 PLC 服务端模拟。"""
-    if protocol != "modbus":
-        # --protocol 此前是「接受但忽略」—— 登记 enip 之后会静默起一个
-        # Modbus 服务端，用户以为在跑别的协议。明确报错，不猜。
-        raise typer.BadParameter(f"协议 {protocol!r} 暂无服务端实现")
-    from .server.modbus_server import run_modbus_server
+    """启动 PLC 服务端模拟。
 
-    def show_address(server) -> None:
-        # 串口服务端的设备路径是启动后才有的，不打出来用户没法用
-        typer.echo(f"服务地址: {server.address}")
+    已实现服务端实现的协议：`modbus`（自研，pymodbus）与 `s7`（snap7 驱动）。
+    ⚠️ S7comm 的标准端口是 **102**（特权端口，要 root）；默认的 5020 只是
+    一个免特权的落脚点。
+    """
+    if protocol == "modbus":
+        from .server.modbus_server import run_modbus_server
 
-    try:
-        run_modbus_server(
-            transport=transport, host=host, port=port, role=role, on_ready=show_address
-        )
-    except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from exc
+        def show_address(server) -> None:
+            # 串口服务端的设备路径是启动后才有的，不打出来用户没法用
+            typer.echo(f"服务地址: {server.address}")
+
+        try:
+            run_modbus_server(
+                transport=transport, host=host, port=port, role=role, on_ready=show_address
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        return
+
+    if protocol == "s7":
+        from .protocols.s7.server import Snap7UnavailableError, run_s7_server
+
+        def show_s7_address(server) -> None:
+            typer.echo(f"服务地址: {server.address}")
+
+        try:
+            run_s7_server(
+                transport=transport,
+                host=host,
+                port=port,
+                role=role,
+                on_ready=show_s7_address,
+            )
+        except (ValueError, Snap7UnavailableError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        return
+
+    # --protocol 此前是「接受但忽略」—— 登记 enip 之后会静默起一个
+    # Modbus 服务端，用户以为在跑别的协议。明确报错，不猜。
+    raise typer.BadParameter(f"协议 {protocol!r} 暂无服务端实现")
 
 
 @app.command("web")
