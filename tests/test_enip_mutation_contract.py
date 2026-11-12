@@ -19,7 +19,9 @@ from pathlib import Path
 
 import pytest
 
-from icsgen.codec.mutation import FieldLocation, MutationWhitelist
+import yaml
+
+from icsgen.codec.mutation import FieldLocation, MutationWhitelist, load_whitelist
 from icsgen.mutate.engine import mutate, mutate_frames
 from icsgen.protocols.base import BuildContext
 from icsgen.protocols.enip import framing
@@ -253,3 +255,41 @@ def test_unknown_operation_error_names_the_op_and_the_available_ops(tmp_path):
     assert "enip.read_tagg" not in real
     # 提示里应当有相近的可用操作
     assert "enip.read_tag" in real, message
+def test_a_guard_with_a_mismatched_mask_length_is_rejected_at_load_time(tmp_path):
+    """掩码长度与比较长度不一致的白名单**必须在加载期被拒收**。
+
+    守卫的比较是逐字节的 ``zip(chunk, guard.mask, strict=True)`` ——
+    长度不一致时若不报错，就会**比一半就不比了**，那个守卫会**恒成立**
+    （掩码多出来的字节被静默丢掉，剩下的比上了 → 前提条件被悄悄放宽）。
+    内核因此有加载期校验：``mask`` 长度与 ``bytes`` 长度不一致就抛
+    ``ValueError``，**加载期就拦下**，而不是留到运行期在某一帧上炸。
+
+    ⚠️ 这条校验此前**没有任何断言守着** —— 把它关掉（改成 ``if False:``）
+    全套测试**照样全绿**，而行为确有差异：长度不匹配的白名单从
+    「抛可读 ValueError」变成**静默加载成功**。这是复评唯一的「有牙齿的
+    断言缺口」。
+    """
+    path = tmp_path / "whitelist.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "protocol": "enip",
+                "anchors": {"frame": 0},
+                "fields": {
+                    "code": {
+                        "offset": 0,
+                        "width": 1,
+                        "endian": "little",
+                        # 掩码 2 字节、比较字节 1 字节 —— 长度不一致
+                        "guard": {"offset": 0, "bytes": [0x00], "mask": [0x80, 0xFF]},
+                    }
+                },
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="mask") as excinfo:
+        load_whitelist(path)
+    assert "bytes" in str(excinfo.value), str(excinfo.value)
