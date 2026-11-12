@@ -68,6 +68,12 @@ SERVICE_COMMON: dict[int, str] = {
 #: 保留 0x4F 并改用 ODVA 有出处的名字。
 #: Wireshark 对这 4 个码全部显示 ``Unknown Service``（第三方未实现），
 #: 字节层佐证不到。
+#:
+#: ⚠️ **0x4F 的数据块沿用本仓 RMW 结构**（布局 ``cip_tag_rmw``，5 字段：
+#: tag_type / tag_id / mask / or_mask / and_mask）—— **非 ODVA 结构**：
+#: 0x4F 的**服务名**取 ODVA 口径（Write Tag Structured），但本仓**没有** ODVA
+#: 那个结构的协议依据，不另造布局 —— 造出来就是编造。名字与数据块结构对不上
+#: 是**已知且刻意**的，由本注释登记口径，不靠布局名自证。
 SERVICE_TAG: dict[int, str] = {
     0x4C: "Read_Tag",
     0x4D: "Write_Tag",

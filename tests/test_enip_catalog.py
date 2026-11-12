@@ -1,5 +1,6 @@
 """ENIP 操作目录：条目数、覆盖条目数、服务码唯一性与布局引用。"""
 
+import inspect
 import pytest
 import yaml
 from jsonschema import Draft202012Validator
@@ -200,3 +201,140 @@ def test_param_defaults_satisfy_their_schema():
                 assert value >= minimum, where
             if maximum is not None:
                 assert value <= maximum, where
+
+
+#: 一条只含单个越界参数的最小 catalog —— 用来在**用例体内**对着守卫本身
+#: 越界一次。它不碰仓库里的真实 catalog，因此守卫被摘掉时红的是这条断言，
+#: 而不是别的测试模块的 collection error。
+def _catalog_with_a_broken_default(broken_default, **overrides):
+    param = {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 5,
+        "default": 10,
+    }
+    param.update(overrides)
+    param["default"] = broken_default
+    return {
+        "protocol": "enip",
+        "transports": ["tcp"],
+        "operations": [
+            {
+                "name": "enip.probe",
+                "summary": "探针操作",
+                "layout": "cip_cm_no_data",
+                "func_code": 1,
+                "code_width": 1,
+                "variants": ["normal"],
+                "params": {"priority_tick": param},
+            }
+        ],
+    }
+
+
+def test_load_catalog_rejects_a_default_above_its_own_maximum(tmp_path):
+    """守卫的**断言失败形态**：缺省值越过自己声明的上界必须被拒收。
+
+    加载期的守卫（``icsgen/spec/catalog.py`` 的 ``_check_default``）确实会
+    拒收越界的缺省值，但那条路径是从 ``load_catalog`` 抛出的 ValueError ——
+    在真实 catalog 上它发生于**模块导入期**，炸掉一批测试模块（collection
+    error），断言一次都没跑过。
+
+    这条用例走**另一条路径**：在用例体内写一个临时 catalog，直接对着守卫
+    越界一次，用 ``pytest.raises`` 把 ValueError 接住。于是守卫被摘掉
+    （或上界比较被改坏）时，红的是**这条断言**（``DID NOT RAISE``），
+    而不是别的模块的 collection error —— 这正是本项目「只有断言失败
+    才算红」的判据要的形态。
+    """
+    path = tmp_path / "broken_catalog.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            _catalog_with_a_broken_default(10), allow_unicode=True, sort_keys=False
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as excinfo:
+        load_catalog(path)
+    message = str(excinfo.value)
+    assert "priority_tick" in message, message
+    assert "maximum" in message, message
+    assert "10" in message and "5" in message, message
+
+
+def test_load_catalog_rejects_a_default_below_its_own_minimum(tmp_path):
+    """缺省值越过自己声明的**下界**同样必须被拒收。
+
+    与「上界」那条成对 —— 守卫是把整个 schema 交给 jsonschema 校验的，
+    上下界都在其中。只钉上界的话，把下界检查摘掉的变异体会存活：
+    越界下界的缺省值会一路走进帧里，在最下游变成一个说不清来源的字节。
+    """
+    path = tmp_path / "broken_catalog.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            _catalog_with_a_broken_default(-1), allow_unicode=True, sort_keys=False
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as excinfo:
+        load_catalog(path)
+    message = str(excinfo.value)
+    assert "priority_tick" in message, message
+    assert "minimum" in message, message
+    assert "-1" in message and "0" in message, message
+
+
+def test_load_catalog_rejects_a_default_of_the_wrong_type(tmp_path):
+    """缺省值类型不对同样必须被拒收（整数写成字符串是最常见的手写错）。
+
+    与上一条同源：守卫的红点形态必须是**断言失败**，不是 collection error。
+    """
+    path = tmp_path / "broken_catalog.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            _catalog_with_a_broken_default("10", maximum=100),
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as excinfo:
+        load_catalog(path)
+    message = str(excinfo.value)
+    assert "priority_tick" in message, message
+    assert "not of type" in message, message
+
+
+def test_write_tag_structured_keeps_the_repo_rmw_data_block(catalog):
+    """0x4F 的**服务名**是 ODVA 的 Write_Tag_Structured，**数据块**沿用本仓 RMW 结构。
+
+    这是**已知且刻意**的口径差（见 ``icsgen/protocols/enip/cip.py`` 的
+    SERVICE_TAG 口径注释）：名字取 ODVA 有出处的那个，数据块沿用本仓
+    ``cip_tag_rmw`` 的 5 字段 —— 本仓没有 ODVA 那个结构的协议依据，
+    另造一个就是编造。这条断言把「沿用哪个布局、哪 5 个字段」钉死，
+    免得日后有人悄悄换掉布局而没人发现。
+    """
+    entry = catalog.get("enip.write_tag_structured")
+    assert entry.layout == "cip_tag_rmw"
+    request = get_layout("cip_tag_rmw").layout.request
+    assert [field.name for field in request] == [
+        "tag_type",
+        "tag_id",
+        "mask",
+        "or_mask",
+        "and_mask",
+    ]
+
+
+def test_cip_documents_the_0x4f_rmw_caveat():
+    """0x4F 的口径差必须**登记在案** —— 注释是本仓唯一的登记载体。
+
+    仓里没有可断言的机器可读字段承载这条口径（catalog 的 ``summary``
+    与布局名都表达不了「非 ODVA 结构」），所以口径以 ``cip.py`` 的注释
+    登记；注释被删 = 口径丢失。这条断言把注释的**存在性与要点**守住。
+    """
+    lines = inspect.getsource(cip).splitlines()
+    caveat = [line for line in lines if "RMW" in line and "cip_tag_rmw" in line]
+    assert caveat, "cip.py 必须登记：0x4F 的数据块沿用本仓 RMW 结构（布局 cip_tag_rmw）"
+    assert any(
+        "非 ODVA 结构" in line for line in lines
+    ), "cip.py 必须点明 0x4F 的数据块**非 ODVA 结构**"
