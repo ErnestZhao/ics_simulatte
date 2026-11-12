@@ -362,6 +362,9 @@ def test_uint24_rejects_a_value_above_its_range():
 def test_uint24_rejects_a_negative_value():
     """uint24 无符号 —— 负数同样越界，必须报错而不是绕回。"""
     fields = (Field("address", "uint24", endian="big"),)
+    # 先钉住类型本身是已知且可编码的、下界 0 合法 —— 否则「未知字段类型」
+    # 也会抛 CodecError，下面的断言就成了空转。
+    assert encode(fields, {"address": 0}) == b"\x00\x00\x00"
     with pytest.raises(CodecError):
         encode(fields, {"address": -1})
 
