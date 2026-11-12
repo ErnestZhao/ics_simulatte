@@ -29,6 +29,10 @@ class ProtocolInfo:
     catalog_path: Path
     adapter_factory: Callable[[], ProtocolAdapter]
     coverage_threshold: int = 0  # 0 = 漏填，不是不限
+    #: 变异白名单的加载器 —— 缺省用内核的通用加载器。
+    #: 协议的白名单语法与内核不同时（概念名不止内核那四个）在这里换掉，
+    #: 见 `icsgen/protocols/s7/mutation.py`。
+    whitelist_loader: Callable[[Path], MutationWhitelist] | None = None
 
 
 def _modbus_info() -> ProtocolInfo:
@@ -66,8 +70,12 @@ def _s7_info() -> ProtocolInfo:
 
     `coverage_threshold` 是 60 —— catalog 的 24 个操作共 68 条覆盖条目，
     留 8 条余量。
+
+    S7 的变异白名单用自己的加载器 —— 它的字段概念名比内核那四个多
+    （请求侧与应答侧的偏移不同，必须分开声明），见 `s7/mutation.py`。
     """
     from .s7.adapter import CATALOG_PATH, load_s7_adapter
+    from .s7.mutation import load_s7_whitelist
 
     catalog = load_catalog(CATALOG_PATH)
     return ProtocolInfo(
@@ -77,6 +85,7 @@ def _s7_info() -> ProtocolInfo:
         catalog_path=CATALOG_PATH,
         adapter_factory=load_s7_adapter,
         coverage_threshold=60,
+        whitelist_loader=load_s7_whitelist,
     )
 
 
@@ -121,11 +130,15 @@ def get_whitelist(name: str) -> MutationWhitelist | None:
     """取协议的变异字段白名单；协议没声明则返回 None。
 
     白名单文件与 catalog 同目录，名字固定为 mutation.yaml。
+    协议注册时另给了加载器就用它（白名单语法与内核不同时），
+    否则用内核的通用加载器。
     """
-    path = get_protocol(name).catalog_path.parent / "mutation.yaml"
+    info = get_protocol(name)
+    path = info.catalog_path.parent / "mutation.yaml"
     if not path.exists():
         return None
-    return load_whitelist(path)
+    loader = info.whitelist_loader or load_whitelist
+    return loader(path)
 
 
 def transport_kind(catalog_transport: str) -> str:

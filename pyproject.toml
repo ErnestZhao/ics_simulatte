@@ -19,6 +19,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "httpx>=0.28", "httpx2>=2.0.0"]
 web = ["fastapi>=0.115", "uvicorn>=0.34", "jinja2>=3.1"]
+# S7 服务端（Task 8）与互通校验要用 python-snap7 —— **可选依赖**：
+# 本仓的 S7 帧构造不依赖它，测试也不依赖它。
+s7 = ["python-snap7>=3.5"]
 
 [project.scripts]
 icsgen = "icsgen.cli:app"
@@ -29,7 +32,7 @@ include = ["icsgen*"]
 [tool.setuptools.package-data]
 "icsgen.protocols.modbus" = ["catalog.yaml", "mutation.yaml"]
 "icsgen.protocols.enip" = ["catalog.yaml", "mutation.yaml"]
-"icsgen.protocols.s7" = ["catalog.yaml"]
+"icsgen.protocols.s7" = ["catalog.yaml", "mutation.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

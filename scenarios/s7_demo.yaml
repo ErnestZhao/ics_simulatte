@@ -1,0 +1,59 @@
+name: s7_demo
+description: S7comm 演示场景，覆盖 Job 层读写变量与多项读、USERDATA 读 SZL，含边界与异常语义
+transport:
+  kind: tcp
+  src_ip: 192.168.1.30
+  dst_ip: 192.168.1.40
+  dport: 102
+operations:
+  # ---- 正常 ----
+  # 读变量（Job，功能码 0x04）：DB1 的 4 个字节
+  - op: s7.read_var
+    params: {area: 132, db: 1, address: 0, count: 4, transport_size: 2}
+    variant: normal
+  # 写变量（Job，功能码 0x05）：往 DB1 的头 4 个字节写值
+  - op: s7.write_var
+    params: {area: 132, db: 1, address: 0, count: 4, transport_size: 2, data: [1, 2, 3, 4]}
+    variant: normal
+  # 多项读（Job，功能码 0x04）：一个请求里两个请求项
+  - op: s7.read_var_multi
+    params: {area: 132, db: 1, address: 0, count: 4, transport_size: 2, item_count: 2}
+    variant: normal
+  # 读 SZL（USERDATA，功能码 0x0401）：SZL ID 0x0011 = 模块顺序号/固件版本
+  - op: s7.read_szl
+    params: {szl_id: 17, szl_index: 0}
+    variant: normal
+
+  # ---- 边界 ----
+  # 边界：地址、DB 号、元素个数都取上界
+  - op: s7.read_var
+    params: {area: 132, db: 1, address: 0, count: 4, transport_size: 2}
+    variant: boundary
+  # 边界：写变量同样把参数顶到上界
+  - op: s7.write_var
+    params: {area: 132, db: 1, address: 0, count: 4, transport_size: 2, data: [1, 2, 3, 4]}
+    variant: boundary
+  # 边界：多项读的项数取上界（8 项）
+  - op: s7.read_var_multi
+    params: {area: 132, db: 1, address: 0, count: 4, transport_size: 2, item_count: 2}
+    variant: boundary
+  # 边界：SZL ID 与索引都取 16 位上界
+  - op: s7.read_szl
+    params: {szl_id: 17, szl_index: 0}
+    variant: boundary
+
+  # ---- 异常 ----
+  # 异常：应答是裸 ACK（rosctr 0x02），错误类 0x84「服务处理出错」
+  - op: s7.read_var
+    params: {area: 132, db: 1, address: 0, count: 4, transport_size: 2}
+    variant: exception
+  - op: s7.write_var
+    params: {area: 132, db: 1, address: 0, count: 4, transport_size: 2, data: [1, 2, 3, 4]}
+    variant: exception
+  - op: s7.read_var_multi
+    params: {area: 132, db: 1, address: 0, count: 4, transport_size: 2, item_count: 2}
+    variant: exception
+  # USERDATA 的异常：错误码在参数块里（应答头仍是 10 字节）
+  - op: s7.read_szl
+    params: {szl_id: 17, szl_index: 0}
+    variant: exception
