@@ -22,6 +22,11 @@ def _layout_field_offsets(layout_name: str) -> dict[str, tuple[int, Field]]:
 
     取值用布局声明的缺省值（本仓 ENIP 请求布局的字段都带缺省值），长度字段
     由 ``count_of`` 关系与被引用字段的缺省值解出。
+
+    ⚠️ **代价**：偏移因此依赖被引用字段的**缺省值长度**，而不是帧里的**实际
+    长度**（复评的 MINOR-1）。本仓 ``cip_unconnected_send`` 的全部变体里
+    ``message`` 恒为 8 字节，与缺省值一致 —— 用例里有一条断言把这「一致」钉死，
+    一旦不再一致就会**明确报错**，而不是让偏移断言拿错偏移去比（误报/漏报）。
     """
     layout = get_layout(layout_name)
     fields = layout.layout.request
@@ -147,7 +152,12 @@ def test_unconnected_send_carries_a_nested_cip_message():
         item for item in send["items"] if item["type_id"] == framing.ITEM_UNCONNECTED_DATA
     ]
     assert len(items) == 1, "SendRRData 数据块里恰有一个未连接数据项"
-    parsed = cip.parse_request(items[0]["data"])
+    try:
+        parsed = cip.parse_request(items[0]["data"])
+    except ValueError as exc:
+        # 解析器抛的是 ValueError —— 那**不是**断言失败。红点形态必须唯一，
+        # 否则将来只看这条用例的失败形态会误判（复评的变异体 H8）。
+        raise AssertionError(f"内嵌 CIP 请求解析失败：{exc}") from exc
     assert parsed["service"] == 0x52      # Unconnected_Send
     assert parsed["path_size"] == 3       # 路径 3 个字（类 6 | 实例 1）
 
@@ -159,6 +169,13 @@ def test_unconnected_send_carries_a_nested_cip_message():
     assert message_length == 8
     assert data[message_offset : message_offset + message_length] == bytes.fromhex(
         "0e03200125002c01"
+    )
+    # 推导偏移用的是布局**缺省值**的长度 —— 帧里的实际长度与之不同时，
+    # 推导出的 route_path_size 偏移就失配了（复评的 MINOR-1）。把它钉死：
+    # 不一致时**明确报错**，而不是让下面那条断言拿错偏移去比。
+    assert message_length == len(fields["message"][1].default), (
+        "帧里的 message 长度与布局缺省值不同 —— 推导偏移已失配，"
+        "_layout_field_offsets 必须改成按帧里的实际长度推导"
     )
     # 长度字段声明的字节数必须正好走到下一个布局字段（路由路径大小）为止
     assert message_offset + message_length == fields["route_path_size"][0]
