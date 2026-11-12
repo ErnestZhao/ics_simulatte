@@ -1,6 +1,7 @@
 """ENIP 操作目录：条目数、覆盖条目数、服务码唯一性与布局引用。"""
 
 import inspect
+import re
 import pytest
 import yaml
 from jsonschema import Draft202012Validator
@@ -232,6 +233,15 @@ def _catalog_with_a_broken_default(broken_default, **overrides):
     }
 
 
+def _error_detail(message):
+    """报错消息里 **jsonschema 说的那一句**（全角冒号之后的 detail 部分）。
+
+    只看整条消息的话，数值断言可能被**路径**里的数字偶然满足
+    （``tmp_path`` 落在 ``/tmp/pytest-of-root/pytest-20/…``）—— 那是路径，
+    不是**越界的那个值**。
+    """
+    return message.rsplit("：", 1)[-1]
+
 def test_load_catalog_rejects_a_default_above_its_own_maximum(tmp_path):
     """守卫的**断言失败形态**：缺省值越过自己声明的上界必须被拒收。
 
@@ -257,8 +267,9 @@ def test_load_catalog_rejects_a_default_above_its_own_maximum(tmp_path):
         load_catalog(path)
     message = str(excinfo.value)
     assert "priority_tick" in message, message
-    assert "maximum" in message, message
-    assert "10" in message and "5" in message, message
+    detail = _error_detail(message)
+    assert "maximum" in detail, detail
+    assert "10" in detail and "5" in detail, detail
 
 
 def test_load_catalog_rejects_a_default_below_its_own_minimum(tmp_path):
@@ -279,8 +290,9 @@ def test_load_catalog_rejects_a_default_below_its_own_minimum(tmp_path):
         load_catalog(path)
     message = str(excinfo.value)
     assert "priority_tick" in message, message
-    assert "minimum" in message, message
-    assert "-1" in message and "0" in message, message
+    detail = _error_detail(message)
+    assert "minimum" in detail, detail
+    assert "-1" in detail and "0" in detail, detail
 
 
 def test_load_catalog_rejects_a_default_of_the_wrong_type(tmp_path):
@@ -301,7 +313,7 @@ def test_load_catalog_rejects_a_default_of_the_wrong_type(tmp_path):
         load_catalog(path)
     message = str(excinfo.value)
     assert "priority_tick" in message, message
-    assert "not of type" in message, message
+    assert "not of type" in _error_detail(message), message
 
 
 def test_write_tag_structured_keeps_the_repo_rmw_data_block(catalog):
@@ -325,16 +337,59 @@ def test_write_tag_structured_keeps_the_repo_rmw_data_block(catalog):
     ]
 
 
+def _cip_comment_sentences():
+    """``cip.py`` 里所有注释的**句子**列表（连续注释行拼成段，再断句）。
+
+    口径登记在注释里，所以断言只能对着注释的**文本**做。这条辅助函数把注释
+    切成句子，让断言能要求「**同一句**里既点名 0x4F 又点名 cip_tag_rmw」——
+    注释怎么换行都不影响判定。
+    """
+    sentences = []
+    paragraph: list[str] = []
+
+    def flush() -> None:
+        if not paragraph:
+            return
+        for part in re.split(r"[。；]", " ".join(paragraph)):
+            part = part.strip()
+            if part:
+                sentences.append(part)
+        paragraph.clear()
+
+    for line in inspect.getsource(cip).splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            paragraph.append(stripped.lstrip("#").strip())
+        else:
+            flush()
+    flush()
+    return sentences
+
+
 def test_cip_documents_the_0x4f_rmw_caveat():
-    """0x4F 的口径差必须**登记在案** —— 注释是本仓唯一的登记载体。
+    """0x4F 的口径差必须**登记在案**，且登记必须**落在 0x4F 身上**。
 
     仓里没有可断言的机器可读字段承载这条口径（catalog 的 ``summary``
     与布局名都表达不了「非 ODVA 结构」），所以口径以 ``cip.py`` 的注释
     登记；注释被删 = 口径丢失。这条断言把注释的**存在性与要点**守住。
+
+    两处写法各踩过一次坑，都记在这里（复评的变异体 V10 / V13）：
+
+    ① 口径行**必须点名 0x4F**。只按关键词筛（「含 RMW 且含 cip_tag_rmw」）
+       会让一句**与 0x4F 无关**的诱饵注释冒充口径 —— 而那时 0x4F 的口径其实
+       已经从注释里消失了（V10 存活）。
+    ② 要点按**语义关键词集合**判（「ODVA」+ 一个否定词），不钉逐字措辞 ——
+       钉死 `非 ODVA 结构` 的话，改成「不是 ODVA 结构」就假红（V13）。
     """
-    lines = inspect.getsource(cip).splitlines()
-    caveat = [line for line in lines if "RMW" in line and "cip_tag_rmw" in line]
-    assert caveat, "cip.py 必须登记：0x4F 的数据块沿用本仓 RMW 结构（布局 cip_tag_rmw）"
-    assert any(
-        "非 ODVA 结构" in line for line in lines
-    ), "cip.py 必须点明 0x4F 的数据块**非 ODVA 结构**"
+    sentences = _cip_comment_sentences()
+    caveat = [s for s in sentences if "0x4F" in s and "cip_tag_rmw" in s]
+    assert caveat, (
+        "cip.py 必须登记：0x4F 的数据块沿用本仓 RMW 结构（布局 cip_tag_rmw）—— "
+        "登记必须写在**同一句**里同时点名 0x4F 与 cip_tag_rmw"
+    )
+    text = caveat[0]
+    assert "ODVA" in text, "cip.py 必须点明：0x4F 的**服务名**取自 ODVA 口径"
+    assert any(word in text for word in ("非", "不是", "并非")), (
+        "cip.py 必须点明 0x4F 的数据块**不是** ODVA 结构"
+        "（本仓没有 ODVA 那个结构的协议依据，名字与数据块结构对不上是已知且刻意的）"
+    )
