@@ -27,6 +27,21 @@ guard 表示「从**整帧起点**起第 offset 字节开始的后缀必须逐�
 守卫不成立时该字段在当前帧里不存在，locate 返回 None。
 守卫的偏移相对整帧（字段自身的偏移相对锚点）：守卫表达的是
 「这一帧长什么样」的整帧前提，与字段落在哪个锚点无关。
+
+守卫可以是**一条**（写成映射）也可以是**多条**（写成列表）—— 一条字段要
+同时满足多个整帧前提时（例如「这一帧是 SendRRData」与「这一帧是请求」）
+就写列表，全部成立才算成立。
+
+守卫的 bytes 还可以带 mask::
+
+    {offset: 36, bytes: [0x00], mask: [0x80]}
+
+mask 是逐字节的掩码：比较的是 ``(帧字节 & 掩码) == bytes``，掩码缺省时
+是 0xFF（逐字节相等）。掩码让守卫能表达**位级**前提 —— 例如 CIP 的
+服务码最高位是响应标志位（请求是 0、响应是 1），用掩码就能把
+「这一帧是请求」写成一条守卫。
+
+min_value 是取值下界，**含**下界：候选集是 ``range(min_value, 1 << (8*width))``。
 """
 
 from __future__ import annotations
@@ -35,7 +50,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 #: 变异规则关心的字段概念，固定四个
 CONCEPTS: tuple[str, ...] = ("length", "code", "address", "crc")
@@ -48,6 +63,10 @@ class GuardModel(BaseModel):
 
     offset: int = 0
     bytes: list[int] = []
+    #: 逐字节的掩码 —— 守卫比较的是 (帧字节 & 掩码) == bytes。
+    #: 缺省时掩码是 0xFF，即逐字节相等。掩码让守卫能表达位级前提
+    #: （如 CIP 服务码的最高位是响应标志位）。
+    mask: list[int] | None = None
 
 
 class FieldLocationModel(BaseModel):
@@ -59,8 +78,20 @@ class FieldLocationModel(BaseModel):
     width: int = 1
     endian: str = "big"
     anchor: str = "frame"
+    #: 取值下界，**含**下界（候选集是 range(min_value, limit)）。
     min_value: int = 0
-    guard: GuardModel | None = None
+    #: 守卫 —— 一条（映射）或多条（列表）。写列表时全部成立才算成立。
+    guard: list[GuardModel] = []
+
+    @field_validator("guard", mode="before")
+    @classmethod
+    def _accept_a_single_guard(cls, value: object) -> object:
+        """守卫写成一条映射时按一条处理 —— 列表是可选的写法，不是要求。"""
+        if value is None:
+            return []
+        if isinstance(value, dict):
+            return [value]
+        return value
 
 
 class WhitelistModel(BaseModel):
@@ -75,22 +106,30 @@ class WhitelistModel(BaseModel):
 
 @dataclass(frozen=True)
 class Guard:
-    """守卫：从整帧起点起第 offset 字节开始的后缀必须等于 data。"""
+    """守卫：从整帧起点起第 offset 字节开始的后缀必须满足某个字节前提。
+
+    ``mask`` 是逐字节的掩码：比较的是 ``(帧字节 & 掩码) == data``。
+    ``mask`` 为 ``None`` 时掩码是 0xFF，即逐字节相等。
+    """
 
     offset: int
     data: bytes
+    mask: bytes | None = None
 
 
 @dataclass(frozen=True)
 class FieldLocation:
-    """字段概念在帧里的位置。"""
+    """字段概念在帧里的位置。
+
+    ``guards`` 是**全部成立**才算成立的守卫集合 —— 空集合表示无条件成立。
+    """
 
     offset: int
     width: int
     endian: str
     anchor: str
     min_value: int
-    guard: Guard | None = None
+    guards: tuple[Guard, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -113,16 +152,25 @@ class MutationWhitelist:
         """守卫是否成立。
 
         守卫的偏移相对**整帧起点**，与字段自身落在哪个锚点无关。
+        一条字段可以带多条守卫，**全部成立**才算成立。
         """
-        guard = location.guard
-        if guard is None:
-            return True
-        start = guard.offset
-        if start < 0:
-            start += len(data)
-        if start < 0 or start + len(guard.data) > len(data):
-            return False
-        return data[start : start + len(guard.data)] == guard.data
+        for guard in location.guards:
+            start = guard.offset
+            if start < 0:
+                start += len(data)
+            if start < 0 or start + len(guard.data) > len(data):
+                return False
+            chunk = data[start : start + len(guard.data)]
+            if guard.mask is None:
+                if chunk != guard.data:
+                    return False
+            else:
+                masked = bytes(
+                    byte & mask for byte, mask in zip(chunk, guard.mask, strict=True)
+                )
+                if masked != guard.data:
+                    return False
+        return True
 
     def locate(self, concept: str, data: bytes) -> tuple[int, int, str] | None:
         """求某个概念的 (绝对偏移, 宽度, 端序)。
@@ -142,7 +190,7 @@ class MutationWhitelist:
         return absolute, location.width, location.endian
 
     def min_value(self, concept: str) -> int:
-        """某个概念的取值下界（不含）。"""
+        """某个概念的取值下界（**含**下界）。"""
         location = self.fields.get(concept)
         return location.min_value if location is not None else 0
 
@@ -178,11 +226,20 @@ def load_whitelist(path: Path) -> MutationWhitelist:
                 f"白名单 {path} 的字段 {name!r} 引用了未声明的锚点 "
                 f"{location.anchor!r}，已声明：{sorted(model.anchors)}"
             )
-        guard = None
-        if location.guard is not None:
-            guard = Guard(
-                offset=location.guard.offset,
-                data=bytes(location.guard.bytes),
+        guards: list[Guard] = []
+        for guard in location.guard:
+            mask = bytes(guard.mask) if guard.mask is not None else None
+            if mask is not None and len(mask) != len(guard.bytes):
+                raise ValueError(
+                    f"白名单 {path} 的字段 {name!r} 的守卫 mask 长度 "
+                    f"{len(mask)} 与 bytes 长度 {len(guard.bytes)} 不一致"
+                )
+            guards.append(
+                Guard(
+                    offset=guard.offset,
+                    data=bytes(guard.bytes),
+                    mask=mask,
+                )
             )
         fields[name] = FieldLocation(
             offset=location.offset,
@@ -190,7 +247,7 @@ def load_whitelist(path: Path) -> MutationWhitelist:
             endian=location.endian,
             anchor=location.anchor,
             min_value=location.min_value,
-            guard=guard,
+            guards=tuple(guards),
         )
     return MutationWhitelist(
         protocol=model.protocol,

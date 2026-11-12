@@ -9,6 +9,7 @@ Web 表单提交走同一条校验路径（validate_operations），因此参数
 
 from __future__ import annotations
 
+import difflib
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -64,6 +65,22 @@ def _operation_label(context: str | None, index: int, name: str) -> str:
     return f"{prefix}第 {index} 条操作 {name!r}"
 
 
+def _available_ops_hint(catalog: Catalog, name: str) -> str:
+    """「catalog 里没有这个操作」时，给出可用操作的提示。
+
+    优先给**名字相近**的操作（打错字是常见原因），相近的没有就给前几个
+    可用操作名 —— 只说「不存在」而不说「有哪些」，用户无从下手。
+    """
+    names = sorted(catalog.operations)
+    if not names:
+        return "可用操作：无"
+    close = difflib.get_close_matches(name, names, n=3, cutoff=0.6)
+    if close:
+        return "相近的操作：" + "、".join(close)
+    preview = "、".join(names[:5])
+    return f"可用操作（前 5 个，共 {len(names)} 个）：{preview}"
+
+
 def _validate_params(entry: OperationEntry, params: dict[str, Any], label: str) -> None:
     """用 catalog 声明的参数 schema 校验操作参数。"""
     if not entry.params:
@@ -95,6 +112,7 @@ def validate_operations(
             raise ScenarioError(
                 f"{_operation_label(context, index, item.op)}："
                 f"catalog {catalog.protocol!r} 中不存在操作"
+                f"（{_available_ops_hint(catalog, item.op)}）"
             ) from exc
         if item.variant.value not in entry.variants:
             raise ScenarioError(

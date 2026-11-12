@@ -109,6 +109,9 @@ def _set_field(
 
     概念在当前协议上不存在、或字段在帧里放不下时返回 None（规则不适用）。
     width 只改字段的前若干字节 —— 功能码类字段只动低位那一个字节。
+
+    候选集是 ``range(min_value, limit)`` —— ``min_value`` 是取值下界，
+    **含**下界（``min_value`` 本身就是合法候选）。
     """
     if whitelist is None:
         return None
@@ -124,6 +127,7 @@ def _set_field(
     # 否则「变异」与原帧无异，引擎会当作「没有变化」丢弃。字段宽度等于写入
     # 宽度时，这与「排除原值」等价。
     original = data[offset : offset + target_width]
+    # 下界**含**min_value 本身 —— 白名单里的 min_value 是「允许取到的最小值」。
     candidates = [
         value
         for value in range(whitelist.min_value(concept), limit)

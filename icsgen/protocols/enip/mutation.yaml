@@ -7,6 +7,9 @@
 #   （24 字节封装头 + 12 字节 SendRRData 数据块头 = 36）。
 # 守卫的偏移相对**整帧**：帧首是 SendRRData 命令（0x006F，小端）时，
 # 帧里才有一段 CIP 消息，code / address 才有意义。
+#
+# 「这个概念在这帧里存在吗」由守卫回答 —— 守卫不成立时 locate 返回 None，
+# 对应的变异规则不适用（不是去破坏一个碰巧落在同一位置的字节）。
 protocol: enip
 anchors:
   frame: 0
@@ -15,8 +18,33 @@ fields:
   # 封装头长度字段（第 2-3 字节，小端）—— 封装层所有帧都有
   length: {offset: 2, width: 2, endian: little, min_value: 0}
   # CIP 服务码（CIP 体第 0 字节）；服务码从 0x01 起，下界是 1
+  #
+  # 服务码这个概念在请求与响应里**都**存在 —— 响应的首字节是
+  # 「服务码 | 0x80」（cip.py 的 CIP_SC_RESPONSE_MASK），所以这里只需要
+  # 「这一帧是 SendRRData」这一条守卫，不需要方向守卫。
   code: {offset: 0, width: 1, endian: little, min_value: 1, anchor: cip, guard: {offset: 0, bytes: [0x6F, 0x00]}}
   # 实例号（CIP 体第 6 字节，小端）—— 路径形态统一，偏移恒为 6
-  address: {offset: 6, width: 2, endian: little, min_value: 0, anchor: cip, guard: {offset: 0, bytes: [0x6F, 0x00]}}
+  #
+  # ⚠️ 实例号来自 CIP **请求**的路径段（类段 | 实例段 [| 属性段]），
+  # 而 CIP **响应**里根本没有路径 —— 响应的结构是
+  # 「服务码 | 0x80 | 保留 | 通用状态 | 扩展状态大小 | 扩展状态 | 数据」。
+  # 所以响应帧的第 42-43 字节是**响应数据载荷**，不是地址；不加方向守卫
+  # 的话 address_corrupt 改掉的是载荷，字段名与实际改的字节对不上。
+  #
+  # 方向守卫：CIP 消息的首字节（整帧第 36 字节 = 锚点 cip）的最高位是
+  # 响应标志位 —— 请求是 0、响应是 1（cip.py 的 CIP_SC_RESPONSE_MASK）。
+  # 用掩码只比这一个位：{offset: 36, bytes: [0x00], mask: [0x80]} 表示
+  # 「服务码的响应位是 0」，即这一帧是请求。
+  address:
+    offset: 6
+    width: 2
+    endian: little
+    min_value: 0
+    anchor: cip
+    guard:
+      # 这一帧是 SendRRData（封装命令 0x006F，小端）
+      - {offset: 0, bytes: [0x6F, 0x00]}
+      # 这一帧的 CIP 消息是**请求**（服务码最高位 = 响应标志位，请求为 0）
+      - {offset: 36, bytes: [0x00], mask: [0x80]}
   # ENIP 没有校验字段
   crc: null
