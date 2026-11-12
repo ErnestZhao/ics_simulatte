@@ -17,15 +17,22 @@ def _pack_value(ftype: str, value: Any, endian: str = "big") -> bytes:
     if size is None:
         raise CodecError(f"未知字段类型 {ftype!r}")
     if ftype == "uint24":
-        # 24 位无符号 —— 值域 [0, 0xFFFFFF]。先校验后掩码：越界必须报错，
-        # 不能靠掩码静默截断（截断会造出说不清来源的字节）。
+        # 24 位无符号 —— 值域 [0, 0xFFFFFF]。
+        # int.to_bytes(3, ...) 对越界值抛的是 OverflowError 而不是 CodecError，
+        # 所以必须显式校验才能保住「编码失败一律 CodecError」的契约；
+        # 也不许用掩码静默截断（截断会造出说不清来源的字节）。
         try:
             number = int(value)
-        except (TypeError, ValueError) as exc:
-            raise CodecError(f"值 {value!r} 无法编码为 uint24") from exc
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CodecError(f"值 {value!r} 无法编码为 {ftype}") from exc
         if not 0 <= number <= 0xFFFFFF:
-            raise CodecError(f"值 {value!r} 超出 uint24 的值域 [0, 0xFFFFFF]")
-        return number.to_bytes(3, endian)
+            raise CodecError(f"值 {value!r} 超出 {ftype} 的值域 [0, 0xFFFFFF]")
+        # 值域已校验，这里 to_bytes 只会因字节序非法而失败 —— 但那也得是
+        # CodecError，否则调用方按 CodecError 抓编码失败时会漏掉它。
+        try:
+            return number.to_bytes(3, endian)
+        except (TypeError, ValueError) as exc:
+            raise CodecError(f"字节序 {endian!r} 非法，无法编码为 {ftype}") from exc
     try:
         if ftype == "bytes":
             # bytes 类型视作 1 字节元素：整数按单字节写出，字节串按原样写出

@@ -377,6 +377,27 @@ def test_uint24_honors_the_endian_of_its_own_field():
     assert decode(fields, data) == {"address": 0xABCDEF}
 
 
+def test_uint24_rejects_a_value_that_is_not_a_number():
+    """值转不成整数时报 CodecError —— 不能让裸 ValueError 穿透。"""
+    fields = (Field("address", "uint24", endian="big"),)
+    with pytest.raises(CodecError):
+        encode(fields, {"address": "abc"})
+
+
+def test_uint24_rejects_an_illegal_endian_with_a_codec_error():
+    """字节序非法时报 CodecError —— 与同函数其它类型的失败口径一致。"""
+    fields = (Field("address", "uint24", endian="Big"),)
+    with pytest.raises(CodecError):
+        encode(fields, {"address": 1})
+
+
+def test_uint24_rejects_a_non_finite_value():
+    """inf 转不成整数 —— 越界/非法一律 CodecError，不许裸 OverflowError 穿透。"""
+    fields = (Field("address", "uint24", endian="big"),)
+    with pytest.raises(CodecError):
+        encode(fields, {"address": float("inf")})
+
+
 def test_field_accepts_the_two_legal_bit_orders():
     assert Field("flags", "bitfield", bit_width=16, bit_fields={"a": 8, "b": 8}).bit_order == "msb"
     assert (
