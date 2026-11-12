@@ -1,4 +1,4 @@
-"""EPATH 的**边界契约** —— Task 8 修复轮 R2 的验收。
+"""EPATH 的**边界契约** —— Task 8 修复轮 R2 / R3 的验收。
 
 Task 8 修复轮 R1 的独立复评（``task-8-fix-1-review.md``）判定 Task 8 本身
 可以结项，但留下 4 条 MINOR + 1 条 NIT，全部属于「**实现正确、测试牙齿
@@ -17,6 +17,11 @@ Task 8 修复轮 R1 的独立复评（``task-8-fix-1-review.md``）判定 Task 8
 
 ⚠️ 本文件不新增任何**字节输出**的期望值 —— 它全部是「越界必须报错」与
 「合法上界必须放过」的断言，不影响生成侧。
+
+**R3 追加**：R2 的独立复评（``task-8-fix-2-review.md``）留下 1 条 MINOR ——
+32 位逻辑段的**取值上界 0xFFFFFFFF 没被钉住**（自建变异体 M51 把 32 位上界
+改小 1，结果**存活** —— 合法值被误杀而测试全绿）。R3 补上「放行侧」断言，
+与既有的「越界侧」断言成对。
 """
 
 import pytest
@@ -192,3 +197,25 @@ def test_logical_segment_rejects_a_value_above_the_thirty_two_bit_range():
     """32 位的上界是 0xFFFFFFFF —— 越界必须报错，不是掩码成别的值。"""
     with pytest.raises(ValueError, match="逻辑段取值越界"):
         epath._logical(epath.KIND_CLASS, 0x1_0000_0000, 32)
+
+
+# ---- MINOR-1（R3）：32 位取值上界的**放行侧** ----
+
+
+def test_logical_segment_accepts_its_thirty_two_bit_maximum_value():
+    """32 位的**合法上界**是 0xFFFFFFFF —— 守卫不能误伤合法输入。
+
+    只测「越界侧」的话，把 32 位上界改小 1（0xFFFFFFFF → 0xFFFFFFFE）
+    的变异体会存活：合法值被误杀，测试却全绿。
+
+    与 :func:`test_logical_segment_rejects_a_value_above_the_thirty_two_bit_range`
+    成对 —— 一条守「越界必须报错」，一条守「上界必须放过」。
+
+    守卫**误杀**合法值时也报「断言失败」（而不是把 ``ValueError`` 漏给
+    pytest）—— 误杀与越界是两种不同的缺陷，报告里要能一眼分开。
+    """
+    try:
+        produced = epath._logical(epath.KIND_CLASS, 0xFFFFFFFF, 32)
+    except ValueError as exc:
+        raise AssertionError(f"32 位的合法上界 0xFFFFFFFF 被守卫误杀：{exc}") from exc
+    assert produced == bytes.fromhex("2200ffffffff")
