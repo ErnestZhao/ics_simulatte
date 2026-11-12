@@ -27,7 +27,9 @@
 #   · `db` **只对 area 为 0x84（DB）/ 0x85（背景 DB）非零**，其余区域一律 0
 #     （snap7 客户端也是这么清零的）；
 #   · `count` 的上界取 8 —— BIT 的字节长度口径（snap7 服务端恒 1 字节）
-#     只在 count ≤ 8 时成立，再大就得按 ceil(count/8) 算，与本仓的口径脱节。
+#     只在 count ≤ 8 时成立，再大就得按 ceil(count/8) 算，与本仓的口径脱节；
+#   · `pi_block_count` 是 PI 服务参数块里的**常量** FD00H（不是计数）——
+#     它的值域是一个点，边界变体也不许把它顶到别处去。
 protocol: s7
 transports: [tcp]
 operations:
@@ -44,7 +46,7 @@ operations:
   - {name: s7.upload, summary: "上传块内容（Job，功能码 0x1E）—— upload_id 是开始上传应答给出的上传 ID（snap7 服务端给 1）", layout: s7_upload, func_code: 30, code_width: 1, variants: [normal, boundary, exception], params: {upload_id: {type: integer, minimum: 0, maximum: 255, default: 1}}}
   - {name: s7.end_upload, summary: "结束上传（Job，功能码 0x1F）—— upload_id 是开始上传应答给出的上传 ID（snap7 服务端给 1）", layout: s7_end_upload, func_code: 31, code_width: 1, variants: [normal, boundary, exception], params: {upload_id: {type: integer, minimum: 0, maximum: 255, default: 1}}}
   # ---- Job 层：PI 服务与建立通信（3 个）----
-  - {name: s7.plc_control, summary: "PLC 控制 PI 服务（Job，功能码 0x28）—— block_count 是 PI 服务的块数字段，它在 S7 里是**小端**的（snap7 写 fd 00 = 253），本仓全大端故写成 0xFD00", layout: s7_plc_control, func_code: 40, code_width: 1, variants: [normal, boundary, exception], params: {block_count: {type: integer, minimum: 0, maximum: 65535, default: 64768}}}
+  - {name: s7.plc_control, summary: "PLC 控制 PI 服务（Job，功能码 0x28）—— 参数块第 8-9 字节是固定常量 FD00H（snap7 的热启动/冷启动/压缩/拷贝四个参数块里它都一字不差是 `fd 00`；跟在其后的字节才是启动类型：热启动 0x00、冷启动 0x02）。本仓全大端，故字段值写成 0xFD00，编码出来正好是 `fd 00`。这是常量，不要改", layout: s7_plc_control, func_code: 40, code_width: 1, variants: [normal, boundary, exception], params: {pi_block_count: {type: integer, minimum: 64768, maximum: 64768, default: 64768}}}
   - {name: s7.plc_stop, summary: "PLC 停止（Job，功能码 0x29）—— PI 服务 `P_PROGRAM`", layout: s7_plc_stop, func_code: 41, code_width: 1, variants: [normal, exception], params: {}}
   - {name: s7.setup_communication, summary: "建立通信（Job，功能码 0xF0）—— 协商双方的 AMQ 与 PDU 长度（缺省取 snap7 的 1/1/480）", layout: s7_setup_communication, func_code: 240, code_width: 1, variants: [normal, boundary, exception], params: {max_amq_caller: {type: integer, minimum: 0, maximum: 65535, default: 1}, max_amq_callee: {type: integer, minimum: 0, maximum: 65535, default: 1}, pdu_length: {type: integer, minimum: 0, maximum: 65535, default: 480}}}
   # ---- USERDATA 层（11 个）----

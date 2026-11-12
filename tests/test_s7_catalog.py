@@ -461,6 +461,112 @@ def test_layout_request_and_response_encode(name):
     assert layout.encode_response({})
 
 
+# ----------------------------------------- 复评订正：FD00H 是常量不是计数
+
+
+def test_plc_control_names_the_constant_instead_of_a_block_count():
+    """PI 服务参数块的 `fd 00` 是**固定常量** —— 不许再叫「块数」。"""
+    entry = catalog.get("s7.plc_control")
+    assert "pi_block_count" in entry.params, "PI 服务的常量字段得叫 pi_block_count"
+    assert "block_count" not in entry.params, "「块数」这个说法没有协议依据"
+    fields = {f.name: f for f in get_layout("s7_plc_control").layout.request}
+    assert "pi_block_count" in fields
+    assert fields["pi_block_count"].default == 0xFD00
+
+
+def test_plc_control_summary_states_the_constant_and_drops_the_false_claims():
+    """摘要里的事实依据必须是真的 —— 「小端」「253」都是编的。"""
+    summary = catalog.get("s7.plc_control").summary
+    assert "FD00H" in summary, "摘要得说清这是 FD00H 常量"
+    assert "常量" in summary, "摘要得说清这是常量"
+    for lie in ("小端", "253", "块数"):
+        assert lie not in summary, f"摘要里不该再有「{lie}」这个说法"
+
+
+def test_plc_control_keeps_the_fd00_bytes_on_the_wire():
+    """常量在线上仍是 `fd 00` —— 改的是解释，不是字节。"""
+    frame = _request_frame("s7_plc_control")
+    assert frame[17:19] == b"\xfd\x00", frame.hex()
+    snap = _snap7_protocol()
+    assert frame == snap.build_plc_control_request("hot_start")
+
+
+def test_plc_control_constant_cannot_be_moved_by_a_variant():
+    """常量不许被边界变体顶到别的值上 —— 值域就是一个点。"""
+    schema = catalog.get("s7.plc_control").params["pi_block_count"]
+    assert schema["minimum"] == schema["maximum"] == 0xFD00
+
+
+# --------------------------------------- 复评订正：请求项字节数必须整除
+
+
+def test_items_of_a_non_multiple_length_are_rejected():
+    """13 字节的请求项静默整除会造出自相矛盾的帧 —— 必须报错。"""
+    layout = get_layout("s7_read_var")
+    with pytest.raises(ValueError, match="12"):
+        layout.encode_request({"items": b"\x00" * 13})
+
+
+@pytest.mark.parametrize(("length", "expected"), [(12, 1), (24, 2), (36, 3)])
+def test_item_count_follows_the_item_byte_length(length, expected):
+    layout = get_layout("s7_read_var")
+    frame = layout.encode_request({"items": b"\x00" * length})
+    assert frame[11] == expected, frame.hex()
+
+
+# --------------------------------------- 复评订正：应答头的 rosctr 要分读写
+
+
+def test_read_responses_carry_ack_data():
+    """读回数据的应答是 0x03（Ack_Data）—— 0x02 是没有数据的确认。"""
+    for name in ("s7_read_var",):
+        assert get_layout(name).encode_response({})[1] == 0x03, name
+
+
+def test_non_read_job_responses_carry_ack():
+    for name, layout in LAYOUTS.items():
+        if name.startswith("s7_userdata") or name == "s7_read_var":
+            continue
+        assert layout.encode_response({})[1] == 0x02, name
+
+
+def test_userdata_response_header_is_ten_bytes():
+    """USERDATA 的应答头是 10 字节 —— 错误码在参数块里，不在头里。"""
+    for name, layout in LAYOUTS.items():
+        if not name.startswith("s7_userdata"):
+            continue
+        assert len(layout.header.response) == 6, name
+        assert layout.encode_response({})[1] == 0x07, name
+
+
+def test_the_response_header_declares_its_own_rosctr():
+    """头布局里的缺省值就是应答的 rosctr —— 声明与产出不许两说。"""
+    for name, layout in LAYOUTS.items():
+        assert layout.header.response[1].default == layout.encode_response({})[1], name
+
+
+# --------------------------------- 复评订正：块列表的应答缺省要有依据
+
+
+def _response_field(name: str, field: str):
+    for f in get_layout(name).layout.response:
+        if f.name == field:
+            return f
+    raise AssertionError(f"{name} 的应答里没有字段 {field}")
+
+
+def test_list_blocks_response_default_is_seven_block_types_of_four_bytes():
+    """「列出全部」的应答是 7 种块类型 × 4 字节（snap7 服务端）。"""
+    default = _response_field("s7_userdata_list_blocks", "data").default
+    assert bytes(default) == bytes(28)
+
+
+def test_list_blocks_of_type_response_default_is_not_the_copied_28():
+    """「按类型列出」的应答是**每个匹配块 4 字节** —— 长度随实际块数走。"""
+    default = _response_field("s7_userdata_list_blocks_of_type", "data").default
+    assert bytes(default) == b"", "不能留一个没有依据的 28"
+
+
 @pytest.mark.parametrize(
     "name",
     sorted(LAYOUTS),

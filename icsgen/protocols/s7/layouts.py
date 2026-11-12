@@ -30,6 +30,8 @@ python-snap7 3.5.0 逐处核实：
   · `snap7/s7protocol.py` 第 291-375 行 —— 写请求（参数块 + 数据项）；
   · `snap7/s7protocol.py` 第 377-400 行 —— 建立通信（参数块 8 字节）；
   · `snap7/s7protocol.py` 第 405-440 行 —— PI 服务（热启动/停止的参数块）；
+  · `snap7/s7protocol.py` 第 109-121 行 —— PI 服务的五个参数块
+    （热/冷启动、压缩、拷贝里都有那个常量 `fd 00`）；
   · `snap7/s7protocol.py` 第 479-560 行 —— 上传三件套（开始/上传/结束）；
   · `snap7/s7protocol.py` 第 626-660 行 —— 请求下载（参数块 32 字节）；
   · `snap7/s7protocol.py` 第 749-833 行 —— USERDATA 请求参数块（8 字节）；
@@ -40,7 +42,8 @@ python-snap7 3.5.0 逐处核实：
   · `snap7/server/__init__.py` 第 2346-2361 行 —— USERDATA 应答参数块
     （12 字节）；
   · `snap7/server/__init__.py` 第 2225-2243 行 —— 块信息请求的数据段
-    （`0x30 | 类型 | 5 位 ASCII 块号 | 'A'`）。
+    （`0x30 | 类型 | 5 位 ASCII 块号 | 'A'`）；
+  · `snap7/server/__init__.py` 第 891/975 行 —— 读应答是 ACK_DATA（0x03）。
 """
 
 from __future__ import annotations
@@ -55,6 +58,7 @@ from . import item
 from .s7 import (
     PROTOCOL_ID,
     ROSCTR_ACK,
+    ROSCTR_ACK_DATA,
     ROSCTR_JOB,
     ROSCTR_USERDATA,
     USERDATA_UC_METHOD_REQUEST,
@@ -124,7 +128,15 @@ def build_wire_item(
 
 
 def _bytes_to_items(count: int) -> int:
-    """请求项字节数 → 项数（每项 12 字节）。"""
+    """请求项字节数 → 项数（每项 12 字节）。
+
+    字节数不是 12 的倍数时抛 ValueError —— 静默整除会造出「项数说 1 项、
+    实际带 13 字节」的帧：对端按 1 项切 12 字节就多出 1 字节，谁也发现不了。
+    """
+    if count % ITEM_LEN != 0:
+        raise ValueError(
+            f"请求项的字节数必须是 {ITEM_LEN} 的倍数，收到 {count} 字节"
+        )
     return count // ITEM_LEN
 
 
@@ -164,6 +176,9 @@ class S7Layout:
     data: 数据块。
     rosctr: 该操作请求的 PDU 类型（Job 0x01 / Userdata 0x07）。
 
+    应答的 PDU 类型不在这里 —— 它由**头布局的应答部分**声明（读操作
+    0x03 Ack_Data、写与其它 0x02 Ack、USERDATA 0x07），见 `_job_header`。
+
     `layout` 属性把参数块与数据块合并成一份布局 —— 变体规划
     （`icsgen.protocols.variants.plan_variant`）用它取值；两个块分开留着，
     是因为头里的 `parlg` / `datlg` 各自只跟其中一段的长度有关。
@@ -200,8 +215,9 @@ class S7Layout:
     def encode_response(self, values: Mapping[str, Any]) -> bytes:
         """按布局拼出应答帧：S7 头 + 参数块 + 数据块。
 
-        应答头的 `rosctr` 由取值决定（读操作 0x03 Ack_Data、写操作 0x02
-        Ack），缺省取布局里的值。
+        应答头的 `rosctr` 缺省取**头布局里声明的值**（读操作 0x03
+        Ack_Data、写与其它操作 0x02 Ack、USERDATA 0x07）；取值字典里带了
+        `rosctr` 时以取值为准。
         """
         parameter = encode(self.parameter.response, values)
         data = encode(self.data.response, values)
@@ -212,27 +228,43 @@ class S7Layout:
         return header + parameter + data
 
 
-#: Job 层的头 —— 请求 10 字节，应答 12 字节（多错误类/错误码）。
-_HEADER_JOB = Layout(
-    request=(
-        Field("protid", "uint8", default=PROTOCOL_ID),
-        Field("rosctr", "uint8", default=ROSCTR_JOB),
-        Field("redid", "uint16", default=0),
-        Field("pduref", "uint16", default=1),
-        Field("parlg", "uint16", count_of="parameter_block"),
-        Field("datlg", "uint16", count_of="data_block"),
-    ),
-    response=(
-        Field("protid", "uint8", default=PROTOCOL_ID),
-        Field("rosctr", "uint8", default=ROSCTR_ACK),
-        Field("redid", "uint16", default=0),
-        Field("pduref", "uint16", default=1),
-        Field("parlg", "uint16", count_of="parameter_block"),
-        Field("datlg", "uint16", count_of="data_block"),
-        Field("errcls", "uint8", default=0),
-        Field("errcod", "uint8", default=0),
-    ),
-)
+def _job_header(response_rosctr: int) -> Layout:
+    """Job 层的头 —— 请求 10 字节，应答 12 字节（多错误类/错误码）。
+
+    应答的 `rosctr` 按操作性质分两档：读回数据的操作是 0x03（Ack_Data，
+    snap7 服务端对读回的是 `S7PDUType.ACK_DATA`，`server/__init__.py` 第
+    891/975 行），不带回数据的写与其它操作是 0x02（Ack）。
+
+    ⚠️ 这个值必须落在**头布局的缺省值里**，不能靠编码时临时注入 ——
+    头布局是对外声明的事实来源，另开一个字段就会出现两份可能对不上的说法。
+    """
+    return Layout(
+        request=(
+            Field("protid", "uint8", default=PROTOCOL_ID),
+            Field("rosctr", "uint8", default=ROSCTR_JOB),
+            Field("redid", "uint16", default=0),
+            Field("pduref", "uint16", default=1),
+            Field("parlg", "uint16", count_of="parameter_block"),
+            Field("datlg", "uint16", count_of="data_block"),
+        ),
+        response=(
+            Field("protid", "uint8", default=PROTOCOL_ID),
+            Field("rosctr", "uint8", default=response_rosctr),
+            Field("redid", "uint16", default=0),
+            Field("pduref", "uint16", default=1),
+            Field("parlg", "uint16", count_of="parameter_block"),
+            Field("datlg", "uint16", count_of="data_block"),
+            Field("errcls", "uint8", default=0),
+            Field("errcod", "uint8", default=0),
+        ),
+    )
+
+
+#: Job 层的头 —— 应答不带数据（写与其它操作），`rosctr` 是 0x02（Ack）。
+_HEADER_JOB = _job_header(ROSCTR_ACK)
+
+#: Job 层的头 —— 应答带回数据（读操作），`rosctr` 是 0x03（Ack_Data）。
+_HEADER_JOB_ACK_DATA = _job_header(ROSCTR_ACK_DATA)
 
 #: USERDATA 的头 —— 请求与应答都是 10 字节（应答的错误码在参数块里）。
 _HEADER_USERDATA = Layout(
@@ -529,7 +561,7 @@ _CLOCK_REQUEST_FIELDS = (
 LAYOUTS: dict[str, S7Layout] = {
     # ---- 读/写变量（Job）----
     "s7_read_var": S7Layout(
-        header=_HEADER_JOB,
+        header=_HEADER_JOB_ACK_DATA,
         parameter=_var_parameter(0x04),
         data=_read_data(),
     ),
@@ -601,12 +633,14 @@ LAYOUTS: dict[str, S7Layout] = {
             request=(
                 Field("function", "uint8", default=0x28),
                 # 6 个保留字节（snap7 的 `_HOT_START_PARAMS`：20 字节参数块
-                # = 功能码 + 6 保留 + 块数(2) + 启动类型(1) + 长度(1) + 名字(9)）
+                # = 功能码 + 6 保留 + 2 字节常量 + 启动类型(1) + 长度(1) + 名字(9)）
                 Field("reserved", "array[uint8]", count=6, default=[0] * 6),
-                # PI 服务的「块数」在 S7 里是**小端**的（snap7 写的是 fd 00
-                # = 253）。本仓全大端，故这个字段的值写成 0xFD00 —— 编码出来
-                # 正好是 snap7 的那两个字节。
-                Field("block_count", "uint16", default=0xFD00),
+                # 参数块第 8-9 字节是**固定常量 FD00H** —— snap7 的热启动、
+                # 冷启动、压缩、拷贝四个参数块里它都一字不差是 `fd 00`
+                # （跟在其后的字节才是启动类型：热启动 0x00、冷启动 0x02）。
+                # 本仓全大端，故字段值写成 0xFD00，编码出来正好是 `fd 00`。
+                # ⚠️ 它是常量，不是计数，不要改。
+                Field("pi_block_count", "uint16", default=0xFD00),
                 # 启动类型：0 = 热启动（冷启动是 2）
                 Field("restart_type", "uint8", default=0x00),
                 Field("pi_length", "uint8", count_of="pi_name"),
@@ -665,13 +699,21 @@ LAYOUTS: dict[str, S7Layout] = {
     "s7_userdata_list_blocks": S7Layout(
         header=_HEADER_USERDATA,
         parameter=_userdata_parameter(0x03, 0x01),
+        # 「列出全部」的应答是 **7 种块类型 × 4 字节**（每种 4 字节：
+        # 0x30 | 块类型 | 计数(2)，snap7 服务端 `server/__init__.py` 的
+        # `_handle_list_blocks`）。
         data=_userdata_data(_EMPTY_REQUEST_FIELDS, bytes(28)),
         rosctr=ROSCTR_USERDATA,
     ),
     "s7_userdata_list_blocks_of_type": S7Layout(
         header=_HEADER_USERDATA,
         parameter=_userdata_parameter(0x03, 0x02),
-        data=_userdata_data(_BLOCK_TYPE_REQUEST_FIELDS, bytes(28)),
+        # 「按类型列出」的应答是**每个匹配的块 4 字节**（BlockNum(2) +
+        # Unknown(1) + BlockLang(1)，snap7 服务端 `server/__init__.py` 第
+        # 2180-2187 行）—— 长度取决于实际匹配到几个块，静态布局给不出有
+        # 依据的缺省，故缺省 0 字节；应答载荷由 Task 8（服务端）按实际
+        # 块数生成。
+        data=_userdata_data(_BLOCK_TYPE_REQUEST_FIELDS, b""),
         rosctr=ROSCTR_USERDATA,
     ),
     "s7_userdata_block_info": S7Layout(
