@@ -177,3 +177,32 @@ def test_a_truncated_send_data_block_yields_no_fabricated_path_field():
     names = [field.name for field in view.fields]
     assert names.count("路径") == 0
     assert set(names) == ENIP_LAYER_FIELDS
+def test_a_truncated_data_block_yields_no_fields_at_all():
+    """封装头的 ``length`` 字段撒谎时，**一个字段都不该有**。
+
+    ``inspect.py`` 里有**三条**会返回「解析失败」的分支：
+
+    - ``_slice`` 失败 —— 封装头的 ``length`` 声明比实际剩余多，**连头都切不出来**；
+    - ``parse_send_data`` 失败 —— 数据块里的 ItemData 声明了比实际剩余更多的字节；
+    - ``_cip_fields`` 失败 —— CIP 消息里的路径畸形。
+
+    后两条**解出了封装头**，所以 ``fields`` 是 ENIP 封装层的四个字段
+    （命令 / 会话句柄 / 封装状态 / 长度）。第一条**连头都没有** —— 声明的长度
+    都对不上，无从说起哪个字段是多少 —— 所以 ``fields`` 必须是**空的**。
+
+    ⚠️ 这条分支此前**没有任何断言守着**：R3 的复评自建变异体 **M63**
+    （在该分支里编造一个「路径」字段 ``class=0 / instance=0``）**存活** ——
+    编造的字段与「解析失败」同屏出现，正是 MINOR-5 当初要根除的失败模式。
+    """
+    frame = (
+        framing.build_header(
+            framing.COMMAND_SEND_RR_DATA,
+            100,  # 声明 100 字节的数据块
+            session=framing.SESSION_HANDLE,
+            context=framing.build_context(0),
+        )
+        + b"\x00" * 10  # 实际只剩 10 字节
+    )
+    view = inspect_frame(LAYOUT, frame, BuildContext(), "request")
+    assert "解析失败" in view.summary
+    assert view.fields == ()
