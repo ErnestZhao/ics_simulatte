@@ -479,3 +479,269 @@ def test_the_iocr_properties_bit_positions_are_the_measured_ones():
 def test_the_alarm_cr_properties_bit_positions_are_the_measured_ones():
     assert rpc.ALARM_CR_PROPERTIES_PRIORITY_LOW_ONLY == 1 << 0
     assert rpc.ALARM_CR_PROPERTIES_TRANSPORT_UDP == 1 << 1
+
+
+# ---------------------------------------------------------------- 读写块
+
+
+def test_the_read_block_carries_the_ar_uuid_the_api_and_the_index():
+    """IODReadReqHeader（0x0009）：`seq(2) | ARUUID(16) | API(4) | slot(2) |
+    subslot(2) | pad(2) | index(2) | 记录长度(4) | 填充(24)`。"""
+    ar_uuid = bytes.fromhex("11111111222233334444555555555555")
+    block = rpc.build_iocd_read_block(
+        seq_num=7, ar_uuid=ar_uuid, api=0x0100, slot=1, subslot=2, index=0x8000
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x0009
+    assert parsed["block_version"] == 0x0100
+    body = parsed["body"]
+    assert len(body) == 58
+    assert body[0:2] == struct.pack(">H", 7)  # 序号
+    assert body[2:18] == ar_uuid
+    assert body[18:22] == struct.pack(">I", 0x0100)  # API
+    assert body[22:24] == struct.pack(">H", 1)  # 槽号
+    assert body[24:26] == struct.pack(">H", 2)  # 子槽号
+    assert body[26:28] == b"\x00\x00"  # 填充
+    assert body[28:30] == struct.pack(">H", 0x8000)  # index
+    assert body[30:34] == struct.pack(">I", 0)  # 记录数据长度
+    assert body[34:58] == b"\x00" * 24  # 填充
+
+
+def test_the_write_block_carries_the_record_data_length():
+    """IODWriteReqHeader（0x0008）—— 与读块同形，只是块类型不同。"""
+    block = rpc.build_iocd_write_block(
+        seq_num=1, api=0, slot=0, subslot=1, index=0x0100, record_data_length=4
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x0008
+    body = parsed["body"]
+    assert body[28:30] == struct.pack(">H", 0x0100)
+    assert body[30:34] == struct.pack(">I", 4)
+
+
+def test_the_record_data_travels_after_the_write_block():
+    """记录数据**在块之外**（紧跟块）—— 这是 Scapy 与 tshark 的一致口径。"""
+    record = b"\xde\xad\xbe\xef"
+    frame = rpc.build_dce_rpc_stub(
+        opnum=rpc.OPNUM_WRITE,
+        body=rpc.build_iocd_write_block(record_data_length=len(record)),
+        record_data=record,
+    )
+    parsed = rpc.parse_dce_rpc_stub(frame)
+    assert parsed["body"] == rpc.build_iocd_write_block(record_data_length=len(record))
+    assert frame.endswith(record)
+    assert parsed["args_len"] == len(parsed["body"]) + len(record)
+
+
+def test_the_write_multiple_block_wraps_the_inner_write_blocks():
+    """写多帧：外层块（index = 0xe040）+ 若干条 IODWriteReq 块。"""
+    inner = rpc.build_iocd_write_block(seq_num=1, index=0x0100, record_data_length=4)
+    block = rpc.build_iocd_write_multiple_block(records=[inner])
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x0008
+    body = parsed["body"]
+    assert len(body) == 58
+    assert body[28:30] == struct.pack(">H", 0xE040)  # index = MultipleWrite
+    assert body[30:34] == struct.pack(">I", len(inner))  # 记录长度 = 内层块的总长
+    # 内层块紧跟在外层块之后
+    assert block[len(block) - len(inner):] == inner
+
+
+def test_the_write_multiple_block_needs_at_least_one_record():
+    with pytest.raises(ValueError):
+        rpc.build_iocd_write_multiple_block(records=[])
+
+
+# ---------------------------------------------------------------- 控制块
+
+
+def test_the_control_block_type_follows_the_control_command():
+    """块类型由 ControlCommand 的位决定（0x0110~0x0118）。"""
+    assert (
+        rpc.parse_rpc_block(
+            rpc.build_iocd_control_block(control_command=rpc.CONTROL_COMMAND_PRM_END)
+        )["block_type"]
+        == 0x0110
+    )
+    assert (
+        rpc.parse_rpc_block(
+            rpc.build_iocd_control_block(
+                control_command=rpc.CONTROL_COMMAND_APPLICATION_READY
+            )
+        )["block_type"]
+        == 0x0112
+    )
+    assert (
+        rpc.parse_rpc_block(
+            rpc.build_iocd_control_block(control_command=rpc.CONTROL_COMMAND_RELEASE)
+        )["block_type"]
+        == 0x0114
+    )
+    assert (
+        rpc.parse_rpc_block(
+            rpc.build_iocd_control_block(
+                control_command=rpc.CONTROL_COMMAND_READY_FOR_RT_CLASS_3
+            )
+        )["block_type"]
+        == 0x0117
+    )
+    assert (
+        rpc.parse_rpc_block(
+            rpc.build_iocd_control_block(control_command=rpc.CONTROL_COMMAND_PRM_BEGIN)
+        )["block_type"]
+        == 0x0118
+    )
+
+
+def test_the_plug_variants_carry_the_alarm_sequence_number():
+    """Plug 变体（0x0111 / 0x0113）才带 AlarmSequenceNumber。"""
+    plug = rpc.build_iocd_control_block(
+        control_command=rpc.CONTROL_COMMAND_PRM_END, alarm_sequence_number=5
+    )
+    assert rpc.parse_rpc_block(plug)["block_type"] == 0x0111
+    plain = rpc.build_iocd_control_block(
+        control_command=rpc.CONTROL_COMMAND_PRM_END
+    )
+    assert rpc.parse_rpc_block(plain)["block_type"] == 0x0110
+
+
+def test_the_control_block_carries_the_ar_uuid_the_command_and_the_properties():
+    """控制块体：`pad(2) | ARUUID(16) | SessionKey(2) | AlarmSeq(2) |
+    ControlCommand(2) | ControlBlockProperties(2)`。"""
+    ar_uuid = bytes.fromhex("11111111222233334444555555555555")
+    block = rpc.build_iocd_control_block(
+        ar_uuid=ar_uuid,
+        session_key=0x1234,
+        control_command=rpc.CONTROL_COMMAND_APPLICATION_READY,
+        control_block_properties=0x0001,
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x0112
+    assert parsed["block_length"] == 28  # 版本(2) + 体(26)
+    body = parsed["body"]
+    assert body[0:2] == b"\x00\x00"  # 保留
+    assert body[2:18] == ar_uuid
+    assert body[18:20] == struct.pack(">H", 0x1234)  # SessionKey
+    assert body[20:22] == struct.pack(">H", 0)  # AlarmSequenceNumber
+    assert body[22:24] == struct.pack(">H", 0x0002)  # ControlCommand
+    assert body[24:26] == struct.pack(">H", 0x0001)  # ControlBlockProperties
+
+
+# ---------------------------------------------------------------- 响应方向的块
+
+
+def test_the_ar_block_response_carries_the_responder_mac_and_port():
+    """ARBlockRes（0x8101）：`ARType(2) | ARUUID(16) | SessionKey(2) |
+    CMResponderMacAdd(6) | CMResponderUDPRTPort(2)`。"""
+    ar_uuid = bytes.fromhex("11111111222233334444555555555555")
+    block = rpc.build_ar_block_res(
+        ar_uuid=ar_uuid,
+        session_key=0x1234,
+        cm_responder_mac=bytes.fromhex("001122334455"),
+        udprt_port=0x8894,
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x8101
+    body = parsed["body"]
+    assert body[0:2] == struct.pack(">H", 1)  # ARType
+    assert body[2:18] == ar_uuid
+    assert body[18:20] == struct.pack(">H", 0x1234)
+    assert body[20:26] == bytes.fromhex("001122334455")
+    assert body[26:28] == struct.pack(">H", 0x8894)
+
+
+def test_the_iocr_block_response_carries_the_type_the_reference_and_the_frame_id():
+    """IOCRBlockRes（0x8102）：`IOCRType(2) | IOCRReference(2) | FrameID(2)`。"""
+    block = rpc.build_iocr_block_res(
+        iocr_type=1, iocr_reference=3, frame_id=0x8001
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x8102
+    body = parsed["body"]
+    assert body[0:2] == struct.pack(">H", 1)
+    assert body[2:4] == struct.pack(">H", 3)
+    assert body[4:6] == struct.pack(">H", 0x8001)
+
+
+def test_the_alarm_cr_block_response_carries_the_reference():
+    """AlarmCRBlockRes（0x8103）：`AlarmCRType(2) | LocalAlarmReference(2) |
+    MaxAlarmDataLength(2)`。"""
+    block = rpc.build_alarm_cr_block_res(
+        local_alarm_reference=0x1234, max_alarm_data_length=0x00C8
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x8103
+    body = parsed["body"]
+    assert body[0:2] == struct.pack(">H", 1)
+    assert body[2:4] == struct.pack(">H", 0x1234)
+    assert body[4:6] == struct.pack(">H", 0x00C8)
+
+
+def test_the_module_diff_block_lists_apis_modules_and_submodules():
+    """ModuleDiffBlock（0x8104）：`API 数(2) | API(4) | 模块数(2) |
+    槽(2) | 模块标识(4) | 模块状态(2) | 子模块数(2) | 子槽(2) | 子模块标识(4) |
+    子模块状态(2)`。"""
+    block = rpc.build_module_diff_block(
+        apis=[
+            (
+                0,
+                [
+                    (
+                        1,
+                        0x00000001,
+                        0x0001,
+                        [(1, 0x00000002, 0x0002)],
+                    )
+                ],
+            )
+        ]
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x8104
+    body = parsed["body"]
+    assert body[0:2] == struct.pack(">H", 1)  # API 数
+    assert body[2:6] == struct.pack(">I", 0)  # API
+    assert body[6:8] == struct.pack(">H", 1)  # 模块数
+    assert body[8:10] == struct.pack(">H", 1)  # 槽号
+    assert body[10:14] == struct.pack(">I", 0x00000001)  # 模块标识号
+    assert body[14:16] == struct.pack(">H", 0x0001)  # 模块状态
+    assert body[16:18] == struct.pack(">H", 1)  # 子模块数
+    assert body[18:20] == struct.pack(">H", 1)  # 子槽号
+    assert body[20:24] == struct.pack(">I", 0x00000002)  # 子模块标识号
+    assert body[24:26] == struct.pack(">H", 0x0002)  # 子模块状态
+
+
+# ---------------------------------------------------------------- F 参数
+
+
+def test_the_f_parameter_record_carries_the_two_flag_bytes_and_the_crcs():
+    """F 参数记录：`F_Prm_Flag1(1) | F_Prm_Flag2(1) | 源地址(2) | 目的地址(2) |
+    F_WD_Time(2) | [F_WD_Time_2(2)] | [F_iPar_CRC(4)] | F_Par_CRC(2)`。"""
+    record = rpc.build_f_parameter_record(
+        block_id=1, source_address=0x1234, dest_address=0x5678, wd_time=100,
+        ipar_crc=0xDEADBEEF, par_crc=0xABCD,
+    )
+    assert len(record) == 14  # 无 F_WD_Time_2，有 F_iPar_CRC
+    assert record[0] & 0xC0 == 0  # F_Prm_Flag1 的高两位是保留
+    assert record[1] & 0x38 == 0x08  # F_Block_ID = 1
+    assert record[2:4] == struct.pack(">H", 0x1234)
+    assert record[4:6] == struct.pack(">H", 0x5678)
+    assert record[6:8] == struct.pack(">H", 100)
+    assert record[8:12] == struct.pack(">I", 0xDEADBEEF)
+    assert record[12:14] == struct.pack(">H", 0xABCD)
+
+
+def test_the_f_parameter_record_grows_with_the_block_id():
+    """块 ID 决定有没有 F_WD_Time_2 / F_iPar_CRC（Scapy 的条件字段语义）。"""
+    assert len(rpc.build_f_parameter_record(block_id=0)) == 10
+    assert len(rpc.build_f_parameter_record(block_id=1)) == 14
+    assert len(rpc.build_f_parameter_record(block_id=2)) == 12
+    assert len(rpc.build_f_parameter_record(block_id=3)) == 16
+
+
+def test_the_parameter_server_interface_uuid_is_the_rfc4122_wire_bytes():
+    """参数服务器接口 UUID —— `ps_read_fparameter` 打给参数服务器时用。"""
+    assert rpc.UUID_IO_PARAMETER_SERVER_INTERFACE == bytes.fromhex(
+        "dea000046c9711d1827100a02442df7d"
+    )
+    assert len(rpc.UUID_IO_PARAMETER_SERVER_INTERFACE) == 16

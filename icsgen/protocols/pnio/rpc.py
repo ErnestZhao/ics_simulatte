@@ -208,6 +208,10 @@ UUID_IO_DEVICE_INTERFACE = bytes.fromhex("dea000016c9711d1827100a02442df7d")
 #: RPC 头 interface 槽的 UUID —— IO 控制器接口（响应的方向）
 UUID_IO_CONTROLLER_INTERFACE = bytes.fromhex("dea000026c9711d1827100a02442df7d")
 
+#: RPC 头 interface 槽的 UUID —— 参数服务器接口（`ps_*` 操作打给参数服务器时用）
+#: 出处：Scapy `pnio_rpc.py:319-320` 的 `UUID_IO_ParameterServerInterface`。
+UUID_IO_PARAMETER_SERVER_INTERFACE = bytes.fromhex("dea000046c9711d1827100a02442df7d")
+
 #: `pfc_flags` —— first_frag | last_frag | object。
 #: ⚠️ 不能是 0：UDP 34964 靠启发式认帧，0 会被 WireGuard 的启发式抢走。
 PFC_FLAGS = 0x83
@@ -221,6 +225,42 @@ BLOCK_TYPE_AR_BLOCK_REQ = 0x0101
 BLOCK_TYPE_IOCR_BLOCK_REQ = 0x0102
 BLOCK_TYPE_ALARM_CR_BLOCK_REQ = 0x0103
 BLOCK_TYPE_EXPECTED_SUBMODULE_BLOCK_REQ = 0x0104
+
+#: 读写块的块类型（Scapy `pnio_rpc.py:468/520/629`）。
+#: ⚠️ WriteMultiple 与单条 Write **同块类型 0x0008** —— 区别只在 `index`：
+#: WriteMultiple 的 `index = 0xE040`（Scapy `pnio_rpc.py:221` 的 "WriteMultiple"），
+#: 且体后紧跟若干条 IODWriteReq 块。
+BLOCK_TYPE_IOD_WRITE_REQ = 0x0008
+BLOCK_TYPE_IOD_READ_REQ = 0x0009
+
+#: WriteMultiple 的 index（`IOD_WRITE_REQ_INDEX[0xe040] = "WriteMultiple"`）
+IOD_WRITE_INDEX_MULTIPLE = 0xE040
+
+#: 响应方向的块类型（Scapy 的 `get_response` 把请求块类型 +0x8000）
+BLOCK_TYPE_AR_BLOCK_RES = 0x8101
+BLOCK_TYPE_IOCR_BLOCK_RES = 0x8102
+BLOCK_TYPE_ALARM_CR_BLOCK_RES = 0x8103
+BLOCK_TYPE_MODULE_DIFF_BLOCK = 0x8104
+
+#: ControlCommand 的位值（Scapy `pnio_rpc.py:379-386` 的位序：声明顺序 = 高位优先，
+#: reserved 占 bit15..7，其后 7 个单比特位从 bit6 到 bit0）。
+CONTROL_COMMAND_PRM_BEGIN = 1 << 6            # 0x0040
+CONTROL_COMMAND_READY_FOR_RT_CLASS_3 = 1 << 5  # 0x0020
+CONTROL_COMMAND_READY_FOR_COMPANION = 1 << 4   # 0x0010
+CONTROL_COMMAND_DONE = 1 << 3                  # 0x0008
+CONTROL_COMMAND_RELEASE = 1 << 2               # 0x0004
+CONTROL_COMMAND_APPLICATION_READY = 1 << 1     # 0x0002
+CONTROL_COMMAND_PRM_END = 1 << 0               # 0x0001
+
+#: ControlBlockReq 的基础块类型（Scapy `pnio_rpc.py:63-70`，Plug 变体 +1）。
+CONTROL_BLOCK_TYPE_PRM_END = 0x0110
+CONTROL_BLOCK_TYPE_PLUG = 0x0111
+CONTROL_BLOCK_TYPE_APPLICATION_READY = 0x0112
+CONTROL_BLOCK_TYPE_APPLICATION_READY_PLUG = 0x0113
+CONTROL_BLOCK_TYPE_RELEASE = 0x0114
+CONTROL_BLOCK_TYPE_READY_FOR_COMPANION = 0x0116
+CONTROL_BLOCK_TYPE_READY_FOR_RT_CLASS_3 = 0x0117
+CONTROL_BLOCK_TYPE_PRM_BEGIN = 0x0118
 
 #: ARProperties 的位掩码（tshark 4.4.14 逐位实测的位序，见模块 docstring）
 AR_PROPERTIES_PULL_MODULE_ALARM_ALLOWED = 1 << 31
@@ -401,6 +441,7 @@ def build_dce_rpc_stub(
     object_id: bytes | str | uuid.UUID | None = None,
     interface_id: bytes | str | uuid.UUID | None = None,
     body: bytes = b"",
+    record_data: bytes = b"",
     sequence_number: int = 1,
 ) -> bytes:
     """PROFINET IO 的 RPC 帧：DCE/RPC v4 connectionless 头 + NDR 参数封装 + 体。
@@ -433,6 +474,12 @@ def build_dce_rpc_stub(
 
     `body` 必须是**合法的块序列** —— 不合法直接报错：块个数要填进
     `max_count`，数错了 tshark 那边就是一片乱码。
+
+    `record_data` 是**块序列之后**紧跟的裸数据（Read/Write 的记录数据）——
+    它**不是块**，不计入 `max_count`，但计入 `args_len` 与 `fragment_length`。
+    这是 Scapy 与 tshark 的一致口径：`IODWriteReq` 的 `recordDataLength` 描述的是
+    块**之外**的记录数据（`bind_layers(IODWriteReq, FParametersBlock, …)`），
+    而非块内字节。
     """
     _check_u8("ptype", ptype)
     if ptype not in (PTYPE_REQUEST, PTYPE_RESPONSE):
@@ -455,12 +502,12 @@ def build_dce_rpc_stub(
 
     blocks = _split_blocks(body)
     count = len(blocks)
-    args_len = len(body)
+    args_len = len(body) + len(record_data)
     if ptype == PTYPE_REQUEST:
         ndr = struct.pack(">IIIII", args_len, args_len, count, 0, count)
     else:
         ndr = struct.pack(">IIIII", 0, args_len, count, 0, count)
-    stub = ndr + body
+    stub = ndr + body + record_data
 
     # fragment_length = stub 长度（NDR 封装 + 块序列）—— 见模块 docstring 的口径登记
     fragment_length = len(stub)
@@ -531,12 +578,24 @@ def parse_dce_rpc_stub(data: bytes) -> dict:
         ">IIIII", data[RPC_HEADER_LEN : RPC_HEADER_LEN + _NDR_HEADER_LEN]
     )
     body_start = RPC_HEADER_LEN + _NDR_HEADER_LEN
-    body = data[body_start:]
-    if len(body) < args_len:
+    region = data[body_start : body_start + args_len]
+    if len(region) < args_len:
         raise ValueError(
-            f"RPC 帧被截断：声明 {args_len} 字节的报文体，实际只剩 {len(body)} 字节"
+            f"RPC 帧被截断：声明 {args_len} 字节的报文体，实际只剩 {len(region)} 字节"
         )
-    body = body[:args_len]
+    # 贪心遍历块序列：能整块解出来的算块，剩下的尾部字节是块之外的
+    # `record_data`（Read/Write 的记录数据）。
+    consumed = 0
+    while consumed + 6 <= len(region):
+        block_length = struct.unpack(">H", region[consumed + 2 : consumed + 4])[0]
+        if block_length < 2:
+            break
+        total = 4 + block_length
+        if consumed + total > len(region):
+            break
+        consumed += total
+    body = region[:consumed]
+    record_data = region[consumed:]
 
     parsed = {
         "rpc_vers": rpc_vers,
@@ -562,6 +621,7 @@ def parse_dce_rpc_stub(data: bytes) -> dict:
         "offset": offset,
         "actual_count": actual_count,
         "body": body,
+        "record_data": record_data,
     }
     if ptype == PTYPE_RESPONSE:
         parsed["status"] = first
@@ -852,3 +912,402 @@ def build_alarm_cr_block(
         block_type=BLOCK_TYPE_ALARM_CR_BLOCK_REQ, block_version=BLOCK_VERSION_1_0,
         body=body,
     )
+
+
+# ---------------------------------------------------------------- 读写块
+
+
+def _io_rw_body(
+    *,
+    seq_num: int,
+    ar_uuid: bytes | str | uuid.UUID,
+    api: int,
+    slot: int,
+    subslot: int,
+    index: int,
+    record_data_length: int,
+) -> bytes:
+    """IODWriteReq / IODReadReq 的公共体（两者同形，58 字节）。
+
+    `seqNum(2) | ARUUID(16) | API(4) | SlotNumber(2) | SubslotNumber(2) |
+    padding(2) | index(2) | recordDataLength(4) | RWPadding(24)`。
+
+    依据：Scapy `pnio_rpc.py:455-466`（IODWriteReq）与 `:508-518`
+    （IODReadReq）的字段声明 —— 两者的体布局完全一致。
+    """
+    _check_u16("序号", seq_num)
+    _check_u32("API", api)
+    _check_u16("槽号", slot)
+    _check_u16("子槽号", subslot)
+    _check_u16("index", index)
+    _check_u32("记录数据长度", record_data_length)
+    return (
+        struct.pack(">H", seq_num)
+        + _uuid_to_bytes(ar_uuid, "AR UUID")
+        + struct.pack(">IHH", api, slot, subslot)
+        + b"\x00\x00"  # padding
+        + struct.pack(">HI", index, record_data_length)
+        + b"\x00" * 24  # RWPadding
+    )
+
+
+def build_iocd_read_block(
+    *,
+    seq_num: int = 0,
+    ar_uuid: bytes | str | uuid.UUID = b"\x00" * 16,
+    api: int = 0,
+    slot: int = 0,
+    subslot: int = 0,
+    index: int = 0,
+    record_data_length: int = 0,
+) -> bytes:
+    """IODReadReq（块类型 0x0009）—— 读记录时用。
+
+    体见 `_io_rw_body`。`record_data_length` 在**读请求**里通常为 0
+    （要读多少由服务端决定）。
+
+    依据：Scapy `pnio_rpc.py:506-520`。
+    """
+    body = _io_rw_body(
+        seq_num=seq_num, ar_uuid=ar_uuid, api=api, slot=slot, subslot=subslot,
+        index=index, record_data_length=record_data_length,
+    )
+    return build_rpc_block(
+        block_type=BLOCK_TYPE_IOD_READ_REQ, block_version=BLOCK_VERSION_1_0, body=body
+    )
+
+
+def build_iocd_write_block(
+    *,
+    seq_num: int = 0,
+    ar_uuid: bytes | str | uuid.UUID = b"\x00" * 16,
+    api: int = 0,
+    slot: int = 0,
+    subslot: int = 0,
+    index: int = 0,
+    record_data_length: int = 0,
+) -> bytes:
+    """IODWriteReq（块类型 0x0008）—— 写记录时用。
+
+    体见 `_io_rw_body`。`record_data_length` 描述的是**块之外**紧跟的记录数据
+    长度（记录数据本身由 `build_dce_rpc_stub` 的 `record_data` 参数携带，
+    不在块体内）。
+
+    依据：Scapy `pnio_rpc.py:453-468`。
+    """
+    body = _io_rw_body(
+        seq_num=seq_num, ar_uuid=ar_uuid, api=api, slot=slot, subslot=subslot,
+        index=index, record_data_length=record_data_length,
+    )
+    return build_rpc_block(
+        block_type=BLOCK_TYPE_IOD_WRITE_REQ, block_version=BLOCK_VERSION_1_0, body=body
+    )
+
+
+def build_iocd_write_multiple_block(
+    *,
+    records: Sequence[bytes],
+    seq_num: int = 0,
+    ar_uuid: bytes | str | uuid.UUID = b"\x00" * 16,
+) -> bytes:
+    """IODWriteMultipleReq（块类型 0x0008、index = 0xE040）—— 一次写多条记录。
+
+    外层块与单条 IODWriteReq 同形（体 58 字节），只是 `index = 0xE040`、
+    `recordDataLength` = 内层各 IODWriteReq 块的总长，且**内层块紧跟在外层块之后**。
+
+    ⚠️ `block_length` 恒为 **60**（外层体的版本(2) + 58）—— 内层块**不计入**外层
+    块的 `block_length`（Scapy `pnio_rpc.py:635-654`：`block_length` 永远是 60，
+    `recordDataLength` 才是内层块的长度）。因此解析时外层块之后就是内层块序列。
+
+    内层块按 4 字节对齐拼接（Scapy 的 `PadFieldWithLen(…, 4)`），末尾填充去掉、
+    `recordDataLength` 相应回退 —— 与 Scapy 的 `post_build` 一致。`records` 为空
+    时报错（至少一条）。
+
+    依据：Scapy `pnio_rpc.py:611-654`。
+    """
+    if len(records) < 1:
+        raise ValueError("WriteMultiple 至少需要一条内层写块")
+    # 4 字节对齐拼接，去掉最后一条的末尾填充
+    payload = b""
+    for block in records:
+        payload += block
+        pad = (-len(payload)) % 4
+        payload += b"\x00" * pad
+    trailing_pad = (-len(records[-1])) % 4
+    if trailing_pad:
+        payload = payload[:-trailing_pad]
+    record_data_length = len(payload)
+    body = _io_rw_body(
+        seq_num=seq_num, ar_uuid=ar_uuid, api=0xFFFFFFFF, slot=0xFFFF,
+        subslot=0xFFFF, index=IOD_WRITE_INDEX_MULTIPLE,
+        record_data_length=record_data_length,
+    )
+    outer = build_rpc_block(
+        block_type=BLOCK_TYPE_IOD_WRITE_REQ, block_version=BLOCK_VERSION_1_0, body=body
+    )
+    return outer + payload
+
+
+# ---------------------------------------------------------------- 控制块
+
+
+def _control_block_type(control_command: int, alarm_sequence_number: int) -> int:
+    """按 ControlCommand 的位与 AlarmSequenceNumber 定块类型。
+
+    优先级与判定照 Scapy `pnio_rpc.py:392-410` 的 `post_build`：只有 PrmEnd 与
+    ApplicationReady 在 `AlarmSequenceNumber > 0` 时才升为 Plug 变体（0x0111/0x0113）。
+    """
+    if control_command & CONTROL_COMMAND_PRM_BEGIN:
+        return CONTROL_BLOCK_TYPE_PRM_BEGIN
+    if control_command & CONTROL_COMMAND_READY_FOR_RT_CLASS_3:
+        return CONTROL_BLOCK_TYPE_READY_FOR_RT_CLASS_3
+    if control_command & CONTROL_COMMAND_READY_FOR_COMPANION:
+        return CONTROL_BLOCK_TYPE_READY_FOR_COMPANION
+    if control_command & CONTROL_COMMAND_RELEASE:
+        return CONTROL_BLOCK_TYPE_RELEASE
+    if control_command & CONTROL_COMMAND_APPLICATION_READY:
+        return (
+            CONTROL_BLOCK_TYPE_APPLICATION_READY_PLUG
+            if alarm_sequence_number > 0
+            else CONTROL_BLOCK_TYPE_APPLICATION_READY
+        )
+    if control_command & CONTROL_COMMAND_PRM_END:
+        return (
+            CONTROL_BLOCK_TYPE_PLUG
+            if alarm_sequence_number > 0
+            else CONTROL_BLOCK_TYPE_PRM_END
+        )
+    raise ValueError(
+        f"ControlCommand 无法定块类型：0x{control_command:04x}（至少要带一个已知命令位）"
+    )
+
+
+def build_iocd_control_block(
+    *,
+    control_command: int = CONTROL_COMMAND_PRM_END,
+    ar_uuid: bytes | str | uuid.UUID = b"\x00" * 16,
+    session_key: int = 0,
+    alarm_sequence_number: int = 0,
+    control_block_properties: int = 0,
+) -> bytes:
+    """IODControlReq（块类型 0x0110~0x0118）—— 连接建立期的状态迁移。
+
+    体布局（**全大端**，26 字节）：`padding(2) | ARUUID(16) | SessionKey(2) |
+    AlarmSequenceNumber(2) | ControlCommand(2) | ControlBlockProperties(2)`。
+
+    `ControlCommand` 是 16 位位域（位序见常量表与 Scapy `pnio_rpc.py:379-386`）。
+    **块类型由命令位与 `AlarmSequenceNumber` 共同决定**（`_control_block_type`）：
+    只有 PrmEnd / ApplicationReady 在带 AlarmSequenceNumber(>0) 时升为 Plug 变体。
+
+    依据：Scapy `pnio_rpc.py:370-411` 的 `IODControlReq` + `post_build`。
+    """
+    _check_u16("Session Key", session_key)
+    _check_u16("报警序号", alarm_sequence_number)
+    _check_u16("控制命令", control_command)
+    _check_u16("控制块属性", control_block_properties)
+    block_type = _control_block_type(control_command, alarm_sequence_number)
+    body = (
+        b"\x00\x00"  # padding
+        + _uuid_to_bytes(ar_uuid, "AR UUID")
+        + struct.pack(
+            ">HHH", session_key, alarm_sequence_number, control_command
+        )
+        + struct.pack(">H", control_block_properties)
+    )
+    return build_rpc_block(
+        block_type=block_type, block_version=BLOCK_VERSION_1_0, body=body
+    )
+
+
+# ---------------------------------------------------------------- 响应方向的块
+
+
+def build_ar_block_res(
+    *,
+    ar_uuid: bytes | str | uuid.UUID = b"\x00" * 16,
+    session_key: int = 0,
+    cm_responder_mac: bytes = b"\x00" * 6,
+    udprt_port: int = CM_UDPRT_PORT,
+    ar_type: int = 1,
+) -> bytes:
+    """ARBlockRes（块类型 0x8101）—— Connect 响应里的 AR 块。
+
+    体布局（**全大端**，28 字节）：`ARType(2) | ARUUID(16) | SessionKey(2) |
+    CMResponderMacAdd(6) | CMResponderUDPRTPort(2)`。
+
+    依据：Scapy `pnio_rpc.py:821-832`。
+    """
+    _check_u16("AR 类型", ar_type)
+    _check_u16("Session Key", session_key)
+    _check_u16("UDPRT 端口", udprt_port)
+    if len(cm_responder_mac) != 6:
+        raise ValueError(
+            f"CMResponderMacAdd 长度非法：{len(cm_responder_mac)} 字节（MAC 是 6 字节）"
+        )
+    body = (
+        struct.pack(">H", ar_type)
+        + _uuid_to_bytes(ar_uuid, "AR UUID")
+        + struct.pack(">H", session_key)
+        + cm_responder_mac
+        + struct.pack(">H", udprt_port)
+    )
+    return build_rpc_block(
+        block_type=BLOCK_TYPE_AR_BLOCK_RES, block_version=BLOCK_VERSION_1_0, body=body
+    )
+
+
+def build_iocr_block_res(
+    *,
+    iocr_type: int = IOCR_TYPE_INPUT,
+    iocr_reference: int = 1,
+    frame_id: int = 0x8000,
+) -> bytes:
+    """IOCRBlockRes（块类型 0x8102）—— Connect 响应里的 IOCR 块。
+
+    体布局（**全大端**，6 字节）：`IOCRType(2) | IOCRReference(2) | FrameID(2)`。
+
+    依据：Scapy `pnio_rpc.py:913-922`。
+    """
+    _check_u16("IOCR 类型", iocr_type)
+    _check_u16("IOCR 引用号", iocr_reference)
+    _check_u16("Frame ID", frame_id)
+    body = struct.pack(">HHH", iocr_type, iocr_reference, frame_id)
+    return build_rpc_block(
+        block_type=BLOCK_TYPE_IOCR_BLOCK_RES, block_version=BLOCK_VERSION_1_0, body=body
+    )
+
+
+def build_alarm_cr_block_res(
+    *,
+    alarm_cr_type: int = 1,
+    local_alarm_reference: int = 0,
+    max_alarm_data_length: int = 0,
+) -> bytes:
+    """AlarmCRBlockRes（块类型 0x8103）—— Connect 响应里的报警 CR 块。
+
+    体布局（**全大端**，6 字节）：`AlarmCRType(2) | LocalAlarmReference(2) |
+    MaxAlarmDataLength(2)`。
+
+    依据：Scapy `pnio_rpc.py:1172-1180`。
+    """
+    _check_u16("AlarmCR 类型", alarm_cr_type)
+    _check_u16("本地报警引用号", local_alarm_reference)
+    _check_u16("最大报警数据长度", max_alarm_data_length)
+    body = struct.pack(">HHH", alarm_cr_type, local_alarm_reference, max_alarm_data_length)
+    return build_rpc_block(
+        block_type=BLOCK_TYPE_ALARM_CR_BLOCK_RES, block_version=BLOCK_VERSION_1_0,
+        body=body,
+    )
+
+
+def build_module_diff_block(*, apis: Iterable[Sequence]) -> bytes:
+    """ModuleDiffBlock（块类型 0x8104）—— 期望/实际子模块结构差异的应答。
+
+    体布局（**全大端**）：`NumberOfAPIs(2)`，每个 API 是
+    `API(4) | NumberOfModules(2)`，每个模块是
+    `SlotNumber(2) | ModuleIdentNumber(4) | ModuleState(2) | NumberOfSubmodules(2)`，
+    每个子模块是 `SubslotNumber(2) | SubmoduleIdentNumber(4) | SubmoduleState(2)`。
+
+    ⚠️ **单重校验**：Scapy 只有块类型名（`pnio_rpc.py:144` 的 "ModuleDiffBlock"）
+    **没有对应的类**，本机也没有真机抓包样本 —— 本布局按规范（IEC 61158-6-10 的
+    ModuleDiffBlock）实现，仅由本仓的字节级断言钉死。
+
+    `apis` 的每一项是 `(API 号, 模块列表)`；模块列表元素是
+    `(槽号, 模块标识号, 模块状态, 子模块列表)`；子模块列表元素是
+    `(子槽号, 子模块标识号, 子模块状态)` 三元组。
+    """
+    api_bytes = b""
+    api_count = 0
+    for api in apis:
+        api_number, modules = api
+        _check_u32("API 号", api_number)
+        _check_u16("模块数", len(modules))
+        api_bytes += struct.pack(">I", api_number)
+        api_bytes += struct.pack(">H", len(modules))
+        for module in modules:
+            slot, module_ident, module_state, submodules = module
+            _check_u16("槽号", slot)
+            _check_u32("模块标识号", module_ident)
+            _check_u16("模块状态", module_state)
+            _check_u16("子模块数", len(submodules))
+            api_bytes += struct.pack(">HIH", slot, module_ident, module_state)
+            api_bytes += struct.pack(">H", len(submodules))
+            for sub in submodules:
+                subslot, sub_ident, sub_state = sub
+                _check_u16("子槽号", subslot)
+                _check_u32("子模块标识号", sub_ident)
+                _check_u16("子模块状态", sub_state)
+                api_bytes += struct.pack(">H", subslot)
+                api_bytes += struct.pack(">I", sub_ident)
+                api_bytes += struct.pack(">H", sub_state)
+        api_count += 1
+
+    _check_u16("API 数", api_count)
+    body = struct.pack(">H", api_count) + api_bytes
+    return build_rpc_block(
+        block_type=BLOCK_TYPE_MODULE_DIFF_BLOCK, block_version=BLOCK_VERSION_1_0,
+        body=body,
+    )
+
+
+# ---------------------------------------------------------------- F 参数记录
+
+
+def build_f_parameter_record(
+    *,
+    block_id: int = 0,
+    source_address: int = 0,
+    dest_address: int = 0,
+    wd_time: int = 0,
+    wd_time_2: int = 0,
+    ipar_crc: int = 0,
+    par_crc: int = 0,
+    f_sil: int = 2,
+    f_crc_length: int = 0,
+    f_crc_seed: int = 0,
+    f_check_ipar: int = 0,
+    f_check_seqnr: int = 0,
+    f_par_version: int = 1,
+    f_passivation: int = 0,
+) -> bytes:
+    """F-Parameters 记录（安全参数）—— 作为 IODWriteReq 的 `record_data` 携带。
+
+    布局（**全大端**）：`F_Prm_Flag1(1) | F_Prm_Flag2(1) | F_Source_Add(2) |
+    F_Dest_Add(2) | F_WD_Time(2) | [F_WD_Time_2(2)] | [F_iPar_CRC(4)] |
+    F_Par_CRC(2)`。两个条件字段由 `F_Block_ID` 决定（Scapy `pnio_rpc.py:582-587`）：
+
+      · `F_WD_Time_2` —— 当 `block_id & 0b110 == 0b010`（即 block_id ∈ {2, 3}）；
+      · `F_iPar_CRC` —— 当 `block_id & 0b101 == 0b001`（即 block_id ∈ {1, 3}）。
+
+    所以记录长度随 block_id 变化：0→10、1→14、2→12、3→16 字节。
+
+    `F_Prm_Flag1` 位序（高位优先）：`reserved(1) | F_CRC_Seed(1) |
+    F_CRC_Length(2) | F_SIL(2) | F_Check_iPar(1) | F_Check_SeqNr(1)`；
+    `F_Prm_Flag2`：`F_Par_Version(2) | F_Block_ID(3) | reserved(2) |
+    F_Passivation(1)`。
+
+    依据：Scapy `pnio_rpc.py:559-598` 的 `FParametersBlock`（缺省值 F_SIL=2、
+    F_Par_Version=1 照抄 Scapy）。
+    """
+    if not 0 <= block_id <= 0x07:
+        raise ValueError(f"F_Block_ID 越界：{block_id}（3 位，取值 0..7）")
+    flag1 = (
+        (f_crc_seed & 0x01) << 6
+        | (f_crc_length & 0x03) << 4
+        | (f_sil & 0x03) << 2
+        | (f_check_ipar & 0x01) << 1
+        | (f_check_seqnr & 0x01)
+    )
+    flag2 = (
+        (f_par_version & 0x03) << 6
+        | (block_id & 0x07) << 3
+        | (f_passivation & 0x01)
+    )
+    record = bytes((flag1, flag2))
+    record += struct.pack(">HHH", source_address, dest_address, wd_time)
+    if block_id & 0b110 == 0b010:
+        record += struct.pack(">H", wd_time_2)
+    if block_id & 0b101 == 0b001:
+        record += struct.pack(">I", ipar_crc)
+    record += struct.pack(">H", par_crc)
+    return record
