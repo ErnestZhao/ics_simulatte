@@ -60,11 +60,15 @@ Scapy 的 DCP **构造器**有实测缺陷，拿它对齐字节会引入错误�
     Set 请求里块头的那个 2 字节字段语义是 BlockQualifier（不是 BlockInfo），
     字节布局完全一致。
   · **Get 请求**的报文体**不是**块序列，而是
-    `option(1) | sub_option(1) | 响应延时(2)`（数据长 4）—— 用
-    `build_dcp_header` + 裸字节拼：
+    `option(1) | sub_option(1) | 2 字节`（数据长 4）—— tshark 实测：它把
+    最后那 2 字节当又一对 option/suboption 解出来（`Option: Reserved (0)`），
+    零 expert 告警。用 `build_dcp_header` + 裸字节拼：
 
         build_dcp_header(service_id=DCP_SERVICE_GET, service_type=DCP_REQUEST,
                          xid=x, data_length=4) + bytes([0xFF, 0xFF, 0x00, 0x00])
+
+    （那 2 字节在 PROFINET 规范里是响应延时；tshark 4.4.14 的 Get 请求路径
+    没有把它单独解成 `pn_dcp.response_delay`，而是当成 option/suboption 对。）
 """
 
 from __future__ import annotations
