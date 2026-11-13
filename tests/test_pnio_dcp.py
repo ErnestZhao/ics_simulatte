@@ -14,6 +14,7 @@ Response）：
 import pytest
 
 from icsgen.protocols.pnio import dcp
+from icsgen.protocols.pnio import rt
 
 
 # ---- 黄金字节 ----
@@ -263,9 +264,129 @@ def test_parse_dcp_message_rejects_a_truncated_body():
 
 
 def test_parse_dcp_message_rejects_a_body_that_is_not_a_block_sequence():
-    """块头不足 6 字节 —— 报文体不是块序列，必须报错。"""
+    """块头不足 6 字节 —— 报文体不是块序列（也不是 Get 报文体），必须报错。"""
     with pytest.raises(ValueError, match="不足"):
-        dcp.parse_dcp_message(bytes.fromhex("0300" "00000001" "0000" "0004" "ffff0000"))
+        dcp.parse_dcp_message(bytes.fromhex("0500" "00000001" "0000" "0004" "ffff0000"))
+
+
+def test_parse_dcp_message_ignores_the_bytes_after_the_data_length():
+    """`dcp_data_length` 之后的字节（以太网补齐）**必须忽略**。
+
+    二层帧会被补齐到 60 字节 —— 报文解析不能把补齐的零当成块来解。
+    """
+    message = bytes.fromhex(
+        "05010000000100000018" "0202000a00006465766963653100" "020300060000002a0313"
+    )
+    padded = message + b"\x00" * 12
+    parsed = dcp.parse_dcp_message(padded)
+    assert len(parsed["blocks"]) == 2
+    assert parsed["data_length"] == 24
+
+
+# ---- Get 请求（报文体**不是**块序列）----
+
+
+def test_the_dcp_get_request_body_is_four_bytes():
+    """Get 请求的报文体是 `option(1) | sub_option(1) | response_delay(2)`。
+
+    缺省 0xFF/0xFF 是 All Selector / ALL Selector —— 真实设备发的形态。
+    """
+    body = dcp.build_dcp_get_body()
+    assert body == bytes.fromhex("ffff0000")
+    assert len(body) == dcp.DCP_GET_BODY_LEN == 4
+
+
+def test_the_dcp_get_request_body_carries_the_selectors():
+    """选择器按原样写入 —— Get 请求没有块头那 2 字节。"""
+    body = dcp.build_dcp_get_body(option=0x02, sub_option=0x03, response_delay=0x0102)
+    assert body == bytes.fromhex("0203" "0102")
+
+
+def test_the_dcp_get_request_message_is_the_header_plus_the_body():
+    """`build_dcp_get_request` 造的是**完整消息**（头 + 报文体）——
+    与 `build_dcp_message` 的形态对齐（都返回整条消息）。
+
+    `build_dcp_get_body` 只造报文体；头里 `dcp_data_length` 恒为 4。
+    """
+    message = dcp.build_dcp_get_request(xid=1)
+    assert message == bytes.fromhex("0300" "00000001" "0000" "0004" "ffff0000")
+    assert len(message) == dcp.DCP_HEADER_LEN + dcp.DCP_GET_BODY_LEN
+
+
+def test_the_dcp_get_request_message_carries_the_selectors():
+    """选择器与响应延时都进报文体 —— 服务端要按选择器应答。"""
+    message = dcp.build_dcp_get_request(
+        option=0x02, sub_option=0x03, xid=0x11223344, response_delay=0x0102
+    )
+    assert message == bytes.fromhex(
+        "0300" "11223344" "0000" "0004" "0203" "0102"
+    )
+
+
+def test_parse_dcp_get_body_reads_the_selectors():
+    """解析 Get 报文体：option / sub_option / response_delay。"""
+    assert dcp.parse_dcp_get_body(bytes.fromhex("02030102")) == {
+        "option": 0x02,
+        "sub_option": 0x03,
+        "response_delay": 0x0102,
+    }
+
+
+def test_parse_dcp_get_body_rejects_a_wrong_length():
+    """Get 报文体恒为 4 字节 —— 别的长度不是合法的 Get 报文体，必须报错。"""
+    with pytest.raises(ValueError, match="4 字节"):
+        dcp.parse_dcp_get_body(bytes.fromhex("020301"))
+
+
+def test_parse_dcp_get_request_reads_the_selectors():
+    """解析**完整** Get 请求消息：头字段 + 选择器。"""
+    message = bytes.fromhex("0300" "00000001" "0000" "0004" "02030102")
+    parsed = dcp.parse_dcp_get_request(message)
+    assert parsed["service_id"] == dcp.DCP_SERVICE_GET
+    assert parsed["service_type"] == dcp.DCP_REQUEST
+    assert parsed["xid"] == 1
+    assert parsed["option"] == 0x02
+    assert parsed["sub_option"] == 0x03
+    assert parsed["response_delay"] == 0x0102
+
+
+def test_parse_dcp_get_request_rejects_a_message_that_is_not_a_get_request():
+    """不是 Get 请求的报文 —— 报错，不许解出怪东西。"""
+    with pytest.raises(ValueError, match="Get 请求"):
+        dcp.parse_dcp_get_request(bytes.fromhex("0501" "00000001" "0000" "0000"))
+
+
+def test_parse_dcp_message_returns_the_get_shape_for_a_get_request():
+    """Get **请求**的报文体不是块序列 —— 解析结果**不带 `blocks` 键**。"""
+    message = bytes.fromhex("0300" "00000001" "0000" "0004" "ffff0000")
+    parsed = dcp.parse_dcp_message(message)
+    assert "blocks" not in parsed
+    assert parsed["option"] == 0xFF
+    assert parsed["sub_option"] == 0xFF
+    assert parsed["response_delay"] == 0
+
+
+def test_parse_dcp_message_rejects_a_get_request_with_a_wrong_body_length():
+    """Get 请求的报文体恒为 4 字节 —— 别的长度必须报错，不许按块序列硬解。"""
+    with pytest.raises(ValueError, match="4 字节"):
+        dcp.parse_dcp_message(bytes.fromhex("0300" "00000001" "0000" "0006" "ffff00000000"))
+
+
+def test_parse_dcp_message_treats_a_get_response_as_a_block_sequence():
+    """Get 的**响应**（service_id=0x03 / service_type=0x01）是块序列形态。
+
+    分派必须按 `(service_id, service_type)` 组合 —— 只看 service_id 会把
+    Get 响应错当成 Get 请求。
+    """
+    message = dcp.build_dcp_message(
+        service_id=dcp.DCP_SERVICE_GET,
+        service_type=dcp.DCP_RESPONSE,
+        xid=1,
+        blocks=dcp.build_block(option=0x02, sub_option=0x03, value=bytes.fromhex("002a0313")),
+    )
+    parsed = dcp.parse_dcp_message(message)
+    assert len(parsed["blocks"]) == 1
+    assert parsed["blocks"][0]["value"] == bytes.fromhex("002a0313")
 
 
 # ---- 常量 ----
@@ -307,6 +428,18 @@ def test_the_dcp_frame_ids():
     assert dcp.DCP_FRAME_ID_IDENTIFY_RESPONSE == 0xFEFF
     assert dcp.DCP_FRAME_ID_HELLO_REQUEST == 0xFEFC
     assert dcp.DCP_ETHERTYPE == 0x8892
+
+
+def test_the_dcp_frame_ids_have_a_single_source_of_truth():
+    """DCP 层的 FrameID **值只在 `rt.py` 定义一份** —— 两份真值来源迟早不同步。
+
+    DCP 层的 FrameID 就是 RT 层的 DCP FrameID（同一张 FrameID 名字表），
+    所以 `dcp.py` 只能 import，不许另立一份常量。
+    """
+    assert dcp.DCP_FRAME_ID_GET_SET == rt.DCP_GET_SET
+    assert dcp.DCP_FRAME_ID_IDENTIFY_REQUEST == rt.DCP_IDENTIFY_REQUEST
+    assert dcp.DCP_FRAME_ID_IDENTIFY_RESPONSE == rt.DCP_IDENTIFY_RESPONSE
+    assert dcp.DCP_FRAME_ID_HELLO_REQUEST == rt.DCP_HELLO_REQUEST
 
 
 def test_the_dcp_header_length_constant():
