@@ -20,7 +20,9 @@ def _unpack_value(ftype: str, data: bytes, offset: int, endian: str = "big") -> 
         remaining = len(data) - offset
         raise DecodeError(f"数据不足：偏移 {offset} 需要 {size} 字节，实际剩余 {remaining} 字节")
     chunk = data[offset : offset + size]
-    if ftype == "bytes":
+    if ftype in ("bytes", "guid"):
+        # 字节串原样给出：bytes 是 1 字节元素，guid 是整段 16 字节 ——
+        # 转 UUID 字符串是解释层的活
         return chunk
     return int.from_bytes(chunk, endian, signed=ftype.startswith("int"))
 
@@ -40,7 +42,8 @@ def _unpack_array(f: Field, data: bytes, offset: int) -> tuple[list[Any], int]:
         raise DecodeError(
             f"数据不足：偏移 {offset} 需要 {total} 字节，实际剩余 {remaining} 字节"
         )
-    if element == "bytes":
+    if element in ("bytes", "guid"):
+        # 字节串元素原样切出：bytes 是 1 字节一个，guid 是整段 16 字节一个
         items = [
             data[offset + index * width : offset + (index + 1) * width]
             for index in range(f.count)

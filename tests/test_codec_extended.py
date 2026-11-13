@@ -404,3 +404,57 @@ def test_field_accepts_the_two_legal_bit_orders():
         Field("flags", "bitfield", bit_width=16, bit_fields={"a": 8, "b": 8}, bit_order="lsb").bit_order
         == "lsb"
     )
+
+
+def test_guid_round_trips_as_sixteen_bytes():
+    """guid 是 16 字节定长字节串 —— PROFINET 的 ARUUID 就是它。"""
+    fields = (Field("ar_uuid", "guid"),)
+    raw = bytes(range(16))
+    assert encode(fields, {"ar_uuid": raw}) == raw
+    assert decode(fields, raw) == {"ar_uuid": raw}
+
+
+def test_guid_rejects_a_value_that_is_not_sixteen_bytes():
+    """长度不对必须报错 —— 静默补零会造出说不清来源的字节。"""
+    fields = (Field("ar_uuid", "guid"),)
+    # 先钉住类型本身是已知且可编码的 —— 否则「未知字段类型」也会抛
+    # CodecError，下面的断言就成了空转。
+    assert encode(fields, {"ar_uuid": bytes(16)}) == bytes(16)
+    with pytest.raises(CodecError):
+        encode(fields, {"ar_uuid": b"\x00" * 15})
+
+
+def test_guid_rejects_a_value_longer_than_sixteen_bytes():
+    """多给字节同样要报错 —— 帧长与声明对不上。"""
+    fields = (Field("ar_uuid", "guid"),)
+    assert encode(fields, {"ar_uuid": bytes(16)}) == bytes(16)
+    with pytest.raises(CodecError):
+        encode(fields, {"ar_uuid": b"\x00" * 17})
+
+
+def test_guid_decodes_to_a_bytes_object_not_a_string():
+    """解码给 bytes —— 线上就是 16 字节，转 UUID 字符串是解释层的活。"""
+    fields = (Field("ar_uuid", "guid"),)
+    decoded = decode(fields, bytes(range(16)))
+    assert isinstance(decoded["ar_uuid"], bytes)
+    assert not isinstance(decoded["ar_uuid"], str)
+
+
+def test_guid_reports_short_data():
+    """数据不足 16 字节时报 DecodeError —— 不能读出半个 UUID。"""
+    fields = (Field("ar_uuid", "guid"),)
+    # 先钉住类型本身是已知且可解码的 —— 否则「未知字段类型」同样抛
+    # DecodeError，下面的断言就成了空转。
+    assert decode(fields, bytes(16)) == {"ar_uuid": bytes(16)}
+    with pytest.raises(DecodeError):
+        decode(fields, b"\x00" * 15)
+
+
+def test_array_of_guid_decodes_back_to_bytes_elements():
+    """array[guid] 的元素同样解成 bytes —— 与标量 guid 口径一致。"""
+    fields = (Field("uuids", "array[guid]", count=2),)
+    first = bytes(range(16))
+    second = bytes(range(16, 32))
+    encoded = encode(fields, {"uuids": [first, second]})
+    assert encoded == first + second
+    assert decode(fields, encoded) == {"uuids": [first, second]}

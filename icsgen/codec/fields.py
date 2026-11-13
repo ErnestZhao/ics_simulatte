@@ -19,6 +19,9 @@ FIELD_SIZES: dict[str, int] = {
     "uint32": 4,
     "int32": 4,
     "bytes": 1,
+    # guid 与 bytes 不同：它是一整段 16 字节，不是 1 字节元素组成的数组 ——
+    # PROFINET 的 ARUUID 装不进既有的整数类型，也塞不满 bytes 的数组语义。
+    "guid": 16,
 }
 
 #: 数组类型的类型前缀：array[T]

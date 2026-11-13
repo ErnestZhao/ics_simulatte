@@ -33,6 +33,19 @@ def _pack_value(ftype: str, value: Any, endian: str = "big") -> bytes:
             return number.to_bytes(3, endian)
         except (TypeError, ValueError) as exc:
             raise CodecError(f"字节序 {endian!r} 非法，无法编码为 {ftype}") from exc
+    if ftype == "guid":
+        # 16 字节定长字节串（UUID / ARUUID）—— 不是整数，原样写出。
+        # 长度必须正好 16：短了要报错，不能补零 —— 补出来的字节说不清来源。
+        # 整数也要拒绝：bytes(16) 会造出 16 个零字节，等同于静默补零。
+        if isinstance(value, int):
+            raise CodecError(f"值 {value!r} 无法编码为 {ftype}")
+        try:
+            raw = bytes(value)
+        except (TypeError, ValueError) as exc:
+            raise CodecError(f"值 {value!r} 无法编码为 {ftype}") from exc
+        if len(raw) != size:
+            raise CodecError(f"{ftype} 必须是 {size} 字节，收到 {len(raw)} 字节")
+        return raw
     try:
         if ftype == "bytes":
             # bytes 类型视作 1 字节元素：整数按单字节写出，字节串按原样写出
