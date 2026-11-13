@@ -539,3 +539,21 @@ def test_variable_bytes_with_count_from_is_still_symmetric():
     )
     values = {"n": 4, "blob": b"\xde\xad\xbe\xef"}
     assert decode(fields, encode(fields, values)) == values
+
+
+def test_field_rejects_count_together_with_count_of():
+    """`count_of` 与 `count` 互斥 —— 构造时当场拒收。
+
+    这组写法在两侧走不相同的分派：encoder 的 `count_of` 分支在前并
+    `continue`（只写一个计数值），decoder 只认 `count_from`、会穿过
+    `bytes + count` 分支按 `count` 字节读 —— encode 写 1 字节、decode 读
+    N 字节。P5 Task 6 复评登记：全仓现有布局都用 `count_from` 走变长路径，
+    所以这不是可执行 bug，但必须堵掉未来的误用（不靠“没人这么写”兼容）。
+    """
+    with pytest.raises(ValueError, match="互斥"):
+        Field("blob", "bytes", count=4, count_of="n")
+
+    # 合法组合不得误伤：定长 count / 变长 count_from / 只当计数器的 count_of
+    assert Field("blob", "bytes", count=4).count == 4
+    assert Field("blob", "bytes", count_from="n").count_from == "n"
+    assert Field("n", "uint8", count_of="blob").count_of == "blob"

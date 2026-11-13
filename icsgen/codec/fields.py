@@ -90,16 +90,29 @@ class Field:
     bit_order: str = "msb"
 
     def __post_init__(self) -> None:
-        """校验位序取值。
+        """校验位序取值与计数参数互斥。
 
-        取值只有 "msb" 与 "lsb" 两个。非法取值（如 "LSB"）若放过去，
+        位序：取值只有 "msb" 与 "lsb" 两个。非法取值（如 "LSB"）若放过去，
         编解码器会走 `== "lsb"` 的 else 分支**静默按 msb 解释** ——
         字节碰巧不同时只有黄金字节能发现，字节碰巧相同时完全无声。
+
+        计数：`count_of`（变长，由被引用字段定长度）与 `count`（定长个数）
+        同时给出是矛盾的，且两侧分派路径不同 —— encoder 先走 `count_of`
+        分支并 `continue`（只写一个计数值），decoder 只认 `count_from`、
+        会穿过 `type == "bytes" and count is not None` 分支按 `count` 字节读。
+        结果是 encode 写 N 字节、decode 读 M 字节（P5 Task 6 复评登记）。
+        构造时直接拒收，不给「全仓现在没人这么写」之外的静默不对称留口子。
         """
         if self.bit_order not in _BIT_ORDERS:
             raise ValueError(
                 f"字段 {self.name!r} 的 bit_order 非法：{self.bit_order!r}"
                 f"（只能是 'msb' 或 'lsb'）"
+            )
+        if self.count_of is not None and self.count is not None:
+            raise ValueError(
+                f"字段 {self.name!r} 同时设了 count_of={self.count_of!r} 与 "
+                f"count={self.count!r} —— 两者互斥（encoder 走 count_of 分支、"
+                f"decoder 走 count 分支，会导致编解码不对称）"
             )
 
 

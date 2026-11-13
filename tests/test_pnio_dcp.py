@@ -310,6 +310,49 @@ def test_parse_dcp_message_skips_the_word_alignment_pad_of_an_odd_block():
     assert control_block["block_info"] == 0  # End-Transaction 临时语义
 
 
+def test_build_block_pads_odd_values_so_our_own_parser_reads_them_back():
+    """build ↔ parse 对称：奇数长的块必须由 `build_block` 补字对齐 pad。
+
+    P5 Task 5 只改了 parse 侧（跳过 pad）时，本仓自造的「奇数长非末尾块」
+    会被**自己的**解析器读成块截断（独立复评登记的重要项）：
+    parse 把 pad 后的下一块 option 字节当作长度字段的一部分。
+    现在两侧按同一条规则走，真设备的字节形状（规范 §7.3.2.1）也才能
+    由本仓生成出来。
+    """
+    name_value = b"abcd\x00"  # 5 字节，奇数
+    device_id = bytes.fromhex("002a0313")
+    blocks = dcp.build_block(
+        option=0x02, sub_option=0x02, value=name_value
+    ) + dcp.build_block(option=0x02, sub_option=0x03, value=device_id)
+
+    # 块头 6 字节 + 5 字节值 + 1 字节 pad = 12；长度字段仍是 2 + 5 = 7
+    assert blocks[:12] == bytes.fromhex("0202" "0007" "0000" "6162636400" "00")
+
+    message = dcp.build_dcp_message(
+        service_id=dcp.DCP_SERVICE_IDENTIFY,
+        service_type=dcp.DCP_RESPONSE,
+        xid=1,
+        blocks=blocks,
+    )
+    parsed = dcp.parse_dcp_message(message)
+    assert len(parsed["blocks"]) == 2
+    # 值保真 round-trip：pad 不属于值
+    assert [b["value"] for b in parsed["blocks"]] == [name_value, device_id]
+    assert [b["block_length"] for b in parsed["blocks"]] == [7, 6]
+
+
+def test_build_block_does_not_pad_even_values():
+    """偶数长的块一个字节都不多 —— 本仓全部生产路径（adapter 的
+    `b"device1\\x00"`、server 的 DeviceID `>HHH`）都是偶数长，故 P4 的
+    84 个 pnio 黄金变体逐字节不变。这条是「生成路径字节不许变」的护栏。"""
+    block = dcp.build_block(option=0x02, sub_option=0x02, value=b"device1\x00")
+    assert block == bytes.fromhex("0202" "000a" "0000" "6465766963653100")
+    assert len(block) == 14  # 6 字节头 + 8 字节值，无 pad
+
+    empty = dcp.build_block(option=0x02, sub_option=0x02)
+    assert empty == bytes.fromhex("0202" "0002" "0000")
+
+
 # ---- Get 请求（报文体**不是**块序列）----
 
 

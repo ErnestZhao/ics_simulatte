@@ -218,8 +218,16 @@ def build_block(
     permanent；Scapy `pnio_dcp.py:162-166`，与 tshark 一致），
     **Response** 里是 **BlockInfo** —— 布局相同、语义不同。
 
-    `value` 按**原样**写入，不做补齐 —— NameOfStation 的名字通常自带结尾的
-    NUL（`b"device1\\x00"`），由调用方决定是否补。
+    `value` 本身不做内容补齐（NameOfStation 的名字通常自带结尾的 NUL，
+    `b"device1\\x00"`，由调用方决定是否补）；但若 `len(value)` 为**奇数**，
+    块尾会补 **1 字节字对齐 pad**。
+
+    ⚠️ 字对齐 pad（P5 Task 5 由真样本 `emrek/Profinet/pro6.pcap` 帧 3 确证）：
+    PROFINET 规范 §7.3.2.1 要求 DCP 块按 **16-bit 字对齐**，真设备发的字节
+    一律如此（tshark 4.4.14 实测）。pad **不计入** `dcp_block_length`，但
+    **计入** `dcp_data_length`（调用方由 `len(blocks)` 自然得到）。本函数与
+    `parse_dcp_message` 的走位规则必须对称 —— 否则本仓自造的「奇数长非末尾
+    块」会被自己的解析器读成块截断。
     """
     _check_u8("option", option)
     _check_u8("sub_option", sub_option)
@@ -229,7 +237,10 @@ def build_block(
             f"块值过长：{len(value)} 字节（长度字段只有 2 字节，"
             f"扣掉 2 字节 BlockInfo 最多 {_DCP_MAX_BLOCK_VALUE_LEN} 字节）"
         )
-    return struct.pack(">BBHH", option, sub_option, 2 + len(value), block_info) + value
+    block = struct.pack(">BBHH", option, sub_option, 2 + len(value), block_info) + value
+    if len(value) & 1:
+        block += b"\x00"  # 字对齐 pad：计入 data_length，不计入 block_length
+    return block
 
 
 def parse_block(data: bytes) -> dict:
@@ -421,6 +432,7 @@ def parse_dcp_message(data: bytes) -> dict:
         # 块按 **2 字节字对齐**：物理块 = 4 字节头 + block_length，再补到偶数
         # （真设备的 NameOfStation 值常为奇数长度，块尾有 1 个不计入
         # block_length、但计入 dcp_data_length 的 pad 字节 —— 真样本实测）。
+        # 本仓生成侧 `build_block` 按同一条规则补 pad，两侧对称。
         size = 4 + block["block_length"]
         offset += size + (size & 1)
     header["blocks"] = blocks

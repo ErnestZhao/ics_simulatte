@@ -1252,8 +1252,10 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
      这 5 帧真字节。PROFINET 读写块（pn_io.*）**恒为大端**（P5-F1 实测），
      与 DREP 无关。原 `test_real_rpc_captures_reveal_le_drep_parser_gap`
      已删除、替换为 `test_real_rpc_le_drep_captures_now_parse_and_agree_with_tshark`；
-     3 份 RPC 样本已并入 `_REAL_CAPTURES` 主对拍（**44→49 帧 / 220→252 字段
-     级一致**）。
+     3 份 RPC 样本已并入 `_REAL_CAPTURES` 主对拍（Task 1 时 **44→49 帧 /
+     220→252 字段级一致**；P5 收尾时再把 Task 3 的 `dcerpc.dg_seqnum` /
+     `dcerpc.obj_id` 两个顶层槽从自造字节扩到**真设备字节**，现为
+     **49 帧 / 262 字段级一致**，达标 P5 结项 #9 的 ≥ 260 硬门槛）。
    - **这不等于与设备对拍（对 RTC1 字节布局而言）** —— DCP 侧已反证确认
      我们 ⇄ tshark  ⇄ 真字节三方一致；RTC1 循环帧本样本集里未出现，
      依旧靠尾巴 #9 （IOxS 带否）登记。
@@ -1309,9 +1311,23 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
      dcp_data_length** 的字对齐 pad；旧 `parse_dcp_message` 按 `4 +
      block_length` 走位会错把 pad 当下一块头（报「块被截断」）。修为按
      2 字节字对齐跳过（`size + (size & 1)`）。**仅解析侧，零 golden
-     风险**（本仓自造 NameOfStation 用 `"device1\x00"` 8 字节偶数、不触发
+     风险**（本仓缺省 NameOfStation 用 `"device1\x00"` 8 字节偶数、不触发
      pad）；另补不依赖 tshark 的回归护栏
      `test_parse_dcp_message_skips_the_word_alignment_pad_of_an_odd_block`。
+   - ✅ **独立复评后的补完（重要项，结项 #11）**：上面「仅改解析侧」其实
+     引入了 **build ↔ parse 不对称** —— `build_block` 不补 pad，所以本仓
+     自造的「奇数长非末尾块」会被**自己的**解析器读成块截断（已复现：
+     NameOfStation 值 5 字节 + 后跟 DeviceID 块 → `ValueError: 声明 2046
+     字节的值`）。真实触发面是 `server.py` 用户可配的 `device_name`：
+     名字长度为**偶数**时（如 `"abcd"`）值就是奇数长。缺省 `"device1"`
+     是 7 字符→ 8 字节偶数，恰好侥幸避开。
+     **规范 §7.3.2.1 要求块字对齐，错的是 build 侧不是 parse 侧** —— 故
+     修法是把 `build_block` 对齐到规范（奇数长 value 补 1 字节 pad，不计入
+     `block_length`、计入 `dcp_data_length`），而不是在 parse 侧做回退。
+     全部现有生产/测试调用点的 value 均为偶数长 → **golden 逐字节不变**；
+     新增两条护栏 `test_build_block_pads_odd_values_so_our_own_parser_reads_them_back`
+     （奇数长保真 round-trip）与
+     `test_build_block_does_not_pad_even_values`（偶数长不许多字节）。
 5. **PTCP / 报警 ACK / 分片只有 tshark 单重校验**：Scapy 无类。
    - ✅ **P5 Task 4 已升级为字段级 tshark 交叉**（2026-11-13）：`rt.parse_rt_frame`
      按 `frame_id_class` 分派到 `parse_rt_frag_frame` / `parse_rt_alarm_frame` /

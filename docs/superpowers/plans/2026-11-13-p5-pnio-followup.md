@@ -83,7 +83,7 @@ RPC 侧登记为 #1a）。
 | **P5-F3** | CI runner（GitHub Actions ubuntu-latest）里能否 `apt-get install -y tshark` | 查 `.github/workflows/ci.yml` 现有 job 是否已 apt 装包；`apt-cache policy tshark` 版本 | 能装 → Task 2 可保留 tshark 断言；不能装或版本漂移 → 只做「自研 self-round-trip」等价断言 |
 | **P5-F4** | tshark 4.4.14 里 PTCP / Alarm ACK / 分片是否**都有可读字段**（不是只 dissection 无告警） | `tshark -G fields \| grep pn_rt\|pn_io` 找 `pn_rt.ptcp_rpc` / `pn_io.alarm_sequence` / `pn_rt.fragment` 之类 | 无字段 → Task 4 保持登记「只 tshark 零告警」 |
 | **P5-F5** | 内核的 `icsgen/mutate/rules.py` 的 4 条字段规则**具体是什么**、能否直接扩展为「按 catalog 概念名分派」 | 读 `icsgen/mutate/rules.py` 与 `icsgen/protocols/pnio/mutation.yaml` | 概念名 → 内核规则的映射已有 → Task 7 只做「补 PNIO 独有概念」；映射缺失 → Task 7 需重设计 loader |
-| **P5-F6** | `icsgen/codec/layout.py` 里 `bytes` 定长字段的**编解码是否**真的不对称 | 手工构一个 `bytes` 字段，encode→decode 回比 | 若已对称 → 尾巴 #6 是误记，改为文档订正；若不对称 → Task 6 补对称语义 |
+| **P5-F6** | `icsgen/codec/encoder.py` / `decoder.py` 里 `bytes` 定长字段的**编解码是否**真的不对称（原定 `icsgen/codec/layout.py` —— 该文件不存在，是计划阶段的路径笔误，本仓 codec 目录只有 `encoder.py` / `decoder.py` / `fields.py` / `mutation.py`）| 手工构一个 `bytes` 字段，encode→decode 回比 | 若已对称 → 尾巴 #6 是误记，改为文档订正；若不对称 → Task 6 补对称语义 |
 
 ---
 
@@ -121,9 +121,9 @@ Task 6 → Task 7 → Task 5（真样本扩边依赖前面解析器就位）。
 | Task 2 CI 无 tshark 的等价断言 | ☑ 已闭合 | `c578990`：`tests/test_pnio_self_consistency.py`（5 测）+ P4 尾巴 #2 订正 |
 | Task 3 IOConnect 顶层观察 | ☑ 已闭合 | `8c954d0`：`_RPC_MAP` 加 `dcerpc.dg_seqnum`/`dcerpc.obj_id`（UUID→int）+ rpc.py docstring 订正 P4 尾巴 #3 |
 | Task 4 PTCP / Alarm / 分片字段升级 | ☑ 已闭合 | `rt.parse_rt_frame` 按类别分派 + 三个专用解析器；`_L2_MAP` 加 frag/alarm/ptcp 字段；`inspect.py` 分支显示；新测 `test_ptcp_alarm_fragmentation_agree_with_tshark_field_by_field`；订正 P5-F4（PTCP 有 `pn_ptcp.sequence_id`）|
-| Task 5 真样本扩边 | ☑ 部分闭合（依样本）| **尾巴 #4 已闭合**：真样本 DCP Set 逐字节确证 block_qualifier 语义（新测 `test_dcp_set_block_qualifier_agrees_with_tshark_on_real_frames`），顺带修 `parse_dcp_message` 奇数块字对齐 pad（仅解析侧、零 golden，+回归护栏测）；**尾巴 #9 仍登记**：本地 7 份样本穷举无 RTC1 循环帧、外部候选需联网不可达→写回 P6；#10 已由裁定 P4-18 闭合 |
-| Task 6 codec bytes 对称 | ☑ 已闭合 | `encoder._pack_fixed_bytes` + `decoder` 定长 bytes 按 count 对齐（不多不少报错）；`test_codec_extended.py` 6 新测；全仓无布局用此组合，零 golden 风险 |
-| Task 7 内核变异规则 | ☑ 接受不闭合（不改内核，Step 3）| `test_the_declarative_pnio_concepts_are_locked_out_of_kernel_rules` 结构性+行为性钉死「声明性概念无规则消费」边界；内核 `CONCEPTS` 四元组不变，其它协议零牵动、零 golden 重跑 |
+| Task 5 真样本扩边 | ☑ 部分闭合（依样本）| **尾巴 #4 已闭合**：真样本 DCP Set 逐字节确证 block_qualifier 语义（新测 `test_dcp_set_block_qualifier_agrees_with_tshark_on_real_frames`），顺带修 `parse_dcp_message` 奇数块字对齐 pad（仅解析侧、零 golden，+回归护栏测）；**尾巴 #9 仍登记**：本地 7 份样本穷举无 RTC1 循环帧、外部候选需联网不可达→写回 P6；#10 已由裁定 P4-18 闭合。**独立复评追加（重要 #1，本轮引入的真回归）**：只改 parse 侧不补 build 侧→build↔parse 不对称，本仓自造的奇数长非末尾块会被自己读成块截断（触发面 `server.py` 用户可配 `device_name`）；已让 `build_block` 按规范 §7.3.2.1 补 pad，全部现有调用点 value 均偶数长→golden 逐字节不变，+2 护栏测 |
+| Task 6 codec bytes 对称 | ☑ 已闭合 | `encoder._pack_fixed_bytes` + `decoder` 定长 bytes 按 count 对齐（不多不少报错）；`test_codec_extended.py` 6 新测；全仓无布局用此组合，零 golden 风险。**独立复评追加（次要 #2）**：`Field.__post_init__` 加 `count_of`/`count` 互斥守卫（encoder 先走 `count_of` 并 `continue`、decoder 只认 `count_from`、会穿过 `bytes+count` 分支 → 该组合两侧不对称），+1 护栏测（含三种合法组合不误伤） |
+| Task 7 内核变异规则 | ☑ 接受不闭合（不改内核，Step 3）| `test_the_declarative_pnio_concepts_are_locked_out_of_kernel_rules` 结构性+行为性钉死「声明性概念无规则消费」边界；内核 `CONCEPTS` 四元组不变，其它协议零牵动、零 golden 重跑。**独立复评已证该测可证伪**：改 `KERNEL_CONCEPTS`/`KERNEL_ALIASES` 则结构性断言失败、规则落点漂移则行为性断言失败；写死的字节区间（opnum@68-70 / slot@128-130 / subslot@130-132 / dcp_service@2-3）已跟实际布局逐字节核对吻合 |
 | Task 8 Scapy 版本订正 | ☑ 已闭合 | `8460da3 docs: 版本口径统一到 Scapy 2.8.0` |
 
 **Task 5 依赖外部样本**：若 rockdPro / Malware-Traffic-Analysis 等来源在开
@@ -370,8 +370,10 @@ git commit -am "test: PTCP / Alarm ACK / 分片升级为字段级 tshark 交叉 
 #### Step 4: 验证
 
 - 全套全绿；
-- `test_pnio_real_captures.py` 的**总字段一致数 ≥ 260**（Task 1 已把 RPC
-  侧带进 220→260+；Task 5 依样本可能再拉高）；
+- `test_pnio_real_captures.py` 的**总字段一致数 ≥ 260**（初判「Task 1 已把
+  RPC 侧带进 220→260+」**有误**：Task 1 实际只到 252；余下的 10 处由收尾
+  时把 Task 3 的 `dcerpc.dg_seqnum` / `dcerpc.obj_id` 扩到真设备字节补齐，
+  现 262；见结项清单 #9）；
 - P4 尾巴 #1b / #4 / #9 状态在 P5 结项报告里逐条订正。
 
 #### Step 5: 提交
@@ -385,7 +387,8 @@ git commit -am "test: 追加真样本交叉验证 RTC1 / DCP Set / Alarm —— 
 ### Task 6: codec `bytes` 定长字段解码对称性（P4 尾巴 #6）
 
 **Files:**
-- Modify: `icsgen/codec/layout.py`（**前提**：P5-F6 显示真的不对称）
+- Modify: `icsgen/codec/encoder.py` + `icsgen/codec/decoder.py`（**前提**：P5-F6
+  显示真的不对称。原定 `icsgen/codec/layout.py` 是路径笔误，实施时订正）
 - Test: `tests/test_codec_extended.py` 补 round-trip 断言。
 
 **Interfaces:**
@@ -403,7 +406,8 @@ git commit -am "test: 追加真样本交叉验证 RTC1 / DCP Set / Alarm —— 
 #### Step 2: 二选一
 
 - **修**：让 `_decode_field` 严格按 catalog 声明长度读，多余字节报错；
-- **不修**：把不对称的具体形态在 `icsgen/codec/layout.py` 的模块 docstring
+- **不修**：把不对称的具体形态在 `icsgen/codec/encoder.py` / `decoder.py`
+  的模块 docstring（原文写 `layout.py`，实施时订正）
   里登记为「已知缺陷」，附一条**能观察到该缺陷**的测试（xfail 或 skip），
   并在 P5 结项尾巴里保留。
 
@@ -497,20 +501,33 @@ git commit -am "docs: 版本口径统一到 Scapy 2.8.0 —— 闭合 P4 尾巴 
 
 ## P5 结项清单
 
-| # | 事项 | 判据 |
+| # | 事项 | 判据 | 终态 |
+|---|---|---|---|
+| 1 | 全套测试通过、**无 pnio 相关 skip** | `.venv/bin/python -m pytest -q -W error tests/` | ☑ 1451 passed / 1 skipped。唯一 skip 是 `test_pnio_server.py:166`（本机有 AF_PACKET、二层能起，无需验证降级路径）—— 已登记的良性 pnio skip，非正确性缺口 |
+| 2 | 前 4 协议 catalog 计数不变 | modbus 192 / enip 112 / s7 68 / pnio 84 | ☑ `test_catalog.py` 24 项全过（计数即其断言内容） |
+| 3 | P4 尾巴 #1a 已闭合 | `test_real_rpc_captures_reveal_le_drep_parser_gap` **已删除**；`_RPC_CAPTURES_DEFERRED` 空 | ☑ 两者已 grep 确认不存在 |
+| 4 | P4 尾巴 #2 已闭合 | CI 上 pnio 相关测试从 skip 变 pass | ☑ `tests/test_pnio_self_consistency.py` 5 测不依赖 tshark |
+| 5 | P4 尾巴 #8 已闭合 | 全文 grep `Scapy 2.7` 无残留 | ☑ 母规格 §4.2 已订正为 2.8.0；残留的「2.7.0」字样仅为订正注 / 计划自述 / P1 历史报告快照 |
+| 6 | P4 尾巴 #3 或闭合或明确订正 | 计划文档里状态一行更新 | ☑ P4 计划尾巴 #3 已拆两层并记 Task 3 落点 |
+| 7 | P4 尾巴 #4 / #5 / #9 依样本或闭合或再登记 | 每条**必须**有明确终态（不许两可） | ☑ #4 闭合、#5 闭合、#9 写回 P6 |
+| 8 | P4 尾巴 #6 / #7 二选一落实 | 修 或 记「不改，因为…X」 | ☑ #6 修；#7 不改（Step 3，边界已钉死） |
+| 9 | `test_pnio_real_captures.py` 主对拍的字段一致数 ≥ 260 | Task 1 + Task 5 累计 | ☑ **实测 262**（49 帧）。口径订正：Task 1 后为 252，门槛未达；本项由「把 Task 3 的 `dcerpc.dg_seqnum` / `dcerpc.obj_id` 两个顶层槽从自造字节扩到**真设备字节**」拉到 262（+10：2 字段 × 5 帧真 RPC），非硬凑。门槛已写进测试本体（`total_compared >= 260` + `slot_compared >= 10` 双护栏） |
+| 10 | 前 4 协议的 golden bytes 一张未变（除 P5-F2 明确批准的 pnio 默认切 LE 外） | `pytest tests/test_golden_bytes.py` | ☑ 四套 golden 全过；本轮 build 侧补 pad 对偶数长值零改动（新增护栏测钉死） |
+| 11 | 每个任务一轮独立复评 | 规格符合性 / 实现质量两个判定 | ☑ 已派 1 个 CodeReview 子代理复评 Task 5/6/7 + 本轮扩边改动，结论见下「独立复评结论与由此产生的修复」 |
+| 12 | 无「未登记就跳过」的失败测试 | `pytest -q --collect-only` 与 `pytest -q` 数一致（除已知 skip 外） | ☑ collected 1452 = 1451 passed + 1 skipped |
+
+### 独立复评结论与由此产生的修复（结项 #11）
+
+复评两段判定：**规格符合性 通过**（4 条硬约束逐条对账，含「默认生成路径字节不许变」
+/ 「不许假装能解」/ 「tshark 是字节 oracle」/ 「Task 7 不改内核」）；
+**实现质量 有缺陷** —— 发现一条**本轮引入的真实可复现回归**，已修。
+
+| 级别 | 问题 | 状态 |
 |---|---|---|
-| 1 | 全套测试通过、**无 pnio 相关 skip** | `.venv/bin/python -m pytest -q -W error tests/` |
-| 2 | 前 4 协议 catalog 计数不变 | modbus 192 / enip 112 / s7 68 / pnio 84 |
-| 3 | P4 尾巴 #1a 已闭合 | `test_real_rpc_captures_reveal_le_drep_parser_gap` **已删除**；`_RPC_CAPTURES_DEFERRED` 空 |
-| 4 | P4 尾巴 #2 已闭合 | CI 上 pnio 相关测试从 skip 变 pass |
-| 5 | P4 尾巴 #8 已闭合 | 全文 grep `Scapy 2.7` 无残留 |
-| 6 | P4 尾巴 #3 或闭合或明确订正 | 计划文档里状态一行更新 |
-| 7 | P4 尾巴 #4 / #5 / #9 依样本或闭合或再登记 | 每条**必须**有明确终态（不许两可） |
-| 8 | P4 尾巴 #6 / #7 二选一落实 | 修 或 记「不改，因为…X」 |
-| 9 | `test_pnio_real_captures.py` 主对拍的字段一致数 ≥ 260 | Task 1 + Task 5 累计 |
-| 10 | 前 4 协议的 golden bytes 一张未变（除 P5-F2 明确批准的 pnio 默认切 LE 外） | `pytest tests/test_golden_bytes.py` |
-| 11 | 每个任务一轮独立复评 | 规格符合性 / 实现质量两个判定 |
-| 12 | 无「未登记就跳过」的失败测试 | `pytest -q --collect-only` 与 `pytest -q` 数一致（除已知 skip 外） |
+| 重要 #1 | Task 5 只给 `parse_dcp_message` 加了字对齐 pad 跳位，但 `build_block` **不补 pad** → build↔parse 不对称：本仓自造的「奇数长非末尾块」会被**自己的**解析器读成「块被截断：声明 2046 字节」。触发面是 `server.py:153` 用户可配的 `device_name`（偶数长名字 → 值奇数长） | ✅ 已修：`build_block` 按规范 §7.3.2.1 补 1 字节 pad（pad 不计入 `block_length`、计入 `data_length`）。全部生产/测试调用点的 value 均为偶数长 → **golden 逐字节不变**；新增 2 条护栏测（奇数长保真 round-trip + 偶数长不变） |
+| 次要 #2 | `type="bytes"` 同时给 `count` 与 `count_of` 时两侧分派路径不同（encoder 先走 `count_of` 并 `continue`，decoder 只认 `count_from`、穿过 `bytes+count` 分支）→ 静默不对称。全仓现无此组合，属未来坑 | ✅ 已修：`Field.__post_init__` 加互斥守卫，构造时 `ValueError` 拒收；新增护栏测同时验证三种合法组合不误伤 |
+| 文档 | P5 计划 Task 6 的 Interfaces 写 `icsgen/codec/layout.py`，该文件不存在（实际落点是 `encoder.py` / `decoder.py`） | ✅ 已订正（见下） |
+
 
 ---
 
