@@ -17,10 +17,11 @@ tshark 的解读恒等」，也就是**没有解析器解读偏差**；它**代�
 设备对拍」—— 后者需要外部 pcap（登记在 `reference/captures/profinet/`）。
 样本一旦到位，本文件的字段映射与比对函数可以直接吃 pcap 里的原始帧。
 
-⚠️ **PTCP / 报警 / 分片只能比 frame_id** —— 我们的 `parse_rt_frame` 走的是
-「帧尾 4 字节 = CycleCounter+DS+TS」的循环数据读法，对 ptcp / alarm /
-frag 的线上布局不适用（`_our_l2_fields` 里按 `frame_id_class` 分派）。这三
-类的**字节层**由 `test_pnio_end_to_end` 的零 expert 告警兜底。
+⚠️ **PTCP / 报警 / 分片自 P5 Task 4 起升级为字段级交叉** —— 三类不再
+只比 frame_id：`rt.parse_rt_frame` 按 frame_id_class 分派到
+`parse_rt_frag_frame` / `parse_rt_alarm_frame` / `parse_ptcp_frame`，与本表
+的 `pn_rt.frag*` / `pn_io.alarm_*` / `pn_io.send_seq_num` / `pn_ptcp.sequence_id`
+逐字段对拍（实测口径见 `_our_l2_fields` 的分派说明）。
 
 ⚠️ **rt_class_udp 不在本测试覆盖** —— 它走 udp 传输但布局是 RT；tshark 在
 UDP 34964 上没 pn_rt 分派，把它当**普通 UDP 载荷**（实测 frame.protocols
@@ -61,7 +62,7 @@ _SEP = "\x1f"
 
 # ------------------------------------------------------------------ 字段映射表
 
-#: 二层 tshark 侧要抽的字段 —— RT + DCP 并集，一次跑完
+#: 二层 tshark 侧要抽的字段 —— RT 循环 + DCP + 分片 / 报警 / PTCP 并集，一次跑完
 _L2_FIELDS = [
     "pn_rt.frame_id",
     "pn_rt.cycle_counter",
@@ -71,6 +72,18 @@ _L2_FIELDS = [
     "pn_dcp.service_type",
     "pn_dcp.xid",
     "pn_dcp.data_length",
+    # P5 Task 4：分片（FRAG_PDU）字段级交叉
+    "pn_rt.frag_data_length",
+    "pn_rt.frag_status.more_follows",
+    "pn_rt.frag_status.error",
+    "pn_rt.frag_status.fragment_number",
+    # P5 Task 4：报警（PN-RTA）头部四字段（Data / ACK 都可观测）
+    "pn_io.alarm_dst_endpoint",
+    "pn_io.alarm_src_endpoint",
+    "pn_io.send_seq_num",
+    "pn_io.ack_seq_num",
+    # P5 Task 4：PTCP 时钟同步 sequence_id（P5-F4 订正：PTCP 有可读字段）
+    "pn_ptcp.sequence_id",
 ]
 #: tshark 字段名 → 我们 dict 里的键
 _L2_MAP = {
@@ -82,6 +95,15 @@ _L2_MAP = {
     "pn_dcp.service_type": "service_type",
     "pn_dcp.xid": "xid",
     "pn_dcp.data_length": "data_length",
+    "pn_rt.frag_data_length": "frag_data_length",
+    "pn_rt.frag_status.more_follows": "more_follows",
+    "pn_rt.frag_status.error": "frag_error",
+    "pn_rt.frag_status.fragment_number": "fragment_number",
+    "pn_io.alarm_dst_endpoint": "alarm_dst_endpoint",
+    "pn_io.alarm_src_endpoint": "alarm_src_endpoint",
+    "pn_io.send_seq_num": "alarm_send_seq",
+    "pn_io.ack_seq_num": "alarm_ack_seq",
+    "pn_ptcp.sequence_id": "ptcp_sequence_id",
 }
 
 #: UDP / RPC 层要抽的字段
@@ -321,11 +343,14 @@ def _our_l2_fields(entry, payload: bytes) -> dict[str, int]:
 
     分派口径：
       · LAYER_DCP：解外层 frame_id + `parse_dcp_header`；
-      · LAYER_RT：`frame_id_class` 判 RTC1 / RTC3 → 走 `parse_rt_frame`，
-        抽 frame_id / cycle_counter / data_status / transfer_status；
-      · PTCP / 报警 / 分片：`parse_rt_frame` 的帧尾 4 字节读法不适用 →
-        只回 frame_id（如实登记，不假装能解）；
-      · 帧不足 2 字节 → 空字典（异常路径不比对，也不报错）。
+      · LAYER_RT 循环（RTC1 / RTC3）：`parse_rt_frame` 抽 frame_id /
+        cycle_counter / data_status / transfer_status；
+      · LAYER_RT 分片（P5 Task 4）：`parse_rt_frag_frame` 抽 frag_data_length /
+        more_follows / error / fragment_number；
+      · LAYER_RT 报警（P5 Task 4）：`parse_rt_alarm_frame` 抽 RTA 头部
+        dst_ep / src_ep / send_seq / ack_seq；
+      · LAYER_RT PTCP（P5 Task 4）：`parse_ptcp_frame` 抽 sequence_id；
+      · 帧太短（不够该类别的最小头）或未识别类别 → 只回 frame_id。
     """
     if len(payload) < 2:
         return {}
@@ -349,6 +374,30 @@ def _our_l2_fields(entry, payload: bytes) -> dict[str, int]:
                 "cycle_counter": parsed["cycle_counter"],
                 "data_status": parsed["data_status"],
                 "transfer_status": parsed["transfer_status"],
+            }
+        if cls == "FRAGMENTATION" and len(payload) >= 4:
+            parsed = rt.parse_rt_frag_frame(payload)
+            return {
+                "frame_id": parsed["frame_id"],
+                "frag_data_length": parsed["frag_data_length"],
+                "more_follows": int(parsed["more_follows"]),
+                "frag_error": int(parsed["error"]),
+                "fragment_number": parsed["fragment_number"],
+            }
+        if cls == "ALARM" and len(payload) >= 14:
+            parsed = rt.parse_rt_alarm_frame(payload)
+            return {
+                "frame_id": parsed["frame_id"],
+                "alarm_dst_endpoint": parsed["dst_ep"],
+                "alarm_src_endpoint": parsed["src_ep"],
+                "alarm_send_seq": parsed["send_seq"],
+                "alarm_ack_seq": parsed["ack_seq"],
+            }
+        if cls == "PTCP" and len(payload) >= 16:
+            parsed = rt.parse_ptcp_frame(payload)
+            return {
+                "frame_id": parsed["frame_id"],
+                "ptcp_sequence_id": parsed["sequence_id"],
             }
         return {"frame_id": fid}
     return {}
@@ -442,6 +491,62 @@ def test_l2_frames_tshark_and_our_inspector_agree(tmp_path, adapter, catalog):
     assert total_compared >= 60, (
         f"l2 侧字段级比对过少：{total_compared} —— 覆盖没落到实处"
     )
+
+
+def test_ptcp_alarm_fragmentation_agree_with_tshark_field_by_field(tmp_path, adapter, catalog):
+    """P5 Task 4：PTCP / Alarm ACK / 分片从「零告警」升级到字段级 tshark 交叉。
+
+    只筛 `frame_id_class` 为 PTCP / ALARM / FRAGMENTATION 的二层 op × variant，
+    逐帧比与我们 inspector 与 tshark 的同名字段：
+
+      · 分片：`pn_rt.frag_data_length` / `frag_status.more_follows` /
+        `frag_status.error` / `frag_status.fragment_number`；
+      · 报警（PN-RTA 头部，Data 与 ACK 都可观测）：`pn_io.alarm_dst_endpoint`
+        / `alarm_src_endpoint` / `send_seq_num` / `ack_seq_num`；
+      · PTCP：`pn_ptcp.sequence_id`。
+
+    门槛：三类的 our_key **至少各命中一次**（防止「映射表写了但从未真正
+    比对」的假通过）。
+    """
+    wanted = ("PTCP", "ALARM", "FRAGMENTATION")
+    entries = []
+    for entry in catalog.operations.values():
+        if "l2" not in entry.transports or _layer_of(entry) != LAYER_RT:
+            continue
+        for variant in entry.variants:
+            req, _ = _build_pair(adapter, entry, variant)
+            cls = rt.frame_id_class(int.from_bytes(req[:2], "big"))
+            if cls in wanted:
+                entries.append((entry.name, variant, entry, req, cls))
+    assert entries, "catalog 里没有 PTCP / Alarm / 分片条目？"
+
+    payloads = [req for _, _, _, req, _ in entries]
+    pcap = tmp_path / "pnio_paf.pcap"
+    _write_l2_pcap(pcap, payloads)
+    rows = _run_tshark_fields(pcap, _L2_FIELDS)
+    assert len(rows) == len(payloads), (
+        f"tshark 只解出 {len(rows)} 帧，应为 {len(payloads)}"
+    )
+
+    # 只比与三类相关的 our_key（跳过 frame_id / DCP / 循环字段）
+    class_keys = {
+        "PTCP": {"ptcp_sequence_id"},
+        "ALARM": {"alarm_dst_endpoint", "alarm_src_endpoint", "alarm_send_seq", "alarm_ack_seq"},
+        "FRAGMENTATION": {"frag_data_length", "more_follows", "frag_error", "fragment_number"},
+    }
+    paf_map = {k: v for k, v in _L2_MAP.items() if v in set().union(*class_keys.values())}
+    hit = {"PTCP": 0, "ALARM": 0, "FRAGMENTATION": 0}
+    for idx, (name, variant, entry, req, cls) in enumerate(entries):
+        row = rows[idx + 1]
+        ours = _our_l2_fields(entry, req)
+        filtered = {k: ours[k] for k in class_keys[cls] if k in ours}
+        compared = _assert_row_agrees(row, filtered, paf_map, label=f"{name}/{variant}")
+        hit[cls] += compared
+
+    for cls in wanted:
+        assert hit[cls] >= 1, (
+            f"{cls} 侧字段级比对为 0 —— 升级未落到实处（映射表或分派失效）"
+        )
 
 
 def test_rpc_frames_tshark_and_our_inspector_agree(tmp_path, adapter, catalog):

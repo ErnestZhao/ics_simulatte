@@ -359,29 +359,161 @@ def build_rt_frame(
 
 
 def parse_rt_frame(data: bytes) -> dict:
-    """解析一个 RT 帧，返回各字段。
+    """解析一个 RT 帧，**按 frameID 类别分派**到对应的线上布局。
 
-    返回的键：`frame_id` / `ioxs` / `data` / `cycle_counter` / `data_status` /
-    `transfer_status`。
+    P5 Task 4 起，本函数不再只对循环数据成立 —— 它先用 `frame_id_class`
+    判类别，再分派：
 
-    `data` 是**去掉 IOxS 字节之后**的循环数据；RT 头取自**帧尾 4 字节**
-    （实测结论，见模块 docstring）。
+      · `FRAGMENTATION`（0xFF8x）→ `parse_rt_frag_frame`；
+      · `ALARM`（0xFC01 / 0xFE01）→ `parse_rt_alarm_frame`；
+      · `PTCP`（0xFF0x / 0x00xx 散点）→ `parse_ptcp_frame`；
+      · 其余（RTC1 / RTC3 / RT_CLASS_UDP / OTHER / DCP）→ 循环数据读法：
+        返回 `frame_id` / `ioxs` / `data` / `cycle_counter` / `data_status` /
+        `transfer_status`（RT 头取自**帧尾 4 字节**，实测结论见模块 docstring）。
+
+    每个分支的返回字典都额外带一个 `frame_class` 键（= `frame_id_class`
+    的结果），调用方可据此判断该读哪组字段 —— 循环数据分支的既有键**逐字
+    节不变**，只是多了 `frame_class`。
     """
     payload = _check_bytes("RT 帧", data)
+    if len(payload) < FRAME_ID_LEN:
+        raise ValueError(f"RT 帧不足 {FRAME_ID_LEN} 字节：{len(payload)}")
+    frame_id = int.from_bytes(payload[:FRAME_ID_LEN], "big")
+    cls = frame_id_class(frame_id)
+    if cls == "FRAGMENTATION":
+        return parse_rt_frag_frame(payload)
+    if cls == "ALARM":
+        return parse_rt_alarm_frame(payload)
+    if cls == "PTCP":
+        return parse_ptcp_frame(payload)
     if len(payload) < FRAME_ID_LEN + IOXS_LEN + RT_HEADER_LEN:
         raise ValueError(
             f"RT 帧不足 {FRAME_ID_LEN + IOXS_LEN + RT_HEADER_LEN} 字节：{len(payload)}"
         )
     header_end = len(payload) - RT_HEADER_LEN
-    frame_id = struct.unpack(">H", payload[:FRAME_ID_LEN])[0]
     cycle_counter = struct.unpack(">H", payload[header_end : header_end + 2])[0]
     return {
         "frame_id": frame_id,
+        "frame_class": cls,
         "ioxs": payload[FRAME_ID_LEN],
         "data": payload[FRAME_ID_LEN + IOXS_LEN : header_end],
         "cycle_counter": cycle_counter,
         "data_status": payload[header_end + 2],
         "transfer_status": payload[header_end + 3],
+    }
+
+
+def parse_rt_frag_frame(data: bytes) -> dict:
+    """解析分片帧（FRAG_PDU，frameID 0xFF80–0xFF8F）。
+
+    线上布局（`build_rt_frag_frame` 的逆，tshark `dissect_FRAG_PDU_heur`）：
+
+        frameID(2, 大端) | FragDataLength(1) | FragStatus(1) | 数据(N)
+
+    `FragStatus` 拆位：bit7=`more_follows`、bit6=`error`、bit0-5=
+    `fragment_number`。返回 `frame_id` / `frame_class` / `frag_data_length` /
+    `more_follows` / `error` / `fragment_number` / `data`。
+    """
+    payload = _check_bytes("分片帧", data)
+    if len(payload) < FRAME_ID_LEN + 2:
+        raise ValueError(f"分片帧不足 {FRAME_ID_LEN + 2} 字节：{len(payload)}")
+    frame_id, frag_data_length, frag_status = struct.unpack(">HBB", payload[:4])
+    return {
+        "frame_id": frame_id,
+        "frame_class": "FRAGMENTATION",
+        "frag_data_length": frag_data_length,
+        "more_follows": bool(frag_status & FRAG_STATUS_MORE_FOLLOWS_BIT),
+        "error": bool(frag_status & FRAG_STATUS_ERROR_BIT),
+        "fragment_number": frag_status & FRAG_STATUS_NUMBER_MASK,
+        "data": payload[4:],
+    }
+
+
+def parse_rt_alarm_frame(data: bytes) -> dict:
+    """解析报警帧（PN-RTA，frameID 0xFC01 高 / 0xFE01 低）。
+
+    RTA 头 12 字节（`build_rt_alarm_frame` 的逆，帧首 frameID(2) 之后）：
+
+        DstEP(2) | SrcEP(2) | PDUType(1) | AddFlags(1) |
+        SendSeqNum(2) | AckSeqNum(2) | VarPartLen(2)
+
+    返回 `frame_id` / `frame_class` / `dst_ep` / `src_ep` / `pdu_version` /
+    `pdu_type` / `add_flags` / `send_seq` / `ack_seq` / `var_part_len`；
+    Data-RTA（`pdu_type == 1`）再解出 AlarmNotification 块的
+    `block_type` / `alarm_type` / `api` / `slot` / `subslot` /
+    `module_ident` / `submodule_ident` / `alarm_specifier`（块不足 26 字节则
+    跳过块字段，只回头部）。
+    """
+    payload = _check_bytes("报警帧", data)
+    if len(payload) < FRAME_ID_LEN + RTA_HEADER_LEN:
+        raise ValueError(
+            f"报警帧不足 RTA 头长 {FRAME_ID_LEN + RTA_HEADER_LEN} 字节：{len(payload)}"
+        )
+    frame_id = struct.unpack(">H", payload[:2])[0]
+    dst_ep, src_ep, type_byte, add_flags, send_seq, ack_seq = struct.unpack(
+        ">HHBBHH", payload[2:12]
+    )
+    var_part_len = struct.unpack(">H", payload[12:14])[0]
+    out = {
+        "frame_id": frame_id,
+        "frame_class": "ALARM",
+        "dst_ep": dst_ep,
+        "src_ep": src_ep,
+        "pdu_version": (type_byte >> 4) & 0x0F,
+        "pdu_type": type_byte & 0x0F,
+        "add_flags": add_flags,
+        "send_seq": send_seq,
+        "ack_seq": ack_seq,
+        "var_part_len": var_part_len,
+    }
+    block_min = 14 + 6 + ALARM_NOTIFICATION_BODY_LEN
+    if out["pdu_type"] == RTA_PDU_TYPE_DATA and len(payload) >= block_min:
+        block = payload[14:]
+        block_type, block_len, ver_high, ver_low = struct.unpack(">HHBB", block[:6])
+        body = block[6:]
+        alarm_type, api, slot, subslot = struct.unpack(">HIHH", body[:10])
+        module_ident, submodule_ident = struct.unpack(">II", body[10:18])
+        alarm_specifier = struct.unpack(">H", body[18:20])[0]
+        out.update(
+            {
+                "block_type": block_type,
+                "block_length": block_len,
+                "alarm_type": alarm_type,
+                "api": api,
+                "slot": slot,
+                "subslot": subslot,
+                "module_ident": module_ident,
+                "submodule_ident": submodule_ident,
+                "alarm_specifier": alarm_specifier,
+            }
+        )
+    return out
+
+
+def parse_ptcp_frame(data: bytes) -> dict:
+    """解析 PTCP 帧（时钟同步，frameID 0xFF0x / 0x00xx 散点）。
+
+    线上布局（`build_ptcp_frame` 的逆，tshark `packet-pn-ptcp.c`）：
+
+        frameID(2, 大端) | header(20) | TLV 块...
+
+    header 偏移 12 处是 2 字节大端的 `sequence_id`（tshark 的
+    `pn_ptcp.sequence_id`，P5-F4 订正：PTCP **有**可读字段）。返回
+    `frame_id` / `frame_class` / `sequence_id`；header 之后的 TLV 块由
+    上层按需再解（本层只保证到 sequence_id 的字段级交叉）。
+    """
+    payload = _check_bytes("PTCP 帧", data)
+    if len(payload) < FRAME_ID_LEN + PTCP_HEADER_LEN:
+        raise ValueError(
+            f"PTCP 帧不足 header 长 {FRAME_ID_LEN + PTCP_HEADER_LEN} 字节：{len(payload)}"
+        )
+    frame_id = struct.unpack(">H", payload[:2])[0]
+    seq_off = FRAME_ID_LEN + PTCP_SEQ_ID_OFFSET
+    sequence_id = struct.unpack(">H", payload[seq_off : seq_off + 2])[0]
+    return {
+        "frame_id": frame_id,
+        "frame_class": "PTCP",
+        "sequence_id": sequence_id,
     }
 
 

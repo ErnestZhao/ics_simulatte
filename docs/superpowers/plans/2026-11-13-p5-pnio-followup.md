@@ -109,7 +109,7 @@ Task 6 → Task 7 → Task 5（真样本扩边依赖前面解析器就位）。
 | **P5-F1** | 真设备 RPC 只有 **DCE/RPC 头字段（bytes 68/74）与 NDR 参数封装（bytes 80-99）走 LE**；PROFINET 块字段（bytes 100+）仍走 BE | Task 1 改动面缩到 4 个头字段 |
 | **P5-F2** | 默认 DREP 切 LE 会让既有 pnio golden 全红 → **默认不改**，只加 LE 变体参数 | Task 1 保留默认路径 |
 | **P5-F3** | CI runner 能 apt 装 tshark 但脆；**走 self_consistency 兜底** 为优 | Task 2 采用兜底方案 |
-| **P5-F4** | tshark 有 `pn_rt.frag*` / `pn_io.alarm_*` / `pn_io.ack_seq_num`；**PTCP 无独立字段** | Task 4 中 Alarm / 分片可升级，PTCP 保持登记 |
+| **P5-F4** | tshark 有 `pn_rt.frag_data_length` / `pn_rt.frag_status.*`（分片）、`pn_io.alarm_dst_endpoint` / `alarm_src_endpoint` / `send_seq_num` / `ack_seq_num`（报警 PN-RTA 头部）—— **订正：PTCP 也有可读字段 `pn_ptcp.sequence_id`**（初判「无独立字段」有误）| Task 4：Alarm / 分片 / PTCP **三类均**升级为字段级交叉 |
 | **P5-F5** | 内核 4 条规则已经 pnio mutation.yaml 别名到 3 个概念（code/length/address）；剩下 4 个声明性 | Task 7 二选一：扩容 vs 保持现状 |
 | **P5-F6** | codec bytes **encode 不 pad 到 size，decode 严格按 size 读** —— 不对称真实存在 | Task 6 需修 encode 侧 |
 
@@ -117,10 +117,10 @@ Task 6 → Task 7 → Task 5（真样本扩边依赖前面解析器就位）。
 
 | 任务 | 状态 | 提交 / 待提交 |
 |---|---|---|
-| Task 1 RPC LE-DREP 支持 | ☑ 已闭合 | `icsgen/protocols/pnio/rpc.py` 加 `drep` 参数 + 混合端序 UUID；`test_pnio_rpc.py` 6 新测；RPC 真样本并入主对拍 |
-| Task 2 CI 无 tshark 的等价断言 | ☑ 已闭合 | `tests/test_pnio_self_consistency.py`（5 测）+ P4 尾巴 #2 订正 |
-| Task 3 IOConnect 顶层观察 | ☑ 已闭合 | `_RPC_MAP` 加 `dcerpc.dg_seqnum`/`dcerpc.obj_id`（UUID→int）+ rpc.py docstring 订正 P4 尾巴 #3 |
-| Task 4 PTCP / Alarm / 分片字段升级 | ☒ 未开工 | — |
+| Task 1 RPC LE-DREP 支持 | ☑ 已闭合 | `c2cfc34`：`icsgen/protocols/pnio/rpc.py` 加 `drep` 参数 + 混合端序 UUID；`test_pnio_rpc.py` 6 新测；RPC 真样本并入主对拍 |
+| Task 2 CI 无 tshark 的等价断言 | ☑ 已闭合 | `c578990`：`tests/test_pnio_self_consistency.py`（5 测）+ P4 尾巴 #2 订正 |
+| Task 3 IOConnect 顶层观察 | ☑ 已闭合 | `8c954d0`：`_RPC_MAP` 加 `dcerpc.dg_seqnum`/`dcerpc.obj_id`（UUID→int）+ rpc.py docstring 订正 P4 尾巴 #3 |
+| Task 4 PTCP / Alarm / 分片字段升级 | ☑ 已闭合 | `rt.parse_rt_frame` 按类别分派 + 三个专用解析器；`_L2_MAP` 加 frag/alarm/ptcp 字段；`inspect.py` 分支显示；新测 `test_ptcp_alarm_fragmentation_agree_with_tshark_field_by_field`；订正 P5-F4（PTCP 有 `pn_ptcp.sequence_id`）|
 | Task 5 真样本扩边 | ☒ 未开工 | — |
 | Task 6 codec bytes 对称 | ☒ 未开工 | — |
 | Task 7 内核变异规则 | ☒ 未开工 | — |

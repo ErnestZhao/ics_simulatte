@@ -2,8 +2,9 @@
 
 按 `layout.layer` 分派：
 
-  · **RT 层**（循环 / 报警 / 分片 / PTCP）：`frameID(2) | IOxS(1) | 数据 | RT 头(4)`
-    —— 走 `rt.parse_rt_frame`；
+  · **RT 层**：按 frameID 类别分派（P5 Task 4）—— 循环数据
+    `frameID(2) | IOxS(1) | 数据 | RT 头(4)`、分片 `FRAG_PDU`、报警 `PN-RTA`、
+    PTCP 时钟同步均走 `rt.parse_rt_frame`（内部按类别转调对应解析器）；
   · **DCP 层**：二层 payload 是 `frameID(2) + DCP 报文` —— 剥掉 2 字节 frameID
     后走 `dcp.parse_dcp_header`；
   · **RPC / CM 与参数块层**：`DCE/RPC v4 头 + NDR + 块序列` —— 走
@@ -31,18 +32,53 @@ def _hex(value: bytes) -> str:
 def _inspect_rt(payload: bytes) -> FrameView:
     parsed = rt.parse_rt_frame(payload)
     frame_id = parsed["frame_id"]
+    cls = parsed.get("frame_class") or rt.frame_id_class(frame_id)
+    label = f"PROFINET RT 帧 frameID 0x{frame_id:04X}（{cls}）"
+    if cls == "FRAGMENTATION":
+        fields = (
+            FrameField("frameID", f"0x{frame_id:04X}（FRAGMENTATION）"),
+            FrameField("FragDataLength", str(parsed["frag_data_length"])),
+            FrameField("MoreFollows", "是" if parsed["more_follows"] else "否"),
+            FrameField("Error", "是" if parsed["error"] else "否"),
+            FrameField("FragmentNumber", str(parsed["fragment_number"])),
+            FrameField("分片数据", _hex(parsed["data"])),
+        )
+        return FrameView(summary=label, fields=fields)
+    if cls == "ALARM":
+        kind = {1: "Data-RTA", 2: "NACK", 3: "ACK", 4: "ERR"}.get(
+            parsed["pdu_type"], f"类型 {parsed['pdu_type']}"
+        )
+        fields = [
+            FrameField("frameID", f"0x{frame_id:04X}（ALARM）"),
+            FrameField("AlarmDstEndpoint", f"0x{parsed['dst_ep']:04X}"),
+            FrameField("AlarmSrcEndpoint", f"0x{parsed['src_ep']:04X}"),
+            FrameField("PDUType", kind),
+            FrameField("SendSeqNum", str(parsed["send_seq"])),
+            FrameField("AckSeqNum", str(parsed["ack_seq"])),
+        ]
+        if parsed["pdu_type"] == rt.RTA_PDU_TYPE_DATA and "alarm_type" in parsed:
+            fields += (
+                FrameField("AlarmType", f"0x{parsed['alarm_type']:04X}"),
+                FrameField("API", str(parsed["api"])),
+                FrameField("Slot", str(parsed["slot"])),
+                FrameField("Subslot", str(parsed["subslot"])),
+            )
+        return FrameView(summary=label, fields=tuple(fields))
+    if cls == "PTCP":
+        fields = (
+            FrameField("frameID", f"0x{frame_id:04X}（PTCP）"),
+            FrameField("SequenceID", str(parsed["sequence_id"])),
+        )
+        return FrameView(summary=label, fields=fields)
     fields = (
-        FrameField("frameID", f"0x{frame_id:04X}（{rt.frame_id_class(frame_id)}）"),
+        FrameField("frameID", f"0x{frame_id:04X}（{cls}）"),
         FrameField("IOxS", f"0x{parsed['ioxs']:02X}"),
         FrameField("CycleCounter", str(parsed["cycle_counter"])),
         FrameField("DataStatus", f"0x{parsed['data_status']:02X}"),
         FrameField("TransferStatus", f"0x{parsed['transfer_status']:02X}"),
         FrameField("循环数据", _hex(parsed["data"])),
     )
-    return FrameView(
-        summary=f"PROFINET RT 帧 frameID 0x{frame_id:04X}（{rt.frame_id_class(frame_id)}）",
-        fields=fields,
-    )
+    return FrameView(summary=label, fields=fields)
 
 
 def _inspect_dcp(payload: bytes) -> FrameView:

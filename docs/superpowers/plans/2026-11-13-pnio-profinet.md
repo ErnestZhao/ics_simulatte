@@ -1090,7 +1090,7 @@ def test_the_generated_frames_are_parsed_by_the_profinet_dissectors(tmp_path):
 | RT | 与 **Scapy** 的 `PNIORealTimeCyclicPDU` **逐字节一致**（⚠️ **勘误（2026-11-13 实施中实测）**：比较范围是**去掉 IOxS 字节之后**的 RTCPDU —— IOxS 字节**不与 Scapy 对拍**，见 Task 4）+ tshark 零告警 |
 | DCP | **tshark 字段级**断言（service_id / block_length / block_info / 名称值）+ Scapy 能解（当 dissector）|
 | RPC | 与 **Scapy** 的 `pnio_rpc` 块类逐字节一致 + tshark 零告警 |
-| PTCP / 报警ACK / 分片 | 只有 tshark 零告警 —— **单重校验，如实登记** |
+| PTCP / 报警ACK / 分片 | ✅ **P5 Task 4 升级为 tshark 字段级交叉**（分片 `pn_rt.frag*`、报警 `pn_io.alarm_dst/src_endpoint`+`send/ack_seq_num`、PTCP `pn_ptcp.sequence_id`）；字节层仍靠 tshark 零告警（Scapy 无类） |
 
 **变异白名单**：
 
@@ -1295,6 +1295,17 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
 4. **DCP Set 的 block_qualifier 语义未逐字节验证**：Scapy 与 tshark 都只有
    1 字节，语义未确证。
 5. **PTCP / 报警 ACK / 分片只有 tshark 单重校验**：Scapy 无类。
+   - ✅ **P5 Task 4 已升级为字段级 tshark 交叉**（2026-11-13）：`rt.parse_rt_frame`
+     按 `frame_id_class` 分派到 `parse_rt_frag_frame` / `parse_rt_alarm_frame` /
+     `parse_ptcp_frame`；`test_pnio_parser_consistency.py` 的 `_L2_MAP` 加分片
+     （`pn_rt.frag_data_length` / `frag_status.more_follows/error/fragment_number`）、
+     报警 PN-RTA 头部（`pn_io.alarm_dst_endpoint` / `alarm_src_endpoint` /
+     `send_seq_num` / `ack_seq_num`）、PTCP（`pn_ptcp.sequence_id`）字段，新测
+     `test_ptcp_alarm_fragmentation_agree_with_tshark_field_by_field` 逐字段对拍。
+     ⚠️ **订正 P5-F4**：初判「PTCP 无独立字段」有误 —— tshark 实际有
+     `pn_ptcp.sequence_id`，PTCP 不再保持登记。**未交叉项**：Data-RTA 块内
+     `alarm_type` / `alarm_specifier`（全零块上 tshark 读数有歧义，实测
+     `alarm_specifier` 报 1）仍靠零告警兜底。
 6. **codec 的 `bytes` 定长字段解码不对称**（规格 §1.6）：本期只加 `guid`，
    不改 `bytes` 的既有行为。
 7. **内核的变异规则只有四条字段类规则**（length/code/address/crc）——
