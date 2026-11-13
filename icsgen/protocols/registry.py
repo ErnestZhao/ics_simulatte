@@ -89,10 +89,33 @@ def _s7_info() -> ProtocolInfo:
     )
 
 
+def _pnio_info() -> ProtocolInfo:
+    """PROFINET IO 的注册信息。传输名取自 catalog，避免第二事实源。
+
+    `coverage_threshold` 是 60 —— catalog 的 30 个操作共 84 条覆盖条目
+    （24 带参 × 3 + 6 无参 × 2），留 24 条余量。
+
+    PROFINET 跑二层（EtherType 0x8892）与 UDP 34964，两种传输由 catalog
+    的 per-op `transports` 区分（裁定 P4-10）。
+    """
+    from .pnio.adapter import CATALOG_PATH, load_pnio_adapter
+
+    catalog = load_catalog(CATALOG_PATH)
+    return ProtocolInfo(
+        name=catalog.protocol,
+        summary="PROFINET IO（RT / DCP / RPC-CM）",
+        transports=catalog.transports,
+        catalog_path=CATALOG_PATH,
+        adapter_factory=load_pnio_adapter,
+        coverage_threshold=60,
+    )
+
+
 #: 已注册协议。新增协议在此登记一行即可。
 _REGISTRY: dict[str, ProtocolInfo] = {
     "enip": _enip_info(),
     "modbus": _modbus_info(),
+    "pnio": _pnio_info(),
     "s7": _s7_info(),
 }
 

@@ -14,7 +14,7 @@ from icsgen.protocols.registry import (
 
 
 def test_registry_lists_registered_protocols():
-    assert [info.name for info in available_protocols()] == ["enip", "modbus", "s7"]
+    assert [info.name for info in available_protocols()] == ["enip", "modbus", "pnio", "s7"]
 
 
 def test_registry_entry_exposes_catalog_stats():

@@ -509,8 +509,8 @@ def test_registry_adapter_is_usable():
     assert len(adapter.operations) == 24
 
 
-def test_registry_lists_the_three_protocols():
-    assert [info.name for info in available_protocols()] == ["enip", "modbus", "s7"]
+def test_registry_lists_the_registered_protocols():
+    assert [info.name for info in available_protocols()] == ["enip", "modbus", "pnio", "s7"]
 
 
 def test_catalog_has_68_coverage_entries():
