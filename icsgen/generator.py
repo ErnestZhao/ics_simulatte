@@ -16,7 +16,7 @@ from .protocols.base import BuildContext, ProtocolAdapter
 from .spec.model import Scenario
 from .transport.link import encapsulate
 from .transport.session import TcpSession
-from .transport.spec import TransportSpec
+from .transport.spec import KIND_NAMES, TransportSpec
 
 #: Modbus MBAP 的事务 id 占 2 字节，越界要回绕而不是崩掉
 _TRANSACTION_ID_MODULO = 0x10000
@@ -49,7 +49,7 @@ def build_dataset(
         ctx = BuildContext(
             transaction_id=index % _TRANSACTION_ID_MODULO,
             unit_id=0xFF,
-            transport="rtu" if spec.kind == "serial" else "tcp",
+            transport=KIND_NAMES[spec.kind],
             seed=index,
         )
         frame = adapter.build(op, ctx)
@@ -57,7 +57,7 @@ def build_dataset(
         artifact = Artifact(
             id=f"{op.op}#{index + 1:03d}",
             protocol=adapter.name,
-            transport="rtu" if spec.kind == "serial" else "tcp",
+            transport=KIND_NAMES[spec.kind],
             op=op.op,
             variant=op.variant.value,
             tier=op.tier.value if op.tier is not None else "legit",

@@ -8,8 +8,14 @@ from typing import Any, Mapping
 #: 未指定源端口时的起始端口，后续按会话递增
 DEFAULT_SOURCE_PORT = 40001
 
-#: 传输种类：tcp / udp / serial
-TRANSPORT_KINDS = ("tcp", "udp", "serial")
+#: 传输种类：tcp / udp / serial / l2
+TRANSPORT_KINDS = ("tcp", "udp", "serial", "l2")
+
+#: 二层帧的缺省 EtherType —— PROFINET IO 的 RT/DCP/PTCP 都是 0x8892。
+DEFAULT_ETHER_TYPE = 0x8892
+
+#: kind → 数据集里记录的传输名。serial 在数据集里叫 rtu（沿用 P1 的口径）。
+KIND_NAMES = {"tcp": "tcp", "udp": "udp", "serial": "rtu", "l2": "l2"}
 
 #: 会话形态：full = 握手 + 数据 + 挥手；data = 只发数据段
 SESSION_MODES = ("full", "data")
@@ -27,6 +33,7 @@ class TransportSpec:
     mac_src: str = "02:00:00:00:00:01"
     mac_dst: str = "02:00:00:00:00:02"
     vlan_id: int | None = None
+    ether_type: int = DEFAULT_ETHER_TYPE
     session: str = "full"
 
     def __post_init__(self) -> None:

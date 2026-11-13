@@ -16,7 +16,7 @@ from ..spec.catalog import Catalog, load_catalog
 from .base import ProtocolAdapter
 
 #: catalog 里的传输名 → TransportSpec.kind
-_TRANSPORT_KINDS = {"tcp": "tcp", "rtu": "serial"}
+_TRANSPORT_KINDS = {"tcp": "tcp", "udp": "udp", "rtu": "serial", "l2": "l2"}
 
 
 @dataclass(frozen=True)

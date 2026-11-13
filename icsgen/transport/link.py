@@ -58,6 +58,15 @@ def encapsulate(
     ip = IP(src=transport.src_ip, dst=transport.dst_ip)
     sport = transport.sport if transport.sport is not None else DEFAULT_SOURCE_PORT
 
+    if transport.kind == "l2":
+        # 二层帧：只有 Ethernet II 头 —— PROFINET 的 RT/DCP/PTCP 直接跑在
+        # 以太网上，不带 IP/TCP/UDP 封装。
+        ether = Ether(src=transport.mac_src, dst=transport.mac_dst, type=transport.ether_type)
+        if transport.vlan_id is not None:
+            ether = Ether(src=transport.mac_src, dst=transport.mac_dst, type=0x8100)
+            ether = ether / Dot1Q(vlan=transport.vlan_id)
+        return bytes(ether / payload)
+
     if transport.kind == "tcp":
         layer = TCP(sport=sport, dport=transport.dport, seq=seq, ack=ack, flags=flags)
     elif transport.kind == "udp":

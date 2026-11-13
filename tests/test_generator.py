@@ -351,7 +351,7 @@ def test_udp_dataset_pairs_request_and_response(tmp_path):
         operations=(Operation(op="modbus.read_holding_registers", params={"quantity": 3}),),
     )
     root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo")
-    packets = rdpcap(str(root / "legit" / "modbus_tcp" / "session.pcap"))
+    packets = rdpcap(str(root / "legit" / "modbus_udp" / "session.pcap"))
     # 一次操作 = 请求 + 应答两包，没有握手也没有挥手
     assert len(packets) == 2
     assert all(UDP in packet for packet in packets)
@@ -365,12 +365,11 @@ def test_udp_dataset_pairs_request_and_response(tmp_path):
     assert bytes(request[UDP].payload)[7] == 0x03
 
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    # 链路类型记在 manifest 的传输块里：产物的 transport 字段是协议的
-    # 传输名（tcp/rtu，指 MBAP 还是 CRC 组帧），链路是 TCP 还是 UDP
-    # 由这一块说了算。
+    # 链路类型记在 manifest 的传输块里；产物的 transport 字段记的是链路
+    # 名字（tcp/udp/rtu/l2）—— UDP 链路不再被写成 tcp。
     assert manifest["transport"]["kind"] == "udp"
     entry = manifest["artifacts"][0]
-    assert entry["transport"] == "tcp"
+    assert entry["transport"] == "udp"
     assert entry["pcap_index"] == 0
     assert entry["pcap_resp_index"] == 1
 
