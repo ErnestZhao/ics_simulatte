@@ -458,3 +458,32 @@ def test_array_of_guid_decodes_back_to_bytes_elements():
     encoded = encode(fields, {"uuids": [first, second]})
     assert encoded == first + second
     assert decode(fields, encoded) == {"uuids": [first, second]}
+
+
+def test_guid_rejects_an_integer_instead_of_padding_it_with_zeros():
+    """整数必须被拒 —— bytes(16) 会造出 16 个零字节并通过长度校验，
+    那正是「静默补零造出说不清来源的字节」。"""
+    fields = (Field("ar_uuid", "guid"),)
+    # 先钉住类型本身是已知且可编码的 —— 否则「未知字段类型」也会抛
+    # CodecError，下面的断言就成了空转。
+    assert encode(fields, {"ar_uuid": bytes(16)}) == bytes(16)
+    # 整数若被放行，bytes(16) 就会静默变成 16 个零字节 —— ARUUID 全零。
+    with pytest.raises(CodecError):
+        encode(fields, {"ar_uuid": 16})
+
+
+def test_array_of_guid_rejects_an_element_that_is_not_sixteen_bytes():
+    """元素长度不符同样要报错 —— 补零会造出说不清来源的字节。"""
+    fields = (Field("uuids", "array[guid]", count=1),)
+    with pytest.raises(CodecError, match="guid 必须是 16 字节，收到 15 字节"):
+        encode(fields, {"uuids": [b"\x00" * 15]})
+
+
+def test_array_of_guid_reports_short_data():
+    """声明的元素数多于数据时报 DecodeError —— 不能读出半个 UUID。"""
+    fields = (Field("uuids", "array[guid]", count=2),)
+    # 先钉住类型本身是已知且可解码的 —— 否则「未知字段类型」同样抛
+    # DecodeError，下面的断言就成了空转。
+    assert decode(fields, bytes(32)) == {"uuids": [bytes(16), bytes(16)]}
+    with pytest.raises(DecodeError):
+        decode(fields, bytes(16))
