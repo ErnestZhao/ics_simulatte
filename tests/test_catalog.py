@@ -256,6 +256,91 @@ def test_coverage_count_uses_each_operation_s_own_transports():
     assert catalog.coverage_count() == 3
 
 
+def test_coverage_count_counts_each_declared_transport():
+    """一个 op 声明两个传输时按 2 条算。"""
+    catalog = Catalog(
+        protocol="demo",
+        transports=("l2", "udp"),
+        operations={
+            "a": OperationEntry(name="a", layout="x", variants=["normal"], transports=["l2", "udp"]),
+        },
+    )
+    assert catalog.coverage_count() == 2
+
+
+def test_load_catalog_rejects_transport_outside_catalog(tmp_path):
+    """op 声明的传输必须是目录全局传输的子集。
+
+    传输名写错时覆盖条目数不会失真（只看 len），错误会一路留到生成阶段
+    才炸 —— 那时堆栈指向生成器而不是 catalog。
+    """
+    content = {
+        "protocol": "demo",
+        "transports": ["l2", "udp"],
+        "operations": [
+            {"name": "demo.typo_op", "layout": "x", "variants": ["normal"], "transports": ["upd"]},
+        ],
+    }
+    path = _write(tmp_path, "catalog.yaml", content)
+    with pytest.raises(ValueError) as excinfo:
+        load_catalog(path)
+    message = str(excinfo.value)
+    assert "demo.typo_op" in message
+    assert "upd" in message
+
+
+def test_load_catalog_rejects_empty_transports(tmp_path):
+    """空列表不等于「未声明」—— 它会让覆盖条目数静默少算。
+
+    「忘写」这条路已经被 YAML 里裸写 `transports:`（解析成 None）覆盖，
+    所以空列表只能是错误。
+    """
+    content = {
+        "protocol": "demo",
+        "transports": ["l2", "udp"],
+        "operations": [
+            {"name": "demo.empty_op", "layout": "x", "variants": ["normal"], "transports": []},
+        ],
+    }
+    path = _write(tmp_path, "catalog.yaml", content)
+    with pytest.raises(ValueError) as excinfo:
+        load_catalog(path)
+    assert "demo.empty_op" in str(excinfo.value)
+
+
+def test_load_catalog_rejects_duplicate_transports(tmp_path):
+    """重复的传输会重复计数，把覆盖条目数静默抬高。"""
+    content = {
+        "protocol": "demo",
+        "transports": ["l2", "udp"],
+        "operations": [
+            {"name": "demo.dup_op", "layout": "x", "variants": ["normal"], "transports": ["l2", "l2"]},
+        ],
+    }
+    path = _write(tmp_path, "catalog.yaml", content)
+    with pytest.raises(ValueError) as excinfo:
+        load_catalog(path)
+    assert "demo.dup_op" in str(excinfo.value)
+
+
+def test_load_catalog_accepts_bare_transports_key(tmp_path):
+    """YAML 里裸写 `transports:`（冒号后无值）是「未声明」，不是错误。"""
+    p = tmp_path / "catalog.yaml"
+    p.write_text(
+        "protocol: demo\n"
+        "transports: [l2, udp]\n"
+        "operations:\n"
+        "  - name: demo.bare_op\n"
+        "    layout: x\n"
+        "    variants: [normal]\n"
+        "    transports:\n",
+        encoding="utf-8",
+    )
+    catalog = load_catalog(p)
+    assert catalog.get("demo.bare_op").transports is None
+    assert catalog.coverage_count() == 2
+
+
 def test_validate_operations_context_appears_in_message(tmp_path):
     cat_path = _write(tmp_path, "catalog.yaml", CATALOG)
     catalog = load_catalog(cat_path)

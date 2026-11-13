@@ -136,12 +136,40 @@ def _check_params_schema(entry: OperationEntry, path: Path) -> None:
         _check_default(entry, param, schema, path)
 
 
+def _check_transports(entry: OperationEntry, allowed: tuple[str, ...], path: Path) -> None:
+    """操作声明的传输必须是目录全局传输的子集。
+
+    传输名写错时覆盖条目数不会失真（只看 len），错误会一路留到生成阶段
+    才炸 —— 那时堆栈指向生成器而不是 catalog。
+
+    空列表不是「未声明」而是错误：它是唯一会让覆盖条目数静默少算的输入
+    （「忘写」已经由 YAML 里裸写 `transports:` → None 覆盖）。
+    """
+    if entry.transports is None:
+        return
+    if not entry.transports:
+        raise ValueError(
+            f"catalog {path} 中操作 {entry.name!r} 的 transports 是空列表 —— 不声明就省略该字段"
+        )
+    unknown = [t for t in entry.transports if t not in allowed]
+    if unknown:
+        raise ValueError(
+            f"catalog {path} 中操作 {entry.name!r} 声明了目录未列出的传输 {unknown}，"
+            f"目录的传输是 {list(allowed)}"
+        )
+    if len(set(entry.transports)) != len(entry.transports):
+        raise ValueError(
+            f"catalog {path} 中操作 {entry.name!r} 的 transports 有重复项 {entry.transports}"
+        )
+
+
 def load_catalog(path: Path) -> Catalog:
     """从 YAML 文件加载 catalog。"""
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     model = CatalogModel.model_validate(raw)
     for entry in model.operations:
         _check_params_schema(entry, path)
+        _check_transports(entry, tuple(model.transports), path)
     operations = {entry.name: entry for entry in model.operations}
     if len(operations) != len(model.operations):
         raise ValueError(f"catalog {path} 中存在重复的操作名")
