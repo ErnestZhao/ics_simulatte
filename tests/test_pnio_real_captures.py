@@ -43,7 +43,7 @@
 字段。这**不**是「双侧永远缺席」的假通过 —— 那种情况由
 `test_pnio_parser_consistency` 的两个 sanity 门槛（our_key 至少被我们解出
 过一次 / tshark 侧字段名必须在 `-G fields` 里注册）在**合成侧**已经堵掉；
-本文件在**真实侧**另设「至少 15 帧、40 字段」的门槛。
+本文件在**真实侧**另设「至少 15 帧、260 字段」的门槛（P5 结项清单 #9）。
 
 本机跑；CI 无 tshark 或无样本时 skip。样本本身不进 git（`datasets/` 属
 本机的采集缓存），CI 上此路空跑不阻塞 P4。
@@ -51,8 +51,10 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -108,6 +110,8 @@ _TS_FIELDS = [
     "dcerpc.pkt_type",
     "dcerpc.opnum",
     "dcerpc.dg_frag_len",
+    "dcerpc.dg_seqnum",
+    "dcerpc.obj_id",
     "pn_io.seq_number",
     "pn_io.api",
     "pn_io.slot_nr",
@@ -131,6 +135,8 @@ _FIELD_MAP = {
     "dcerpc.pkt_type": "ptype",
     "dcerpc.opnum": "opnum",
     "dcerpc.dg_frag_len": "fragment_length",
+    "dcerpc.dg_seqnum": "sequence_number",
+    "dcerpc.obj_id": "object_id",
     "pn_io.seq_number": "seq_number",
     "pn_io.api": "api",
     "pn_io.slot_nr": "slot_nr",
@@ -246,6 +252,12 @@ def _our_rpc_fields(payload: bytes) -> dict[str, int]:
         "ptype": stub["ptype"],
         "opnum": stub["opnum"],
         "fragment_length": stub["fragment_length"],
+        # P5 结项 #9：把 Task 3 的「跨协议间接观察」从自造字节扩到**真设备
+        # 字节** —— IOConnect 顶层 sequence / object UUID 槽由通用 DCE/RPC 层的
+        # `dcerpc.dg_seqnum` / `dcerpc.obj_id` 观察（UUID 折成 128-bit int，
+        # 与 `test_pnio_parser_consistency` 同约定）。
+        "sequence_number": stub["sequence_number"],
+        "object_id": uuid.UUID(stub["object_id"]).int,
     }
     if stub["opnum"] in (rpc.OPNUM_READ, rpc.OPNUM_WRITE, rpc.OPNUM_READ_IMPLICIT):
         try:
@@ -268,6 +280,24 @@ def _norm_int(value: str) -> int | None:
         return int(s, 0)
     except ValueError:
         return None
+
+
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+
+
+def _norm_field(value: str) -> int | None:
+    """归一 tshark 字段：整数与 UUID 串都折成 int；解不出返回 None。
+
+    `dcerpc.obj_id` 给的是 `dea00000-6c97-…` 形式的 UUID 串，`_norm_int`
+    对它会返回 None（于是被跳过）—— 必须转成 128-bit int 才能与
+    `_our_rpc_fields` 里的 `object_id` 对上。
+    """
+    s = (value or "").strip()
+    if not s:
+        return None
+    if _UUID_RE.fullmatch(s):
+        return int(s.replace("-", ""), 16)
+    return _norm_int(s)
 
 
 def _run_tshark_fields(pcap: Path, fields: list[str]) -> dict[int, dict[str, str]]:
@@ -323,8 +353,10 @@ def test_real_profinet_captures_agree_between_tshark_and_our_inspector():
     两份合起来才是尾巴 #1 的完整闭合。
 
     门槛：
-      · 至少 **15 帧** PROFINET 载荷参与比对（当前样本约 40+）；
-      · 至少 **40 处**字段级一致（当前样本约 100+）；
+      · 至少 **15 帧** PROFINET 载荷参与比对（当前样本 49 帧）；
+      · 至少 **260 处**字段级一致（当前样本 262：44 帧 DCP 头部 5 字段 +
+        5 帧真设备 RPC 的桩头 / 读写块 / 两个顶层槽）；
+      · `dcerpc.dg_seqnum` / `dcerpc.obj_id` 在真字节上至少交叉 **10** 处；
       · 每帧比对里 tshark 与我们的读值必须**逐个相等**，否则 assert 报错
         指名 label / 帧号 / 字段名 / 两侧数值。
     """
@@ -334,6 +366,7 @@ def test_real_profinet_captures_agree_between_tshark_and_our_inspector():
 
     total_compared = 0
     frames_compared = 0
+    slot_compared = 0  # dg_seqnum / obj_id 的命中数（真设备 RPC 桩的两槽）
     per_capture_frames: dict[str, int] = {}
 
     for label, pcap in caps:
@@ -354,7 +387,7 @@ def test_real_profinet_captures_agree_between_tshark_and_our_inspector():
             tshark_row = rows.get(idx, {})
             row_matched_any = False
             for ts_field, our_key in _FIELD_MAP.items():
-                tv = _norm_int(tshark_row.get(ts_field, ""))
+                tv = _norm_field(tshark_row.get(ts_field, ""))
                 ov = ours.get(our_key)
                 if tv is None or ov is None:
                     continue
@@ -363,6 +396,8 @@ def test_real_profinet_captures_agree_between_tshark_and_our_inspector():
                     f"tshark={tv!r} (0x{tv:x}) vs 我们={ov!r} (0x{ov:x})"
                 )
                 total_compared += 1
+                if ts_field in ("dcerpc.dg_seqnum", "dcerpc.obj_id"):
+                    slot_compared += 1
                 row_matched_any = True
             if row_matched_any:
                 hit += 1
@@ -373,8 +408,16 @@ def test_real_profinet_captures_agree_between_tshark_and_our_inspector():
     assert frames_compared >= 15, (
         f"参与比对的 PROFINET 帧太少：{frames_compared} —— 每帧命中数：{per_capture_frames}"
     )
-    assert total_compared >= 40, (
-        f"字段级一致总数太少：{total_compared} —— 每帧命中数：{per_capture_frames}"
+    # P5 结项清单 #9 的硬门槛：字段级一致数 ≥ **260**（当前实测 262）。
+    # 组成：44 帧 DCP（头部 5 字段）+ 5 帧真设备 RPC（含 LE-DREP 桩头、
+    # 读写块、以及 `dg_seqnum` / `obj_id` 两个顶层槽）。
+    assert total_compared >= 260, (
+        f"字段级一致总数不足 260：{total_compared} —— 每帧命中数：{per_capture_frames}"
+    )
+    # 新增的两个顶层槽必须在**真字节**上真被比对到（2 字段 × 5 RPC 帧），
+    # 否则上面的 260 会靠旧字段凑数、Task 3 的跨协议观察并未落到真样本。
+    assert slot_compared >= 10, (
+        f"dg_seqnum / obj_id 在真设备 RPC 上交叉过少：{slot_compared}（应 ≥ 10）"
     )
 
 
