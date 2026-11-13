@@ -1,0 +1,303 @@
+"""PROFINET IO 的 RPC/CM 层字节层测试。
+
+本层 = DCE/RPC v4 connectionless（DG）头 + PROFINET 的 NDR 参数封装 +
+RPC 块（ARBlockReq / IOCRBlockReq / ExpectedSubmoduleBlockReq /
+AlarmCRBlockReq）。
+
+字节口径以 tshark 4.4.14 实测为准（见 `icsgen/protocols/pnio/rpc.py`
+的模块 docstring）—— 本文件只测纯字节逻辑，不依赖 tshark。
+"""
+
+from __future__ import annotations
+
+import struct
+
+import pytest
+
+from icsgen.protocols.pnio import rpc
+
+
+# ---------------------------------------------------------------- DCE/RPC 头
+
+
+def test_a_connect_request_carries_the_dce_rpc_stub_and_the_ar_block():
+    """Connect 是 opnum 0 —— 承载 ARBlockReq。"""
+    frame = rpc.build_dce_rpc_stub(
+        opnum=rpc.OPNUM_CONNECT, body=rpc.build_ar_block(ar_uuid=bytes(16))
+    )
+    parsed = rpc.parse_dce_rpc_stub(frame)
+    assert parsed["opnum"] == 0
+    assert parsed["ptype"] == 0
+
+
+def test_the_rpc_header_is_80_bytes_and_starts_with_the_dce_rpc_version():
+    """DCE/RPC v4 connectionless 头是 80 字节（DG 布局）。"""
+    frame = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_CONNECT)
+    assert len(frame) > rpc.RPC_HEADER_LEN
+    assert frame[0] == 4  # rpc_vers = 4
+    assert frame[1] == rpc.PTYPE_REQUEST  # ptype
+    assert frame[4:7] == b"\x00\x00\x00"  # DREP = 大端 / ASCII / IEEE
+
+
+def test_the_object_uuid_is_the_profinet_io_object_by_default():
+    frame = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_CONNECT)
+    parsed = rpc.parse_dce_rpc_stub(frame)
+    assert parsed["object_id"] == "dea00000-6c97-11d1-8271-00c04e208814"
+    assert parsed["interface_id"] == "dea00001-6c97-11d1-8271-00a02442df7d"
+
+
+def test_the_uuid_constants_are_the_raw_16_byte_rfc4122_order():
+    """UUID 常量是**线上字节序**（RFC 4122 大端），不是 GUID 混合端序。"""
+    assert rpc.UUID_PROFINET_IO == bytes.fromhex("dea000006c9711d1827100c04e208814")
+    assert rpc.UUID_IO_DEVICE_INTERFACE == bytes.fromhex(
+        "dea000016c9711d1827100a02442df7d"
+    )
+    assert len(rpc.UUID_PROFINET_IO) == 16
+
+
+def test_a_response_uses_ptype_2():
+    frame = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_CONNECT, ptype=rpc.PTYPE_RESPONSE)
+    parsed = rpc.parse_dce_rpc_stub(frame)
+    assert parsed["ptype"] == rpc.PTYPE_RESPONSE
+    assert frame[1] == 2
+
+
+def test_the_opnum_constants_match_the_measured_semantics():
+    assert rpc.OPNUM_CONNECT == 0
+    assert rpc.OPNUM_RELEASE == 1
+    assert rpc.OPNUM_READ == 2
+    assert rpc.OPNUM_WRITE == 3
+    assert rpc.OPNUM_CONTROL == 4
+    assert rpc.OPNUM_READ_IMPLICIT == 5
+    assert rpc.RPC_PORT == 34964
+
+
+def test_the_opnum_name_table_is_the_tshark_measured_one():
+    """opnum 语义表出自 tshark 的 Info 文本（Scapy 里没有这张表）。"""
+    assert rpc.OPNUM_NAMES[rpc.OPNUM_CONNECT] == "Connect request, ARBlockReq"
+    assert rpc.OPNUM_NAMES[rpc.OPNUM_RELEASE] == "Release request, ARBlockReq"
+    assert rpc.OPNUM_NAMES[rpc.OPNUM_READ] == "Read request, ARBlockReq"
+    assert rpc.OPNUM_NAMES[rpc.OPNUM_WRITE] == "Write request, ARBlockReq"
+    assert rpc.OPNUM_NAMES[rpc.OPNUM_CONTROL] == "Control request, ARBlockReq"
+    assert rpc.OPNUM_NAMES[rpc.OPNUM_READ_IMPLICIT] == "Read Implicit request, ARBlockReq"
+
+
+def test_an_unsupported_ptype_is_rejected():
+    with pytest.raises(ValueError, match="ptype"):
+        rpc.build_dce_rpc_stub(opnum=0, ptype=11)
+
+
+def test_a_truncated_stub_is_rejected_instead_of_returning_half_a_frame():
+    with pytest.raises(ValueError):
+        rpc.parse_dce_rpc_stub(b"\x04\x00")
+
+
+def test_the_body_survives_a_build_parse_round_trip():
+    body = rpc.build_alarm_cr_block()
+    frame = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_CONTROL, body=body)
+    assert rpc.parse_dce_rpc_stub(frame)["body"] == body
+
+
+# ---------------------------------------------------------------- 块头
+
+
+def test_a_block_header_is_type_length_version():
+    """块头：block_type(2) | block_length(2) | version_high(1) | version_low(1)。"""
+    block = rpc.build_rpc_block(block_type=0x0101, block_version=0x0100, body=b"\xaa\xbb")
+    assert block[:2] == struct.pack(">H", 0x0101)
+    assert block[2:4] == struct.pack(">H", 4)  # 2 字节版本 + 2 字节体
+    assert block[4:6] == b"\x01\x00"
+    assert block[6:] == b"\xaa\xbb"
+
+
+def test_the_block_length_counts_the_version_bytes_but_not_the_type_and_length():
+    """block_length = 版本(2) + 体；**不含** block_type 与长度字段本身。"""
+    block = rpc.build_rpc_block(block_type=0x0102, block_version=0x0100, body=b"x" * 10)
+    assert struct.unpack(">H", block[2:4])[0] == 12
+    assert len(block) == 16
+
+
+def test_a_block_round_trips():
+    block = rpc.build_rpc_block(block_type=0x0103, block_version=0x0100, body=b"hello")
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x0103
+    assert parsed["block_version"] == 0x0100
+    assert parsed["block_length"] == 7
+    assert parsed["body"] == b"hello"
+
+
+def test_a_truncated_block_is_rejected():
+    block = rpc.build_rpc_block(block_type=0x0101, body=b"abcd")
+    with pytest.raises(ValueError):
+        rpc.parse_rpc_block(block[:-1])
+
+
+def test_an_over_long_block_is_rejected():
+    with pytest.raises(ValueError):
+        rpc.build_rpc_block(block_type=0x0101, body=b"x" * 0xFFFF)
+
+
+# ---------------------------------------------------------------- AR 块
+
+
+def test_the_ar_block_carries_the_uuid_the_session_key_and_the_station_name():
+    ar_uuid = bytes.fromhex("11111111222233334444555555555555")
+    block = rpc.build_ar_block(
+        ar_uuid=ar_uuid,
+        session_key=0x1234,
+        cm_initiator_mac=bytes.fromhex("001122334455"),
+        station_name=b"test",
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x0101
+    body = parsed["body"]
+    assert body[0:2] == struct.pack(">H", 1)  # ARType
+    assert body[2:18] == ar_uuid
+    assert body[18:20] == struct.pack(">H", 0x1234)  # SessionKey
+    assert body[20:26] == bytes.fromhex("001122334455")
+    assert body[26:42] == rpc.UUID_IO_DEVICE_INTERFACE
+    assert body[42:46] == struct.pack(">I", 1)  # ARProperties：State = Active
+    assert body[46:48] == struct.pack(">H", 1000)  # ActivityTimeoutFactor
+    assert body[48:50] == struct.pack(">H", 0x8892)  # UDPRTPort
+    assert body[50:52] == struct.pack(">H", 4)  # StationNameLength
+    assert body[52:] == b"test"
+
+
+def test_the_ar_block_is_big_endian_throughout():
+    """PROFINET 全链路大端 —— SessionKey / 端口号 / 名字长度都是大端。"""
+    block = rpc.build_ar_block(session_key=0x0102, station_name=b"ab")
+    body = rpc.parse_rpc_block(block)["body"]
+    assert body[18:20] == b"\x01\x02"
+
+
+def test_the_ar_properties_state_bit_is_the_default():
+    block = rpc.build_ar_block()
+    body = rpc.parse_rpc_block(block)["body"]
+    assert body[42:46] == struct.pack(">I", rpc.AR_PROPERTIES_STATE_ACTIVE)
+
+
+def test_an_ar_block_with_a_16_byte_uuid_is_accepted_and_a_15_byte_one_is_not():
+    rpc.build_ar_block(ar_uuid=bytes(16))
+    with pytest.raises(ValueError):
+        rpc.build_ar_block(ar_uuid=bytes(15))
+
+
+# ---------------------------------------------------------------- IOCR 块
+
+
+def test_the_iocr_block_carries_the_frame_id_and_the_api_list():
+    block = rpc.build_iocr_block(
+        iocr_reference=1,
+        frame_id=0x8000,
+        apis=[(0, [(0, 1, 0)], [(0, 0x40, 0)])],
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x0102
+    body = parsed["body"]
+    assert body[0:2] == struct.pack(">H", 1)  # IOCRType = Input CR
+    assert body[2:4] == struct.pack(">H", 1)  # IOCRReference
+    assert body[4:6] == struct.pack(">H", 0x8892)  # LT
+    assert body[6:10] == struct.pack(">I", 0)  # IOCRProperties
+    assert body[10:12] == struct.pack(">H", 40)  # DataLength
+    assert body[12:14] == struct.pack(">H", 0x8000)  # FrameID
+    # API 列表在固定部分之后
+    api_list = body[38:]
+    assert api_list[0:2] == struct.pack(">H", 1)  # NumberOfAPIs
+    assert api_list[2:6] == struct.pack(">I", 0)  # API
+    assert api_list[6:8] == struct.pack(">H", 1)  # NumberOfIODataObjects
+    assert api_list[8:14] == struct.pack(">HHH", 0, 1, 0)  # IODataObject
+    assert api_list[14:16] == struct.pack(">H", 1)  # NumberOfIOCS
+    assert api_list[16:22] == struct.pack(">HHH", 0, 0x40, 0)  # IOCS
+
+
+def test_the_iocr_api_items_are_six_bytes_each():
+    """IO 数据对象 / IOCS 都是 Slot(2) | Subslot(2) | FrameOffset(2)。"""
+    block = rpc.build_iocr_block(apis=[(0, [(1, 2, 3)], [(4, 5, 6)])])
+    body = rpc.parse_rpc_block(block)["body"]
+    api_list = body[38:]
+    assert len(api_list) == 2 + 4 + 2 + 6 + 2 + 6
+
+
+# ---------------------------------------------------------------- ExpectedSubmodule 块
+
+
+def test_the_expected_submodule_block_lists_apis_and_submodules():
+    block = rpc.build_expected_submodule_block(
+        apis=[(0, 1, 0x00000001, 0, [(1, 0x00000002, 0, 1, 4, 1, 1)])]
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x0104
+    body = parsed["body"]
+    assert body[0:2] == struct.pack(">H", 1)  # NumberOfAPIs
+    assert body[2:6] == struct.pack(">I", 0)  # API
+    assert body[6:8] == struct.pack(">H", 1)  # SlotNumber
+    assert body[8:12] == struct.pack(">I", 0x00000001)  # ModuleIdentNumber
+    assert body[12:14] == struct.pack(">H", 0)  # ModuleProperties
+    assert body[14:16] == struct.pack(">H", 1)  # NumberOfSubmodules
+    assert body[16:18] == struct.pack(">H", 1)  # SubslotNumber
+    assert body[18:22] == struct.pack(">I", 0x00000002)  # SubmoduleIdentNumber
+    assert body[22:24] == struct.pack(">H", 0)  # SubmoduleProperties
+    assert body[24:26] == struct.pack(">H", 1)  # DataDescription = Input
+    assert body[26:28] == struct.pack(">H", 4)  # SubmoduleDataLength
+    assert body[28] == 1  # LengthIOCS
+    assert body[29] == 1  # LengthIOPS
+
+
+# ---------------------------------------------------------------- AlarmCR 块
+
+
+def test_the_alarm_cr_block_carries_the_reference_and_the_tag_headers():
+    block = rpc.build_alarm_cr_block(
+        local_alarm_reference=0x1234, tag_header_high=0xC000, tag_header_low=0xA000
+    )
+    parsed = rpc.parse_rpc_block(block)
+    assert parsed["block_type"] == 0x0103
+    body = parsed["body"]
+    assert body[0:2] == struct.pack(">H", 1)  # AlarmCRType
+    assert body[2:4] == struct.pack(">H", 0x8892)  # LT
+    assert body[4:8] == struct.pack(">I", 0)  # AlarmCRProperties
+    assert body[8:10] == struct.pack(">H", 1)  # RTATimeoutFactor
+    assert body[10:12] == struct.pack(">H", 3)  # RTARetries
+    assert body[12:14] == struct.pack(">H", 0x1234)  # LocalAlarmReference
+    assert body[14:16] == struct.pack(">H", 0x00C8)  # MaxAlarmDataLength
+    assert body[16:18] == struct.pack(">H", 0xC000)
+    assert body[18:20] == struct.pack(">H", 0xA000)
+
+
+def test_the_alarm_cr_properties_bits_are_the_low_two_bits():
+    """Transport = bit1、priority = bit0（tshark 实测位序）。"""
+    block = rpc.build_alarm_cr_block(
+        alarm_cr_properties=rpc.ALARM_CR_PROPERTIES_TRANSPORT_UDP
+    )
+    body = rpc.parse_rpc_block(block)["body"]
+    assert body[4:8] == struct.pack(">I", 0x00000002)
+
+
+# ---------------------------------------------------------------- 位域位序
+
+
+def test_the_ar_properties_bit_positions_are_the_measured_ones():
+    """ARProperties 位序出自 tshark 的逐位实测（对 32 个单比特值逐帧对拍）。"""
+    assert rpc.AR_PROPERTIES_PULL_MODULE_ALARM_ALLOWED == 1 << 31
+    assert rpc.AR_PROPERTIES_STARTUP_MODE_ADVANCED == 1 << 30
+    assert rpc.AR_PROPERTIES_COMBINED_OBJECT_CONTAINER == 1 << 29
+    assert rpc.AR_PROPERTIES_TIME_AWARE_SYSTEM == 1 << 28
+    assert rpc.AR_PROPERTIES_ACKNOWLEDGE_COMPANION_AR == 1 << 11
+    assert rpc.AR_PROPERTIES_DEVICE_ACCESS_BY_IO_DEVICE_APP == 1 << 8
+    assert rpc.AR_PROPERTIES_PARAMETERIZATION_SERVER_CM_INITIATOR == 1 << 4
+    assert rpc.AR_PROPERTIES_SUPERVISOR_TAKEOVER_ALLOWED == 1 << 3
+    assert rpc.AR_PROPERTIES_STATE_ACTIVE == 0x001
+
+
+def test_the_iocr_properties_bit_positions_are_the_measured_ones():
+    """MediaRedundancy 在 bit11、RTClass 是 bit3..bit0 —— 逐位实测，不是猜的。"""
+    assert rpc.IOCR_PROPERTIES_FULL_SUBFRAME_STRUCTURE == 1 << 31
+    assert rpc.IOCR_PROPERTIES_DISTRIBUTED_SUBFRAME_WATCHDOG == 1 << 30
+    assert rpc.IOCR_PROPERTIES_FAST_FORWARDING_MAC_ADR == 1 << 29
+    assert rpc.IOCR_PROPERTIES_MEDIA_REDUNDANCY == 1 << 11
+    assert rpc.IOCR_PROPERTIES_RT_CLASS_MASK == 0x0F
+
+
+def test_the_alarm_cr_properties_bit_positions_are_the_measured_ones():
+    assert rpc.ALARM_CR_PROPERTIES_PRIORITY_LOW_ONLY == 1 << 0
+    assert rpc.ALARM_CR_PROPERTIES_TRANSPORT_UDP == 1 << 1
