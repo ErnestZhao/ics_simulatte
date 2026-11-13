@@ -111,7 +111,7 @@ Task 6 → Task 7 → Task 5（真样本扩边依赖前面解析器就位）。
 | **P5-F3** | CI runner 能 apt 装 tshark 但脆；**走 self_consistency 兜底** 为优 | Task 2 采用兜底方案 |
 | **P5-F4** | tshark 有 `pn_rt.frag_data_length` / `pn_rt.frag_status.*`（分片）、`pn_io.alarm_dst_endpoint` / `alarm_src_endpoint` / `send_seq_num` / `ack_seq_num`（报警 PN-RTA 头部）—— **订正：PTCP 也有可读字段 `pn_ptcp.sequence_id`**（初判「无独立字段」有误）| Task 4：Alarm / 分片 / PTCP **三类均**升级为字段级交叉 |
 | **P5-F5** | 内核 4 条规则已经 pnio mutation.yaml 别名到 3 个概念（code/length/address）；剩下 4 个声明性 | Task 7 二选一：扩容 vs 保持现状 |
-| **P5-F6** | codec bytes **encode 不 pad 到 size，decode 严格按 size 读** —— 不对称真实存在 | Task 6 需修 encode 侧 |
+| **P5-F6** | codec bytes **encode 不 pad 到 size，decode 严格按 size 读** —— 不对称真实存在（钉死为：裸 `bytes` 无视 `count`，encode 写全值 / decode 只读 1 字节）| Task 6 修 encode+decode 两侧（定长 bytes 按 count 对齐）|
 
 **P5 任务状态**（实施中逐行更新）：
 
@@ -122,7 +122,7 @@ Task 6 → Task 7 → Task 5（真样本扩边依赖前面解析器就位）。
 | Task 3 IOConnect 顶层观察 | ☑ 已闭合 | `8c954d0`：`_RPC_MAP` 加 `dcerpc.dg_seqnum`/`dcerpc.obj_id`（UUID→int）+ rpc.py docstring 订正 P4 尾巴 #3 |
 | Task 4 PTCP / Alarm / 分片字段升级 | ☑ 已闭合 | `rt.parse_rt_frame` 按类别分派 + 三个专用解析器；`_L2_MAP` 加 frag/alarm/ptcp 字段；`inspect.py` 分支显示；新测 `test_ptcp_alarm_fragmentation_agree_with_tshark_field_by_field`；订正 P5-F4（PTCP 有 `pn_ptcp.sequence_id`）|
 | Task 5 真样本扩边 | ☒ 未开工 | — |
-| Task 6 codec bytes 对称 | ☒ 未开工 | — |
+| Task 6 codec bytes 对称 | ☑ 已闭合 | `encoder._pack_fixed_bytes` + `decoder` 定长 bytes 按 count 对齐（不多不少报错）；`test_codec_extended.py` 6 新测；全仓无布局用此组合，零 golden 风险 |
 | Task 7 内核变异规则 | ☒ 未开工 | — |
 | Task 8 Scapy 版本订正 | ☑ 已闭合 | `8460da3 docs: 版本口径统一到 Scapy 2.8.0` |
 

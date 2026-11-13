@@ -142,6 +142,16 @@ def decode(fields: tuple[Field, ...], data: bytes, offset: int = 0) -> dict[str,
             values[f.name], offset = _unpack_array(f, data, offset)
         elif f.type == "bitfield":
             values[f.name], offset = _unpack_bitfield(f, data, offset)
+        elif f.type == "bytes" and f.count is not None:
+            # 定长 bytes（声明了 count）—— 按 count 整段读回，与
+            # `_pack_fixed_bytes` 对称（P5 Task 6；旧写法只读 1 字节）。
+            if offset + f.count > len(data):
+                remaining = len(data) - offset
+                raise DecodeError(
+                    f"数据不足：偏移 {offset} 需要 {f.count} 字节，实际剩余 {remaining} 字节"
+                )
+            values[f.name] = data[offset : offset + f.count]
+            offset += f.count
         else:
             values[f.name] = _unpack_value(f.type, data, offset, f.endian)
             offset += FIELD_SIZES[f.type]

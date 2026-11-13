@@ -85,6 +85,32 @@ def _pack_array(f: Field, value: Any) -> bytes:
     return bytes(out)
 
 
+def _pack_fixed_bytes(f: Field, value: Any) -> bytes:
+    """定长 bytes 字段（type="bytes" 且声明了 count）—— 整段按 **字节串** 写出。
+
+    P5 Task 6：闭合裸 bytes 与 count 的编解码不对称 —— 旧写法里 `count` 对
+    裸 bytes 是 **空转**：encode 把整个值原样写出（不 pad 到 count）、decode
+    又只读 1 字节（`FIELD_SIZES["bytes"]`），两者对不上、静默丢字节。本函数
+    把定长 bytes 钉死为 **必须恰好 count 字节**：不多不少，绝不静默补零 /
+    截断（补出来的字节说不清来源）。
+    """
+    if f.count is None:
+        raise CodecError(f"字段 {f.name!r} 是 bytes 类型但没有声明 count")
+    if isinstance(value, int):
+        raw = bytes([value])
+    else:
+        try:
+            raw = bytes(value)
+        except (TypeError, ValueError) as exc:
+            raise CodecError(f"值 {value!r} 无法编码为定长 bytes") from exc
+    if len(raw) != f.count:
+        raise CodecError(
+            f"字段 {f.name!r} 是定长 {f.count} 字节的 bytes，收到 {len(raw)} 字节"
+            "（不许静默补零或截断）"
+        )
+    return raw
+
+
 def _pack_bitfield(f: Field, value: Any) -> bytes:
     """打包位域：msb 从字节 0 的最高位开始分配，lsb 从数值的最低位开始分配。"""
     members = f.bit_fields or {}
@@ -185,6 +211,8 @@ def encode(fields: tuple[Field, ...], values: Mapping[str, Any]) -> bytes:
             out += _pack_array(f, value)
         elif f.type == "bitfield":
             out += _pack_bitfield(f, value)
+        elif f.type == "bytes" and f.count is not None:
+            out += _pack_fixed_bytes(f, value)
         else:
             out += _pack_value(f.type, value, f.endian)
     return bytes(out)

@@ -58,7 +58,8 @@ class Field:
                   字节数是它的两倍
     adjust:    写入长度字段前的换算函数，例如 Modbus 的 byte_count = len(values) * 2
     default:   缺省值，编码时 values 中缺少该字段则使用
-    count:     定长数组（type 为 array[T]）的元素个数
+    count:     定长元素的个数：type 为 array[T] 时是元素个数；type 为 bytes 时
+               是**字节数**（定长字节串，编解码都按它对齐 —— P5 Task 6）。
     bit_width: 位域（type 为 bitfield）的总位宽，必须是 8 的倍数
     bit_fields: 位域成员名 → 位宽；成员位宽之和必须等于 bit_width。
                 注意：位分配按**声明顺序**推进，而 dataclass 的相等性忽略

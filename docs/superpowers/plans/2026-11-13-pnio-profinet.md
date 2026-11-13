@@ -1308,6 +1308,15 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
      `alarm_specifier` 报 1）仍靠零告警兜底。
 6. **codec 的 `bytes` 定长字段解码不对称**（规格 §1.6）：本期只加 `guid`，
    不改 `bytes` 的既有行为。
+   - ✅ **P5 Task 6 已修**（2026-11-13）：不对称的确切形态——**裸 `bytes`
+     字段完全无视 `count`**（encode 把整个值原样写出、decode 只读 1 字节
+     = `FIELD_SIZES["bytes"]`，静默丢字节）。修法：`type="bytes"` 且声明了
+     `count` 时，encode 要求**恰好 count 字节**（不多不少，否则 CodecError，
+     绝不静默补零/截断）、decode 按 count 整段读回（不足 DecodeError）。
+     ✅ **零 golden 风险**：全仓裸 bytes 字段均走 `count_from`（变长、已对称），
+     无一用「裸 bytes + 定长 count」，故本修不动任何既有字节路径；
+     Modbus/ENIP/S7/pnio 四套 golden 实测未变。新增 `test_codec_extended.py`
+     6 个 round-trip / 拒绝测试。
 7. **内核的变异规则只有四条字段类规则**（length/code/address/crc）——
    PROFINET 的其余概念（frame_id / dcp_service / opnum / slot / index …）
    若无对应规则，则是**声明性的**（定位正确、有守卫、有断言，但没有变异规则

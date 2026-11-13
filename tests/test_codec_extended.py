@@ -487,3 +487,55 @@ def test_array_of_guid_reports_short_data():
     assert decode(fields, bytes(32)) == {"uuids": [bytes(16), bytes(16)]}
     with pytest.raises(DecodeError):
         decode(fields, bytes(16))
+
+
+# ------------------------------------------------------------------ 定长 bytes（P5 Task 6）
+#
+# 裸 bytes 字段声明 count 时的编解码对称性。尾巴 #6 登记的不对称：旧写法里
+# count 对裸 bytes 是空转 —— encode 把整个值原样写出、decode 只读 1 字节，
+# 静默丢字节。修好后 count = 字节数，编解码都按它对齐。
+
+
+def test_fixed_bytes_field_round_trips_symmetrically():
+    fields = (Field("blob", "bytes", count=6),)
+    values = {"blob": b"\x01\x02\x03\x04\x05\x06"}
+    encoded = encode(fields, values)
+    assert encoded == b"\x01\x02\x03\x04\x05\x06"
+    assert decode(fields, encoded) == values
+    assert encode(fields, decode(fields, encoded)) == encoded
+
+
+def test_fixed_bytes_field_does_not_drop_trailing_bytes():
+    """回归守卫：多字节的定长 bytes 必须整段读回 —— 旧实现只读 1 字节。"""
+    fields = (Field("blob", "bytes", count=3),)
+    decoded = decode(fields, b"\xaa\xbb\xcc")
+    assert decoded == {"blob": b"\xaa\xbb\xcc"}
+
+
+def test_fixed_bytes_field_rejects_a_value_that_is_too_short():
+    fields = (Field("blob", "bytes", count=6),)
+    with pytest.raises(CodecError, match="定长 6 字节的 bytes，收到 2 字节"):
+        encode(fields, {"blob": b"\x01\x02"})
+
+
+def test_fixed_bytes_field_rejects_a_value_that_is_too_long():
+    """不许静默截断 —— 多余字节要报错，而不是丢掉。"""
+    fields = (Field("blob", "bytes", count=6),)
+    with pytest.raises(CodecError, match="收到 7 字节"):
+        encode(fields, {"blob": b"\x01" * 7})
+
+
+def test_fixed_bytes_field_reports_short_data_on_decode():
+    fields = (Field("blob", "bytes", count=6),)
+    with pytest.raises(DecodeError):
+        decode(fields, b"\x01\x02\x03")
+
+
+def test_variable_bytes_with_count_from_is_still_symmetric():
+    """count_from 的变长 bytes 路径不受影响 —— 与定长 count 是两条路。"""
+    fields = (
+        Field("n", "uint8", count_of="blob"),
+        Field("blob", "bytes", count_from="n"),
+    )
+    values = {"n": 4, "blob": b"\xde\xad\xbe\xef"}
+    assert decode(fields, encode(fields, values)) == values
