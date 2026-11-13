@@ -247,7 +247,11 @@ def catalog_cmd(
 @app.command("serve")
 def serve(
     protocol: str = typer.Option("modbus", "--protocol", help="协议名"),
-    transport: str = typer.Option("tcp", "--transport", help="tcp、udp、serial 或 l2"),
+    transport: str = typer.Option(
+        "tcp",
+        "--transport",
+        help="tcp 或 serial（数据集生成侧另支持 udp/l2，服务端尚未实现）",
+    ),
     host: str = typer.Option("127.0.0.1", "--host", help="监听地址"),
     port: int = typer.Option(5020, "--port", help="监听端口"),
     role: str = typer.Option("plc", "--role", help="plc 被动应答 / client 主动请求"),

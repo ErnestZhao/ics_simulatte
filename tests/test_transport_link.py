@@ -121,6 +121,10 @@ def test_an_l2_frame_with_vlan_carries_a_dot1q_tag():
     pkt = _parse(encapsulate(b"\x01", spec))
     assert pkt[Ether].type == 0x8100
     assert pkt[Dot1Q].vlan == 100
+    # Dot1Q 里必须带内层 EtherType —— 载荷是裸字节时 scapy 不会自动填，
+    # 漏了会让 PROFINET 层（0x8892）彻底失去可解码性。
+    assert pkt[Dot1Q].type == 0x8892
+    assert bytes(pkt[Dot1Q].payload) == b"\x01"
 
 
 def test_transport_spec_round_trips_through_dict():

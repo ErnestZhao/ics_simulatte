@@ -268,7 +268,11 @@ DEFAULT_ETHER_TYPE = 0x8892
         ether = Ether(src=transport.mac_src, dst=transport.mac_dst, type=transport.ether_type)
         if transport.vlan_id is not None:
             ether = Ether(src=transport.mac_src, dst=transport.mac_dst, type=0x8100)
-            ether = ether / Dot1Q(vlan=transport.vlan_id)
+            # 内层 EtherType 必须显式带上（type=transport.ether_type）：
+            # 载荷是裸字节时 scapy 不会 bind Dot1Q.type，会静默填成 0x0000，
+            # 那样 PROFINET 层（0x8892）就彻底失去可解码性（tshark 报
+            # Malformed Packet: LLC）。
+            ether = ether / Dot1Q(vlan=transport.vlan_id, type=transport.ether_type)
         return bytes(ether / payload)
 ```
 
