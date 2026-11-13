@@ -295,6 +295,20 @@ def serve(
             raise typer.BadParameter(str(exc)) from exc
         return
 
+    if protocol == "pnio":
+        from .protocols.pnio.server import run_pnio_server
+
+        def show_pnio_address(server) -> None:
+            typer.echo(f"服务地址: {server.address}")
+
+        try:
+            run_pnio_server(
+                transport=transport, host=host, port=port, on_ready=show_pnio_address
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        return
+
     # --protocol 此前是「接受但忽略」—— 登记 enip 之后会静默起一个
     # Modbus 服务端，用户以为在跑别的协议。明确报错，不猜。
     raise typer.BadParameter(f"协议 {protocol!r} 暂无服务端实现")
