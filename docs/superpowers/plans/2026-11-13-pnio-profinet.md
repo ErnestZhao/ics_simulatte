@@ -1262,6 +1262,11 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
      Brad Duncan Malware-Traffic-Analysis OT 演练包。
 2. **tshark 交叉校验在 CI 上跳过**：CI 的 runner 没有 tshark —— 需要一条
    **不依赖 tshark** 的等价断言兜底（自己解自己的字节）。
+   - ⚠️ **状态订正（2026-11-13 P5 Task 2）**：已闭合 —— 新增
+     `tests/test_pnio_self_consistency.py`（5 测），从 catalog 自身派生的
+     `func_code` 取代 tshark 的读值做对照，覆盖 111 帧（rt 37 / dcp 20 /
+     rpc 54）；本模块不依赖 tshark，且 `test_the_ci_would_not_skip_this_module`
+     会反证 `pytestmark` 不被重新加上 tshark-skip 条件。
 3. **IOObjectID 与 SequenceNumber 单重校验**（裁定 P4-14）：Scapy 无类、
    tshark 无字段 → 按规范实现，无法用工具交叉校验。
    - ⚠️ **状态订正（2026-11-13 收尾）**：本条的“SequenceNumber”要拆两层看：
