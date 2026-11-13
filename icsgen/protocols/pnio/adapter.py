@@ -63,6 +63,14 @@ _IOXS_GOOD = rt.build_ioxs(data_state=1)
 #: AR UUID 的实际赋值是 Task 10 服务端建连时的事。
 _CONNECT_AR_UUID = b"\x00" * 16
 
+#: 读写块（IODReadReq / IODWriteReq）里的 AR UUID —— 必须**非零**。
+#: tshark 的 `dissect_IODWriteReqHeader_block` 在 AR 为 NIL 时会多读
+#: 16 字节 TargetARUUID（期望体 74 字节），与 Scapy `IODWriteReq` 固定的
+#: 58 字节布局不符 → Malformed。给一个非零 AR 后，读写都走「padding(24)」
+#: 分支（体 58 字节），Scapy 与 tshark 同时自洽。PROFINET 常见 AR 以
+#: `01 09`（厂商相关）开头。
+_RW_AR_UUID = bytes.fromhex("01090000000000000000000000000000")
+
 
 class PnioAdapter:
     """PROFINET IO 协议适配器。"""
@@ -135,15 +143,38 @@ class PnioAdapter:
 
     def _build_rt(self, layout: PnioLayout, params: dict[str, Any], *, exception: bool) -> bytes:
         frame_id = layout.frame_id
+        builder = layout.builder
         length = int(params.get("length", 1))
         cycle = int(params.get("cycle_counter", 0) or params.get("cycle", 0))
         seq = int(params.get("sequence_number", 0))
-        # 数据区：报警帧把序号放在数据头，循环帧是纯过程数据
-        if layout.builder.startswith("自建 pn_rt.frag") or frame_id in (rt.ALARM_HIGH, rt.ALARM_LOW):
-            data = _be16(seq) + b"\x00" * max(length - 2, 0)
-        else:
-            data = b"\x00" * max(length, 1)
         data_status = 0x38 if exception else 0x35
+        # 分片帧（自建 pn_rt.frag）：frameID | FragDataLength | FragStatus | data
+        if builder.startswith("自建 pn_rt.frag"):
+            first = frame_id == rt.FRAGMENTATION_FRAME_ID
+            # 分片本就承载大块数据：载荷兜底 ≥ 3 字节 —— 既让整帧 ≥ 7 字节
+            # （`parse_rt_frame` 的结构下限，保证 inspect 自解不判失败），又落在
+            # tshark 分片解析器的零 expert 区间（实测整帧 ≥ 6 字节即零告警）。
+            return rt.build_rt_frag_frame(
+                frame_id=frame_id,
+                data=b"\x00" * max(length, 3),
+                more_follows=first,
+                fragment_number=0 if first else 1,
+            )
+        # PTCP（自建 pn_ptcp）：frameID | header(20) | End 块
+        if builder == "自建 pn_ptcp":
+            return rt.build_ptcp_frame(frame_id=frame_id, seq_id=cycle)
+        # 报警 Data-RTA（自建 pn_rt.alarm）/ 报警应答 ACK（自建 pn_rt.alarm_ack）
+        if builder == "自建 pn_rt.alarm":
+            return rt.build_rt_alarm_frame(
+                frame_id=frame_id,
+                send_seq=seq,
+                slot=int(params.get("slot", 0)),
+                subslot=int(params.get("subslot", 0)),
+            )
+        if builder == "自建 pn_rt.alarm_ack":
+            return rt.build_rt_alarm_frame(frame_id=frame_id, send_seq=seq, acknowledge=True)
+        # 循环数据：frameID | IOxS | data | RT 头(4)
+        data = b"\x00" * max(length, 1)
         return rt.build_rt_frame(
             frame_id=frame_id,
             data=data,
@@ -254,16 +285,20 @@ class PnioAdapter:
             return control, b""
         if opnum in (rpc.OPNUM_READ, rpc.OPNUM_READ_IMPLICIT):
             read = rpc.build_iocd_read_block(
+                ar_uuid=_RW_AR_UUID,
                 api=int(params.get("api", 0)), slot=int(params.get("slot", 0)),
                 subslot=int(params.get("subslot", 0)), index=int(params.get("index", 0)),
             )
             return read, b""
         if opnum == rpc.OPNUM_WRITE:
             if "index" in params and int(params.get("index", 0)) == rpc.IOD_WRITE_INDEX_MULTIPLE:
-                inner = rpc.build_iocd_write_block(api=0, slot=0, subslot=0, index=0)
+                inner = rpc.build_iocd_write_block(
+                    ar_uuid=_RW_AR_UUID, api=0, slot=0, subslot=0, index=0
+                )
                 multi = rpc.build_iocd_write_multiple_block(records=[inner])
                 return multi, b""
             write = rpc.build_iocd_write_block(
+                ar_uuid=_RW_AR_UUID,
                 api=int(params.get("api", 0)), slot=int(params.get("slot", 0)),
                 subslot=int(params.get("subslot", 0)), index=int(params.get("index", 0)),
             )

@@ -164,6 +164,46 @@ _DCP_FRAME_IDS = frozenset(
     }
 )
 
+# ---------------------------------------------------------------- 分片（FRAG_PDU）
+# 线上布局（tshark 4.4.14 packet-pn-rt.c:542-620 `dissect_FRAG_PDU_heur`）：
+#   frameID(2, 大端) | FragDataLength(1) | FragStatus(1) | 数据(N)
+# ⚠️ FragStatus 单字节：bit7=more_follows、bit6=error、bit0-5=fragment number。
+# tshark 的 FragDataLength 与 `剩余字节 / 8` 比较，且**无 expert_add_info** ——
+# 分片层是「只有 tshark、无可对拍第二实现」的那一类（规格 §5.1），零告警即可。
+FRAG_STATUS_MORE_FOLLOWS_BIT = 0x80
+FRAG_STATUS_ERROR_BIT = 0x40
+FRAG_STATUS_NUMBER_MASK = 0x3F
+
+# ---------------------------------------------------------------- 报警（PN-RTA）
+# 线上布局（tshark 4.4.14 packet-dcerpc-pn-io.c:17630-17724 `dissect_PNIO_RTA`）：
+#   frameID(2) | DstEP(2) | SrcEP(2) | PDUType(1) | AddFlags(1) |
+#   SendSeqNum(2) | AckSeqNum(2) | VarPartLen(2) [= RTA 头 12 字节] |
+#   [Data-RTA 才有] AlarmNotification 块
+# PDUType 字节 = (版本<<4)|类型；类型 1=Data-RTA、2=NACK、3=ACK、4=ERR。
+# ACK/NACK 无附加数据 → 零告警；Data-RTA 需一个合法的 AlarmNotification 块。
+RTA_PDU_VERSION = 0x01
+RTA_PDU_TYPE_DATA = 0x01
+RTA_PDU_TYPE_NACK = 0x02
+RTA_PDU_TYPE_ACK = 0x03
+RTA_PDU_TYPE_ERR = 0x04
+RTA_HEADER_LEN = 12
+#: AlarmNotification 块（type 0x0001 高 / 0x0002 低，版本 1.0）：
+#: blockType(2)|blockLength(2)|verHigh(1)|verLow(1)|body(20)，blockLength=22。
+ALARM_NOTIF_BLOCK_LEN = 22
+ALARM_NOTIF_BLOCK_TYPE_HIGH = 0x0001
+ALARM_NOTIF_BLOCK_TYPE_LOW = 0x0002
+ALARM_NOTIFICATION_BODY_LEN = 20
+
+# ---------------------------------------------------------------- PTCP
+# 线上布局（tshark 4.4.14 packet-pn-ptcp.c:580-758）：
+#   frameID(2) | header(20) | TLV 块...
+# header 20 字节内 SequenceID 恒在偏移 12（2 字节大端），其余为保留/填充；
+# TLV 块循环到 End 块（type=0x0000,length=0x0000，4 字节）才终止 —— 缺它 tshark
+# 会越界读下一块 → Malformed。故 PTCP 帧最小 = frameID(2)+header(20)+End(4)=26。
+PTCP_HEADER_LEN = 20
+PTCP_SEQ_ID_OFFSET = 12
+PTCP_END_BLOCK = b"\x00\x00\x00\x00"
+
 
 def _check_int(name: str, value: int) -> None:
     """字段必须是整数 —— 类型不对抛 TypeError，不许漏出 struct.error。
@@ -189,6 +229,13 @@ def _check_u8(name: str, value: int) -> None:
     _check_int(name, value)
     if not 0 <= value <= 0xFF:
         raise ValueError(f"{name}越界：{value}（取值 0..255）")
+
+
+def _check_u32(name: str, value: int) -> None:
+    """4 字节字段的取值域 —— 同上。"""
+    _check_int(name, value)
+    if not 0 <= value <= 0xFFFFFFFF:
+        raise ValueError(f"{name}越界：{value}（取值 0..4294967295）")
 
 
 def _check_bytes(name: str, value: bytes) -> bytes:
@@ -336,3 +383,133 @@ def parse_rt_frame(data: bytes) -> dict:
         "data_status": payload[header_end + 2],
         "transfer_status": payload[header_end + 3],
     }
+
+
+def build_rt_frag_frame(
+    *,
+    frame_id: int,
+    data: bytes,
+    more_follows: bool = False,
+    error: bool = False,
+    fragment_number: int = 0,
+) -> bytes:
+    """构造一个分片帧（FRAG_PDU，frameID 0xFF80–0xFF8F）。
+
+    线上布局（tshark 4.4.14 `dissect_FRAG_PDU_heur`）：
+
+        frameID(2, 大端) | FragDataLength(1) | FragStatus(1) | 数据(N)
+
+    `FragStatus` 单字节：bit7=`more_follows`、bit6=`error`、bit0-5=`fragment_number`。
+    `FragDataLength` 以 8 字节为单位（= `len(data) // 8`），tshark 只用它判断
+    能否组帧，越界也只追加提示文本、不报 expert —— 分片层零 expert。
+
+    `more_follows` / `error` 是布尔标志（非布尔报 TypeError），`fragment_number`
+    限 0..63。
+    """
+    _check_u16("frameID", frame_id)
+    payload = _check_bytes("分片数据", data)
+    _check_bool("more_follows", more_follows)
+    _check_bool("error", error)
+    _check_int("fragment_number", fragment_number)
+    if not 0 <= fragment_number <= FRAG_STATUS_NUMBER_MASK:
+        raise ValueError(
+            f"fragment_number 越界：{fragment_number}（取值 0..{FRAG_STATUS_NUMBER_MASK}）"
+        )
+    frag_status = (
+        (FRAG_STATUS_MORE_FOLLOWS_BIT if more_follows else 0)
+        | (FRAG_STATUS_ERROR_BIT if error else 0)
+        | (fragment_number & FRAG_STATUS_NUMBER_MASK)
+    )
+    frag_data_length = (len(payload) // 8) & 0xFF
+    return struct.pack(">HBB", frame_id, frag_data_length, frag_status) + payload
+
+
+def build_rt_alarm_frame(
+    *,
+    frame_id: int,
+    dst_ep: int = 0,
+    src_ep: int = 0,
+    send_seq: int = 0,
+    ack_seq: int = 0,
+    acknowledge: bool = False,
+    nack: bool = False,
+    alarm_type: int = 0,
+    api: int = 0,
+    slot: int = 0,
+    subslot: int = 0,
+    module_ident: int = 0,
+    submodule_ident: int = 0,
+    alarm_specifier: int = 0,
+) -> bytes:
+    """构造一个报警帧（PN-RTA，frameID 0xFC01 高 / 0xFE01 低）。
+
+    RTA 头 12 字节（tshark `dissect_PNIO_RTA`）：
+
+        DstEP(2) | SrcEP(2) | PDUType(1) | AddFlags(1) |
+        SendSeqNum(2) | AckSeqNum(2) | VarPartLen(2)
+
+    `PDUType = (版本 1 << 4) | 类型`：`acknowledge=True` → ACK(3)、`nack=True`
+    → NACK(2)，两者无附加数据、VarPartLen=0（零告警）；否则 Data-RTA(1)，
+    紧跟一个合法的 AlarmNotification 块：
+
+        blockType(2)=0x0001/0x0002 | blockLength(2)=22 | verHigh(1)=1 | verLow(1)=0 |
+        AlarmType(2)|API(4)|Slot(2)|Subslot(2)|ModuleIdent(4)|SubmoduleIdent(4)|AlarmSpecifier(2)
+
+    块总长 26 字节（含 type+len+version），VarPartLen 就填这个值。
+    """
+    _check_u16("frameID", frame_id)
+    _check_u16("DstEP", dst_ep)
+    _check_u16("SrcEP", src_ep)
+    _check_u16("SendSeqNum", send_seq)
+    _check_u16("AckSeqNum", ack_seq)
+    _check_bool("acknowledge", acknowledge)
+    _check_bool("nack", nack)
+    _check_u16("AlarmType", alarm_type)
+    _check_u32("API", api)
+    _check_u16("Slot", slot)
+    _check_u16("Subslot", subslot)
+    _check_u32("ModuleIdent", module_ident)
+    _check_u32("SubmoduleIdent", submodule_ident)
+    _check_u16("AlarmSpecifier", alarm_specifier)
+    if acknowledge and nack:
+        raise ValueError("acknowledge 与 nack 不能同时为真")
+    if acknowledge:
+        pdu_type = RTA_PDU_TYPE_ACK
+    elif nack:
+        pdu_type = RTA_PDU_TYPE_NACK
+    else:
+        pdu_type = RTA_PDU_TYPE_DATA
+    type_byte = ((RTA_PDU_VERSION & 0x0F) << 4) | (pdu_type & 0x0F)
+    header = struct.pack(">HHBBHH", dst_ep, src_ep, type_byte, 0, send_seq, ack_seq)
+    if pdu_type != RTA_PDU_TYPE_DATA:
+        # ACK / NACK：无变长部分，VarPartLen = 0
+        return struct.pack(">H", frame_id) + header + struct.pack(">H", 0)
+    block_type = (
+        ALARM_NOTIF_BLOCK_TYPE_HIGH if frame_id == ALARM_HIGH else ALARM_NOTIF_BLOCK_TYPE_LOW
+    )
+    body = (
+        struct.pack(">HIHH", alarm_type, api, slot, subslot)
+        + struct.pack(">II", module_ident, submodule_ident)
+        + struct.pack(">H", alarm_specifier)
+    )
+    block = struct.pack(">HHBB", block_type, ALARM_NOTIF_BLOCK_LEN, 1, 0) + body
+    return struct.pack(">H", frame_id) + header + struct.pack(">H", len(block)) + block
+
+
+def build_ptcp_frame(*, frame_id: int, seq_id: int = 0) -> bytes:
+    """构造一个 PTCP 帧（时钟同步，frameID 0x0080/0xFF00/0xFF40/0xFF43 等）。
+
+    线上布局（tshark `packet-pn-ptcp.c`）：
+
+        frameID(2, 大端) | header(20) | TLV 块...
+
+    20 字节的 header 里 SequenceID 恒在偏移 12（2 字节大端），其余字节为保留 /
+    填充（tshark 不校这些值、无 expert）；header 后必须至少给一个 End 块
+    （type=0x0000,length=0x0000，4 字节）来终止 TLV 循环，否则 tshark 越界读
+    下一块 → Malformed。`seq_id` 即写入 header 偏移 12 的序列号。
+    """
+    _check_u16("frameID", frame_id)
+    _check_u16("SequenceID", seq_id)
+    header = bytearray(PTCP_HEADER_LEN)
+    header[PTCP_SEQ_ID_OFFSET : PTCP_SEQ_ID_OFFSET + 2] = struct.pack(">H", seq_id)
+    return struct.pack(">H", frame_id) + bytes(header) + PTCP_END_BLOCK

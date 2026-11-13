@@ -97,8 +97,13 @@ def _pnio_info() -> ProtocolInfo:
 
     PROFINET 跑二层（EtherType 0x8892）与 UDP 34964，两种传输由 catalog
     的 per-op `transports` 区分（裁定 P4-10）。
+
+    PROFINET 的变异白名单用自己的加载器 —— 三条字节层（RT / DCP / RPC-CM）
+    布局完全不同、没有共同 magic 字节，概念名比内核那四个多且需逐层守卫
+    区分，见 `pnio/mutation.py`（裁定 P4-12）。
     """
     from .pnio.adapter import CATALOG_PATH, load_pnio_adapter
+    from .pnio.mutation import load_pnio_whitelist
 
     catalog = load_catalog(CATALOG_PATH)
     return ProtocolInfo(
@@ -108,6 +113,7 @@ def _pnio_info() -> ProtocolInfo:
         catalog_path=CATALOG_PATH,
         adapter_factory=load_pnio_adapter,
         coverage_threshold=60,
+        whitelist_loader=load_pnio_whitelist,
     )
 
 

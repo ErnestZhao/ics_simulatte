@@ -38,5 +38,7 @@ jobs:
           icsgen catalog --protocol enip --count
           # s7 的 catalog.yaml 在干净环境里必须能加载（68 条覆盖条目）
           icsgen catalog --protocol s7 --count
+          # pnio 的 catalog.yaml / mutation.yaml 在干净环境里必须能加载（84 条覆盖条目）
+          icsgen catalog --protocol pnio --count
       - name: 列出各协议的覆盖条目数
         run: python -c "from icsgen.protocols.registry import available_protocols, get_catalog; [print(i.name, get_catalog(i.name).count(), get_catalog(i.name).coverage_count()) for i in available_protocols()]"

@@ -45,6 +45,14 @@ icsgen generate scenarios/s7_demo.yaml -o datasets/s7 --protocol s7
 
 # 查看 S7comm 的操作类型目录（24 个操作类型 / 68 条覆盖条目）
 icsgen catalog --protocol s7
+
+# 生成 PROFINET IO 数据集（RT / DCP / PTCP 走二层 EtherType 0x8892，
+# RPC / CM 走 UDP 34964 —— 一个场景只有一种传输，故按传输拆成两份）
+icsgen generate scenarios/pnio_l2_demo.yaml -o datasets/pnio_l2 --protocol pnio
+icsgen generate scenarios/pnio_udp_demo.yaml -o datasets/pnio_udp --protocol pnio
+
+# 查看 PROFINET IO 的操作类型目录（30 个操作类型 / 84 条覆盖条目）
+icsgen catalog --protocol pnio
 ```
 
 ### 已支持的协议
@@ -54,6 +62,7 @@ icsgen catalog --protocol s7
 | Modbus | TCP / RTU | 41 | 192 | 含 PLC 服务端模拟 |
 | EtherNet/IP + CIP | TCP | 48 | 112 | |
 | S7comm | TCP（ISO-on-TCP，端口 102） | 24 | 68 | 含 PLC 服务端模拟（snap7 驱动）|
+| PROFINET IO | 二层（EtherType 0x8892）/ UDP 34964 | 30 | 84 | RT / DCP / PTCP / RPC-CM，全大端 |
 
 ## 产物布局
 

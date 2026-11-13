@@ -1,0 +1,123 @@
+# PROFINET IO 的变异字段白名单。
+#
+# 变异规则本身与协议无关（`icsgen/mutate/rules.py`），协议相关的是
+# 「哪个字节是哪个字段」—— 这里把它声明成数据。
+#
+# ## 为什么这份白名单不用内核的语法
+#
+# 内核（`icsgen/codec/mutation.py`）只认四个概念名（length / code / address /
+# crc），且**一个概念只能放一个偏移**。PROFINET 的三条字节层（RT / DCP /
+# RPC-CM）布局完全不同、**没有共同的 magic 字节** —— 同一概念（「服务码」）
+# 在 RT 里是偏移 0 的 frameID、在 RPC 里是偏移 68 的 opnum —— 内核那四个
+# 名字装不下。故本文件用 PROFINET 自己的字段名声明，加载器
+# （`icsgen/protocols/pnio/mutation.py`）再把内核那三个够得着的概念别名到
+# 语义相同的 PROFINET 字段上（code → frame_id、length → rpc_fragment_length、
+# address → index）—— 变异规则只认内核那几个名字。
+#
+# ## 载荷相对偏移（**全大端**）
+#
+# 变异规则拿到的是 `ProtocolFrame.payload`（不含 Ether / IP / UDP 封装）：
+#
+#   · RT / DCP / PTCP / 报警 / 分片层（二层 0x8892）：载荷第 0-1 字节 = frameID；
+#     DCP 服务 ID 在载荷第 2 字节（frameID 之后）；
+#   · RPC / CM 层（UDP 34964）：载荷是 DCE/RPC v4 桩 ——
+#     第 0 字节 = rpc_vers（恒 4）、第 68-69 字节 = opnum、第 74-75 字节 =
+#     fragment_length；读写块从第 100 字节起（block_type@100、body@106），
+#     其中 slot@128、subslot@130、index@134。
+#
+# ## 守卫怎么区分层（PROFINET 没有共同 magic 字节）
+#
+# RPC 帧的唯一可靠特征是载荷第 0 字节 = rpc_vers = 0x04；读写请求的进一步
+# 特征是首块 block_type ∈ {0x0008（写）, 0x0009（读）}（用掩码 0xFE 把两者
+# 一次比中，同时排掉响应块 0x8008/0x8009）。二层帧的 frameID 高位落在
+# 0xFE（DCP / 报警低）等区间。各字段靠这些**整帧前提**守卫只在正确的层成立。
+#
+# ## 可达性与缺口（登记，不是缺陷）
+#
+# 内核只有 length / code / address / crc 四条字段类规则。本白名单声明七个
+# 概念，其中够得着规则的只有三个：
+#   · `code`   ↔ `frame_id`             —— 命中所有帧（二层 frameID / RPC rpc_vers）；
+#   · `length` ↔ `rpc_fragment_length`  —— 仅 RPC 帧；
+#   · `address`↔ `index`                —— 仅读写 RPC 请求。
+# ⚠️ `crc` **无对应概念** —— PROFINET 载荷没有校验字段（CRC 在以太网 FCS，
+#    属链路层、不在载荷），故 `crc_corrupt` 在 PROFINET 上**不适用**。
+# ⚠️ `opnum` / `dcp_service` / `slot` / `subslot` 是**声明性概念** —— 定位与
+#    守卫都正确、也有断言守着，但内核没有「篡改 opnum / DCP 服务码 / 槽号」
+#    这类规则 → 没有任何变异规则会消费它们。这是 **Phase 0 的内核能力缺口**，
+#    按 Global Constraints「要改别的内核能力就记进报告而不是顺手改」—— 只登记。
+protocol: pnio
+anchors:
+  frame: 0
+
+# PROFINET 三条层无共同 magic 字节 → 不设 base_guards（否则会把某一层的
+# 前提强加到所有字段上）。层与层的区分交给每个字段自己的 guard。
+base_guards: []
+
+fields:
+  # frameID —— 所有二层帧（RT / DCP / PTCP / 报警 / 分片）的载荷第 0-1 字节，
+  # 2 字节大端。别名到内核的 `code`。无守卫：RPC 桩的第 0 字节是 rpc_vers，
+  # 把它改掉同样是「破坏帧类别」这一该有的变异形态。
+  frame_id: {offset: 0, width: 2, endian: big, min_value: 0}
+
+  # DCP 服务 ID —— frameID 之后第 2 字节（载荷偏移 2），1 字节。
+  # 守卫：这一帧是 DCP / 报警低（frameID 高位 = 0xFE）。声明性概念（无规则消费）。
+  dcp_service:
+    offset: 2
+    width: 1
+    endian: big
+    min_value: 0
+    guard:
+      - {offset: 0, bytes: [0xFE]}
+
+  # opnum —— DCE/RPC 桩第 68-69 字节，2 字节大端。守卫 rpc_vers==4 认 RPC 层。
+  # 声明性概念（无规则消费）。
+  opnum:
+    offset: 68
+    width: 2
+    endian: big
+    min_value: 0
+    guard:
+      - {offset: 0, bytes: [0x04]}
+
+  # fragment_length —— DCE/RPC 桩第 74-75 字节，2 字节大端。别名到 `length`。
+  # 守卫 rpc_vers==4：只在 RPC 帧成立，二层帧的第 0 字节不是 0x04。
+  rpc_fragment_length:
+    offset: 74
+    width: 2
+    endian: big
+    min_value: 0
+    guard:
+      - {offset: 0, bytes: [0x04]}
+
+  # 读写块的槽号 —— 载荷偏移 128，2 字节大端。守卫：是 RPC（rpc_vers==4）
+  # **且** 首块 block_type ∈ {0x0008, 0x0009}（读写请求，掩码 0xFE 一次比中，
+  # 同时排掉响应块 0x8008/0x8009）。声明性概念。
+  slot:
+    offset: 128
+    width: 2
+    endian: big
+    min_value: 0
+    guard:
+      - {offset: 0, bytes: [0x04]}
+      - {offset: 100, bytes: [0x00, 0x08], mask: [0xFF, 0xFE]}
+
+  # 读写块的子槽号 —— 载荷偏移 130。守卫同 slot。声明性概念。
+  subslot:
+    offset: 130
+    width: 2
+    endian: big
+    min_value: 0
+    guard:
+      - {offset: 0, bytes: [0x04]}
+      - {offset: 100, bytes: [0x00, 0x08], mask: [0xFF, 0xFE]}
+
+  # 读写块的 index —— 载荷偏移 134，2 字节大端。别名到 `address`。守卫同 slot
+  # （只有读写请求的这 2 字节才是 index，其余 RPC 操作的首块不是读写块）。
+  index:
+    offset: 134
+    width: 2
+    endian: big
+    min_value: 0
+    guard:
+      - {offset: 0, bytes: [0x04]}
+      - {offset: 100, bytes: [0x00, 0x08], mask: [0xFF, 0xFE]}

@@ -33,6 +33,7 @@ include = ["icsgen*"]
 "icsgen.protocols.modbus" = ["catalog.yaml", "mutation.yaml"]
 "icsgen.protocols.enip" = ["catalog.yaml", "mutation.yaml"]
 "icsgen.protocols.s7" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.pnio" = ["catalog.yaml", "mutation.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

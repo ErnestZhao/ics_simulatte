@@ -97,9 +97,9 @@ LAYOUTS: dict[str, PnioLayout] = {
     "rt_class_udp": PnioLayout(
         layer=LAYER_RT, transport="udp", frame_id=rt.RT_CLASS_UDP, builder="rt.build_rt_frame"
     ),
-    "rt3_alarm_high": _rt(rt.ALARM_HIGH),
-    "rt3_alarm_low": _rt(rt.ALARM_LOW),
-    "rt3_alarm_ack": _rt(rt.ALARM_LOW),
+    "rt3_alarm_high": _rt(rt.ALARM_HIGH, builder="自建 pn_rt.alarm"),
+    "rt3_alarm_low": _rt(rt.ALARM_LOW, builder="自建 pn_rt.alarm"),
+    "rt3_alarm_ack": _rt(rt.ALARM_LOW, builder="自建 pn_rt.alarm_ack"),
     # 分片帧（Task 4 只给常量与分类，布局自建于此）：首片 + 后续片
     "rt_fragmentation": _rt(rt.FRAGMENTATION_FRAME_ID, builder="自建 pn_rt.frag"),
     "rt3_frag_follow": _rt(

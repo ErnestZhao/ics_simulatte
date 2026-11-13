@@ -1,0 +1,44 @@
+name: pnio_l2_demo
+description: PROFINET IO 二层演示场景（EtherType 0x8892），覆盖 RT_CLASS_3 循环读写、DCP Get 与 PTCP 同步，含边界与异常语义
+# 二层帧直接跑在以太网上，不带 IP/TCP/UDP 封装 —— 缺省 ether_type 即 0x8892。
+transport:
+  kind: l2
+  mac_src: "02:00:00:00:00:01"
+  mac_dst: "02:00:00:00:00:02"
+operations:
+  # ---- 正常 ----
+  # RT_CLASS_3 循环输入读（frameID 0x0100）：1 字节过程数据（零告警下限）
+  - op: pnio.rt3_cyclic_read
+    params: {cycle_counter: 0, length: 1}
+    variant: normal
+  # RT_CLASS_3 循环输出写（frameID 0x0100）
+  - op: pnio.rt3_cyclic_write
+    params: {cycle_counter: 1, length: 4}
+    variant: normal
+  # DCP Get 请求（服务 ID 3）：读 NameOfStation（option 3 / sub_option 6）
+  - op: pnio.dcp_get_request
+    params: {option: 3, sub_option: 6, xid: 1}
+    variant: normal
+  # PTCP 同步帧（frameID 0xFF00）：cycle 为 PTCP SequenceID
+  - op: pnio.ptcp_sync
+    params: {cycle: 0}
+    variant: normal
+
+  # ---- 边界 ----
+  # 边界：length 与 cycle_counter 都取上界（catalog 会把带 maximum 的参数顶满）
+  - op: pnio.rt3_cyclic_read
+    params: {cycle_counter: 0, length: 1}
+    variant: boundary
+  - op: pnio.ptcp_sync
+    params: {cycle: 0}
+    variant: boundary
+
+  # ---- 异常 ----
+  # 异常：循环数据置 DataStatus 异常位
+  - op: pnio.rt3_cyclic_write
+    params: {cycle_counter: 2, length: 4}
+    variant: exception
+  # 异常：DCP Get 报异常语义
+  - op: pnio.dcp_get_request
+    params: {option: 3, sub_option: 6, xid: 2}
+    variant: exception
