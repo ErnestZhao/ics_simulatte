@@ -1232,17 +1232,34 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
      `dcerpc.ver/pkt_type/opnum/dg_frag_len` 与读写块的
      `pn_io.seq_number/api/slot_nr/subslot_nr/index/record_data_length`
      **逐字段 diff**，任一侧有值就必须相等；本文件另包含两个 sanity 门槛
-     （映射表里的 our_key 至少被我们解出过一次、tshark 侧字段名必须在
+     （映射表里的 our_key 至少被我们解出过一次 / tshark 侧字段名必须在
      `-G fields` 里注册）—— 防止「映射错位→双侧永远缺席→比对假通过」。
-   - **这不等于与设备对拍** —— 它只保证「同一份字节，我们的 inspector 与
-     tshark 的解读恒等」（没有解析器偏差）；**不能**证明我们的字节布局
-     与真实设备一致，因为**输入仍是我们自己造的**。
-   - **未来接入**：外部 pcap 一到 `reference/captures/profinet/`，
-     `_assert_row_agrees` + 两套 `_L2_MAP` / `_RPC_MAP` 直接吃 pcap 里的
-     原始帧即可（只需一个遍历 pcap 帧的入口，不需重写映射表）。
-     候选来源：GitLab `rockdPro/Profinet-samplecaptures`、Wireshark
-     wiki SampleCaptures、DigitalCorpora `ics-*` 系列、Brad Duncan
-     Malware-Traffic-Analysis OT 演练包。
+   - ⚠️⚠️ **状态再更新（2026-11-13 尾巴 #1 部分闭合）**：**外部真样本已到手 &
+     DCP 侧对拍完成** —— `datasets/pcap-samples/{profinet,emrek/Profinet}/`
+     下的 6 份 pcap（cloudshark 76038eaa4a3b + Wireshark 用户样本，含 VLAN
+     变体）由 `tests/test_pnio_real_captures.py` 直接喂给我们的
+     `dcp.parse_dcp_header` 与 tshark 逐字段 diff —— **共 44 帧 / 220
+     处字段级一致**（阈值为 15 帧 / 40 字段，实际 3× 以上），涵盖
+     `pn_rt.frame_id` + `pn_dcp.service_id/service_type/xid/data_length`；
+     VLAN 剥壳、ARP 帧跳过、非 PROFINET EtherType 帧跳过 都已有单独断言。
+   - ⚠️ **尾巴 #1 剩余部分 → 新开子项 #1a：RPC 层 LE-DREP 支持缺失**。
+     真设备的 RPC 帧**用 DREP=`10 00 00 00`（小端）+ RFC 4122 混合端序
+     UUID**（具体实例：`profinet.pcap` / `emrek/Profinet/pro.pcap` /
+     `pro3.pcap` 共 5 帧）；本仓 `rpc.parse_dce_rpc_stub` 与生成器同假设
+     大端 DREP + 直列 UUID（见 `icsgen/protocols/pnio/rpc.py:53-64`），
+     对真字节会抛 `RPC 帧被截断`。tshark 能解、我们不能 —— 尾巴 #1
+     本项**未闭合**，且新登记为 **尾巴 #1a**，同时
+     `test_real_rpc_captures_reveal_le_drep_parser_gap` 会确证这个
+     缺口存在（将来支持 LE-DREP 后该测试会 fail 提醒重写）。
+   - **这不等于与设备对拍（对 RTC1 字节布局而言）** —— DCP 侧已反证确认
+     我们 ⇄ tshark  ⇄ 真字节三方一致；RTC1 循环帧本样本集里未出现，
+     依旧靠尾巴 #9 （IOxS 带否）登记。
+   - **未来接入**：更多 pcap 一到 `datasets/pcap-samples/profinet/`，
+     `_REAL_CAPTURES` 里加一行即可（`_assert_row_agrees` +
+     `_L2_MAP` / `_RPC_MAP` 与 `_our_l2_fields` / `_our_rpc_fields`
+     不需重写）。候选来源：GitLab `rockdPro/Profinet-samplecaptures`、
+     Wireshark wiki SampleCaptures、DigitalCorpora `ics-*` 系列、
+     Brad Duncan Malware-Traffic-Analysis OT 演练包。
 2. **tshark 交叉校验在 CI 上跳过**：CI 的 runner 没有 tshark —— 需要一条
    **不依赖 tshark** 的等价断言兜底（自己解自己的字节）。
 3. **IOObjectID 与 SequenceNumber 单重校验**（裁定 P4-14）：Scapy 无类、
