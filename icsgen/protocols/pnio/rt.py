@@ -6,8 +6,8 @@ RT 层：Ethernet 头之后的那 2 字节 frameID 与其后的 RTCPDU（循环�
 事实依据（2026-11-13 实测，设计规格 §1.3）：
 
   · Scapy `scapy/contrib/pnio.py:22-37` 的 `PNIO_FRAME_IDS` —— 各 FrameID 的名字；
-  · `:40-58` 的 `i2s_frameid` —— 0x0100–0x0FFF → RT_CLASS_3、0x8000–0xC000 →
-    RT_CLASS_1、0xC000–0xFC00 → RT_CLASS_UDP、0xFF80–0xFF90 → Fragmentation；
+  · `:40-58` 的 `i2s_frameid` —— 0x0100–0x0FFF → RT_CLASS_3、0x8000–0xBFFF →
+    RT_CLASS_1、0xC000–0xFBFF → RT_CLASS_UDP、0xFF80–0xFF8F → Fragmentation；
   · `:61-83` 的 `s2i_frameid` —— 反查；
   · `:90-114` 的 `ProfinetIO` —— 只有 frameID 一个字段，按 frameID 分派载荷；
   · `:117-118` —— `bind_layers(Ether, ProfinetIO, type=0x8892)`；
@@ -18,6 +18,11 @@ RT 层：Ethernet 头之后的那 2 字节 frameID 与其后的 RTCPDU（循环�
 ⚠️ **Scapy 的 `pnio.py` 里没有数值型的 `RT_CLASS_*` 常量**（`i2s_frameid` 只给
 字符串）—— 唯一的数值枚举在 `pnio_rpc.py:262-267`。本模块自己定义这套常量
 （裁定 P4-7）。
+
+⚠️ **没有 RT_CLASS_2 这个 FrameID 类别** —— 别编一个别名出来：Scapy 的
+`i2s_frameid` 里 0x4000–0x7FFF **无归属**（tshark 4.4.14 把 0x1000–0x7FFF 标成
+`Reserved ID`），而 `pnio_rpc.py` 里的 `RT_CLASS_2` 是 **IOCR 的属性码 2**，
+不是 FrameID —— 与本模块无关。
 
 ## 线上字节布局（**实测钉死**）
 
@@ -44,7 +49,9 @@ CycleCounter 在前」的直觉相反，是本层最容易写错的地方。
 即：Scapy 的字段声明顺序（data 在前）与线上顺序一致，**Scapy 在 RT 层可以当
 字节 oracle** —— 本模块的黄金字节就是与它逐字节对拍出来的。
 
-⚠️ 但 **IOxS 字节不能与 Scapy 对拍**（见 F2）。
+⚠️ 但**一致的范围是「去掉 IOxS 字节后的 RTCPDU」**，不是整帧：Scapy 的
+`PNIORealTimeCyclicPDU` 没有 IOxS 字段，而 IOxS 那 1 字节的位序与 Scapy 的
+注释相反（见 F2）—— 对不上。整帧是 `frameID(2) | RTCPDU`。
 
 ## F2 的核实结论（IOxS 在不在、在哪儿）
 
@@ -62,12 +69,19 @@ bit7=extension，但 Scapy 的 `BitField` 把**第一个声明的字段放在最
 
 ⚠️ **PROFINET 全链路是大端**（frameID 与 CycleCounter 都是 2 字节大端）。
 
-## Wireshark 的最小帧长
+## Wireshark 的最小帧长（tshark 4.4.14 实测）
 
-tshark 4.4.14 的 `pn_rt` 解析器要求 RT 帧**至少 8 字节**（frameID(2) +
-C_SDU ≥ 2 + RT 头(4)）—— 只有 IOxS 字节、没有过程数据的 7 字节帧会被判
-`Malformed Packet`。本模块的构造器不拦这种退化帧（结构上它合法），但生成的
-流量要过「零 expert 告警」的话，过程数据至少给 1 字节。
+`pn_rt` 解析器**本身** 7 字节（frameID(2) + C_SDU ≥ 1 + RT 头(4)）就能解出
+frame_id / cycle_counter / ds / transfer_status 四个字段 —— 但**「零 expert
+告警」要 8 字节**：C_SDU 只有 1 字节时，tshark 会把这 1 字节继续交给下一层
+解析器（RTC3 → `PNIO`、RTC1 → `ICBAAccoServ`），那两层会抛异常 → `Malformed
+Packet`。实测（手搓 pcap，不用 Scapy 封装）：
+
+  · RTC3（0x0100）7 字节 → Malformed，8 字节 → 零告警；
+  · RTC1（0x8000）7 字节 → Malformed，8 字节 → 零告警。
+
+本模块的构造器不拦这种退化帧（结构上它合法 —— 7 字节是本模块能解析的最短
+帧），但生成的流量要过「零 expert 告警」的话，过程数据至少给 1 字节。
 """
 
 from __future__ import annotations
@@ -79,11 +93,6 @@ ETHER_TYPE_PROFINET = 0x8892
 
 #: RT_CLASS_1 的 FrameID 起点（0x8000–0xBFFF）
 RT_CLASS_1 = 0x8000
-
-#: RT_CLASS_2 与 RT_CLASS_1 共用 0x8000 起的区间 —— Scapy 的 `i2s_frameid`
-#: 只给 RT_CLASS_1（`:52-53`），数值枚举里 RT_CLASS_2 是 IOCR 的**属性码**
-#: （`pnio_rpc.py:262-267`），不是 FrameID。此处保留别名只为计划的编号口径。
-RT_CLASS_2 = 0x8000
 
 #: RT_CLASS_3 的 FrameID 起点（0x0100–0x0FFF）
 RT_CLASS_3 = 0x0100
@@ -191,6 +200,14 @@ def _check_bytes(name: str, value: bytes) -> bytes:
     return bytes(value)
 
 
+def _check_bool(name: str, value: bool) -> None:
+    """标志位必须是布尔 —— 整数/字符串都不许（否则 `2` 会被当真值接受）。"""
+    if not isinstance(value, bool):
+        raise TypeError(
+            f"{name}必须是布尔，收到 {value!r}（{type(value).__name__}）"
+        )
+
+
 def build_ioxs(
     *, data_state: int = 1, instance: int = 0, reserved: int = 0, extension: bool = False
 ) -> int:
@@ -201,10 +218,13 @@ def build_ioxs(
     ⚠️ **位序与 Scapy 相反** —— Scapy 的 `PNIORealTime_IOxS` 把第一个声明的
     `BitField` 放在最高位（实测 `dataState=1` → `0x80`），与它自己注释引的
     IEC 表不一致。本模块按 IEC 的位序（见模块 docstring 的 F2 结论）。
+
+    `extension` 是布尔标志 —— 传非布尔要报 TypeError（不许 `2` 被当真值）。
     """
     _check_u8("IOxS.DataState", data_state)
     _check_u8("IOxS.Instance", instance)
     _check_u8("IOxS.reserved", reserved)
+    _check_bool("IOxS.Extension", extension)
     if data_state > 1:
         raise ValueError(f"IOxS.DataState 越界：{data_state}（取值 0..1）")
     if instance > 0b11:
@@ -270,6 +290,11 @@ def build_rt_frame(
     `dataStatus` 缺省一致（`pnio.py:185`）。
 
     `ioxs` 是循环数据区最前面的那 1 字节（IOxS），用 `build_ioxs` 拼。
+
+    ⚠️ **`ioxs` 缺省 0x00 = DataState 为 bad** —— 按 IEC 位表 bit0=0 就是
+    「数据状态坏」。要发 good 的数据，必须显式给
+    `ioxs=build_ioxs(data_state=1)`（= 0x01）。注意这与 `build_ioxs()` 自己的
+    缺省（`data_state=1` = good）**不是**一回事 —— 两者差一个字节。
     """
     _check_u16("frameID", frame_id)
     payload = _check_bytes("循环数据", data)

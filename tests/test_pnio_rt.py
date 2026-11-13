@@ -9,6 +9,10 @@ import pytest
 
 from icsgen.protocols.pnio import rt
 
+#: 去掉 IOxS 字节后的 RTCPDU 在整帧里的切片 —— Scapy 的 `PNIORealTimeCyclicPDU`
+#: 没有 IOxS 字段（IOxS 属于循环数据区），故与 Scapy 对拍的范围就是这一段
+RTCPDU_SLICE = slice(3, None)
+
 
 def test_an_rt3_frame_is_stable_byte_for_byte():
     """RT 帧的字节必须逐字节钉死 —— 大端，帧 ID 在前。
@@ -147,15 +151,20 @@ def test_build_rt_frame_rejects_a_non_bytes_payload():
         rt.build_rt_frame(frame_id=0x0100, data="1234")
 
 
-def test_the_rt_frame_is_byte_identical_to_scapys_cyclic_pdu():
-    """F1 核实：Scapy 的 `PNIORealTimeCyclicPDU` 与本模块逐字节一致。
+@pytest.mark.parametrize("frame_id", [0x0100, 0x8000])
+def test_the_rt_frame_is_byte_identical_to_scapys_cyclic_pdu(frame_id):
+    """F1 核实：**去掉 IOxS 字节后的 RTCPDU** 与 Scapy 逐字节一致。
 
-    Scapy 的 data 区不含 IOxS 字段（本模块多一个 IOxS 字节），故对拍的是
-    「去掉 IOxS 字节后的 RTCPDU」。
+    Scapy 的 `PNIORealTimeCyclicPDU` 没有 IOxS 字段（IOxS 属于循环数据区，
+    见 F2），故对拍范围是 `RTCPDU_SLICE`（= 去掉 IOxS 字节后的那段），
+    不是整帧 —— IOxS 那 1 字节 Scapy 的位序是反的，对不了。
+
+    RTC3（0x0100）与 RTC1（0x8000）两种 frameID 都要对拍 —— RT 头在帧尾，
+    与 frameID 的类别无关。
     """
     pnio = pytest.importorskip("scapy.contrib.pnio")
     frame = rt.build_rt_frame(
-        frame_id=0x0100, data=b"\x11\x22\x33\x44", cycle_counter=0x1234
+        frame_id=frame_id, data=b"\x11\x22\x33\x44", cycle_counter=0x1234
     )
     scapy_pdu = pnio.PNIORealTimeCyclicPDU(
         data=[pnio.PNIORealTimeCyclicDefaultRawData(data=b"\x11\x22\x33\x44")],
@@ -164,4 +173,84 @@ def test_the_rt_frame_is_byte_identical_to_scapys_cyclic_pdu():
         dataStatus=0x35,
         transferStatus=0,
     )
-    assert bytes(scapy_pdu) == frame[3:]
+    assert bytes(scapy_pdu) == frame[RTCPDU_SLICE]
+
+
+def test_there_is_no_rt_class_2_frame_id():
+    """**没有 RT_CLASS_2 这个 FrameID 类别** —— 别再编一个别名出来。
+
+    Scapy 的 `i2s_frameid`（`pnio.py:40-58`）里 0x4000–0x7FFF 无归属（tshark
+    把 0x1000–0x7FFF 标成 reserved ID）；`pnio_rpc.py` 里的 `RT_CLASS_2` 是
+    **IOCR 的属性码 2**，不是 FrameID —— 与本模块无关。
+    """
+    assert not hasattr(rt, "RT_CLASS_2")
+    assert rt.frame_id_class(0x4000) == "OTHER"
+    assert rt.frame_id_class(0x7FFF) == "OTHER"
+
+
+def test_build_ioxs_rejects_out_of_range_field_values():
+    """IOxS 的三个字段各有取值域 —— 越界要报 ValueError。"""
+    with pytest.raises(ValueError):
+        rt.build_ioxs(data_state=2)
+    with pytest.raises(ValueError):
+        rt.build_ioxs(instance=4)
+    with pytest.raises(ValueError):
+        rt.build_ioxs(reserved=16)
+
+
+def test_build_ioxs_rejects_a_non_boolean_extension():
+    """`extension` 是布尔标志 —— 传整数/字符串都不许（否则 2 会被当真值接受）。"""
+    with pytest.raises(TypeError):
+        rt.build_ioxs(extension=2)
+    with pytest.raises(TypeError):
+        rt.build_ioxs(extension="yes")
+    assert rt.build_ioxs(extension=True) == 0x81  # bit0=1（缺省 good）| bit7=1
+
+
+def test_the_field_type_checks_reject_non_integers():
+    """类型错是 TypeError（不是 ValueError）—— 与本仓其它层一致。"""
+    with pytest.raises(TypeError):
+        rt.build_ioxs(data_state="1")
+    with pytest.raises(TypeError):
+        rt.build_ioxs(instance=1.0)
+    with pytest.raises(TypeError):
+        rt.build_rt_frame(frame_id="0100", data=b"")
+    with pytest.raises(TypeError):
+        rt.build_rt_frame(frame_id=0x0100, data=b"", cycle_counter=1.0)
+    with pytest.raises(TypeError):
+        rt.build_rt_frame(frame_id=0x0100, data=b"", data_status="35")
+
+
+def test_a_bool_is_not_an_acceptable_field_value():
+    """`bool` 是 `int` 的子类，但不是合法的协议字段值 —— 拒掉。"""
+    with pytest.raises(TypeError):
+        rt.build_ioxs(data_state=True)
+    with pytest.raises(TypeError):
+        rt.build_rt_frame(frame_id=0x0100, data=b"", cycle_counter=True)
+
+
+def test_parse_rt_frame_accepts_the_seven_byte_minimum():
+    """最短的可用 RT 帧是 7 字节（frameID(2) + IOxS(1) + RT 头(4)）—— 恰好可解析。"""
+    frame = bytes.fromhex("0100" "01" "1234" "35" "00")
+    assert len(frame) == 7
+    parsed = rt.parse_rt_frame(frame)
+    assert parsed["frame_id"] == 0x0100
+    assert parsed["ioxs"] == 0x01
+    assert parsed["data"] == b""
+    assert parsed["cycle_counter"] == 0x1234
+    assert parsed["data_status"] == 0x35
+    assert parsed["transfer_status"] == 0x00
+
+
+def test_the_default_ioxs_byte_means_a_bad_data_state():
+    """缺省 `ioxs=0` → bit0=0 → DataState=**bad**（IEC 位表）。
+
+    要发 good 的数据，必须显式 `build_ioxs(data_state=1)` —— 缺省值不是 good。
+    """
+    frame = rt.build_rt_frame(frame_id=0x0100, data=b"\xaa")
+    assert frame[2] == 0x00
+    assert frame[2] & rt.IOXS_DATA_STATE_BIT == 0x00  # bit0=0 → bad
+    good = rt.build_ioxs(data_state=1)
+    assert good == 0x01
+    good_frame = rt.build_rt_frame(frame_id=0x0100, data=b"\xaa", ioxs=good)
+    assert good_frame[2] & rt.IOXS_DATA_STATE_BIT == 0x01
