@@ -67,8 +67,17 @@ value`；RPC 层的块是 `block_type / block_length / block_version / body`。
     认帧；`pfc_flags = 0` 时 WireGuard 的启发式（首字节 4、其后 3 字节为 0）
     会先把 UDP 载荷抢走，帧就变成 `WireGuard Protocol`。本模块取
     `0x83`（first_frag | last_frag | object），非零即可避开。
-  · **`fragment_length` = 从 `opnum` 起到帧尾的字节数**（= NDR 体长 + 12）。
-    填小了 tshark 直接报 `[Malformed Packet: DCERPC]`。
+  · **`fragment_length` = stub 长度**（NDR 封装 + 块序列，**不含** 80 字节头）。
+    这是本仓的口径，与 **tshark 的阈值**、**Scapy 的 `LenField` 语义**
+    （「If None, it will be filled with the size of the payload」）**一致**：
+    tshark 把 `fragment_length` 当作 stub 的**上界**
+    （`stub_len = min(剩余字节, fragment_length)`）—— 实测 `stub-1` 报
+    `[Malformed Packet: DCERPC]`、`stub` 起正常；尾部多塞的字节在
+    `fragment_length = stub` 时被忽略、在 `stub + 12` 时会被 tshark 当成块解。
+    Scapy 那边 `DceRpc4.len`（`LenField`）填的也是 payload（stub）长度 ——
+    改口径后本仓的 80 字节头与 Scapy **逐字节相同**。
+    ⚠️ **真实设备的口径未对拍**（本机没有 PROFINET 抓包样本）—— 若真机填的是
+    「从 `opnum` 起到帧尾」（= stub + 12），这里会与之不符，登记为待对拍项。
   · **块版本必须是 1.0**：`block_version = 0` 时 tshark 报
     `Block version 0.0 not implemented yet!`（expert 告警）。
   · **Scapy 与 tshark 有出入的四处**（本模块以 tshark / 规范为准）：
@@ -104,6 +113,25 @@ value`；RPC 层的块是 `block_type / block_length / block_version / body`。
     `AlarmCRBlockReq: no corresponding AR found!` —— 这是 tshark 的**会话状态**
     要求（它要先把 AR 建立起来），**不是字节层错误**：同一帧里带上 AR 块，
     该 Note 立刻消失。
+
+## ⚠️ 已删的参数：`call_id`
+
+DCE/RPC v4 connectionless（DG）头里**没有** call id 槽 —— 之前的 `call_id`
+参数声明了、校验了，却**从未写进任何字节**，调用方传什么都不生效。已删除，
+免得造成「传了就有用」的错觉。
+
+## ⚠️ `CM_UDPRT_PORT`（0x8892）的口径 —— 未与真机对拍
+
+`CM_UDPRT_PORT` 是 AR 块的 `CMInitiatorUDPRTPort` 与 IOCR / AlarmCR 块的 `LT`
+的缺省值。**0x8892 = 34962 既是 PROFINET 的 EtherType，也是一个 PROFINET IO 的
+UDP 端口** —— Wireshark 的 PROFINET RT 解码器就绑在 `udp.port 34962`
+（`packet-pn-rt.c` 的 `PROFINET_UDP_PORT 0x8892`），Scapy 的
+`bind_layers(UDP, ProfinetIO, dport=0x8892)` 同理；tshark 把该字段注册成
+`BASE_PT_UDP`（**UDP 端口**），且只用于显示、不做任何校验。
+⚠️ 它**不是** RPC 端口（RPC 走 UDP 34964 = 0x8894，那是本模块的
+`RPC_PORT`，是**传输层**的事，与 AR 块里的这个字段不是一回事）。
+⚠️ **真实设备的 AR 块里这个字段填什么 —— 本机无 PROFINET 抓包样本，查不到**，
+按「不许猜」的口径登记为**未对拍**（与 Scapy 一致）。
 
 ## opnum 语义表（tshark 实测，Scapy 里没有这张表）
 
@@ -224,7 +252,24 @@ ALARM_CR_PROPERTIES_TRANSPORT_UDP = 1 << 1
 #: IOCRType —— 1 = Input CR
 IOCR_TYPE_INPUT = 1
 
-#: CMInitiatorUDPRTPort / LT —— PROFINET 的 RPC 端口（0x8892）
+#: 子模块属性（`SubmoduleProperties`）的位掩码（tshark 4.4.14 逐位实测）。
+#: 低两位是 **Type**：0 = 无 / 1 = 输入 / 2 = 输出 / **3 = 输入+输出**。
+SUBMODULE_PROPERTIES_TYPE_MASK = 0x0003
+SUBMODULE_PROPERTIES_TYPE_NONE = 0x0000
+SUBMODULE_PROPERTIES_TYPE_INPUT = 0x0001
+SUBMODULE_PROPERTIES_TYPE_OUTPUT = 0x0002
+SUBMODULE_PROPERTIES_TYPE_INPUT_AND_OUTPUT = 0x0003
+#: bit2 = SharedInput
+SUBMODULE_PROPERTIES_SHARED_INPUT = 1 << 2
+#: bit5 = DiscardIOXS
+SUBMODULE_PROPERTIES_DISCARD_IOXS = 1 << 5
+
+#: `DataDescription` 的取值（tshark 的 `pn_io_data_description` 表）
+DATA_DESCRIPTION_INPUT = 0x0001
+DATA_DESCRIPTION_OUTPUT = 0x0002
+
+#: CMInitiatorUDPRTPort / LT —— PROFINET IO 的 **UDP** 端口（0x8892 = 34962）。
+#: ⚠️ **未与真机对拍**（本机没有 PROFINET 抓包样本）—— 口径登记见模块 docstring。
 CM_UDPRT_PORT = 0x8892
 
 #: NDR 参数封装的长度（字节）—— 请求与响应都是 5 个 4 字节字段
@@ -357,7 +402,6 @@ def build_dce_rpc_stub(
     interface_id: bytes | str | uuid.UUID | None = None,
     body: bytes = b"",
     sequence_number: int = 1,
-    call_id: int = 1,
 ) -> bytes:
     """PROFINET IO 的 RPC 帧：DCE/RPC v4 connectionless 头 + NDR 参数封装 + 体。
 
@@ -379,8 +423,9 @@ def build_dce_rpc_stub(
     `max_count` / `actual_count` 是**块个数**（不是字节数）—— Scapy 在这里填
     的是字节数，tshark 按块个数解，本模块以 tshark 为准。
 
-    `object_id` 默认 `UUID_PROFINET_IO`，`interface_id` 默认
-    `UUID_IO_DEVICE_INTERFACE`（响应用 `UUID_IO_CONTROLLER_INTERFACE`）。
+    `object_id` 默认 `UUID_PROFINET_IO`。`interface_id` 的缺省**按方向分流**：
+    请求 → `UUID_IO_DEVICE_INTERFACE`（打给设备），响应 →
+    `UUID_IO_CONTROLLER_INTERFACE`（打给控制器）。
 
     ⚠️ **P4-14（单重校验）**：IOConnect 的 `IOObjectID` / `SequenceNumber`
     在 Scapy 与 tshark 里都不可见 —— 本层把它们落在 DCE/RPC 头里**真实存在**
@@ -397,14 +442,16 @@ def build_dce_rpc_stub(
         )
     _check_u16("opnum", opnum)
     _check_u32("序列号", sequence_number)
-    _check_u32("Call ID", call_id)
 
     obj = UUID_PROFINET_IO if object_id is None else _uuid_to_bytes(object_id, "对象 UUID")
-    ifid = (
-        UUID_IO_DEVICE_INTERFACE
-        if interface_id is None
-        else _uuid_to_bytes(interface_id, "接口 UUID")
-    )
+    if interface_id is None:
+        ifid = (
+            UUID_IO_CONTROLLER_INTERFACE
+            if ptype == PTYPE_RESPONSE
+            else UUID_IO_DEVICE_INTERFACE
+        )
+    else:
+        ifid = _uuid_to_bytes(interface_id, "接口 UUID")
 
     blocks = _split_blocks(body)
     count = len(blocks)
@@ -415,8 +462,9 @@ def build_dce_rpc_stub(
         ndr = struct.pack(">IIIII", 0, args_len, count, 0, count)
     stub = ndr + body
 
-    # fragment_length 从 opnum（偏移 68）算到帧尾：头尾这段是 12 字节
-    fragment_length = len(stub) + 12
+    # fragment_length = stub 长度（NDR 封装 + 块序列）—— 见模块 docstring 的口径登记
+    fragment_length = len(stub)
+    _check_u16("分片长度", fragment_length)
 
     header = (
         struct.pack(">BBBB", 4, ptype, PFC_FLAGS, 0x00)
@@ -640,6 +688,8 @@ def build_iocr_block(
     for api in apis:
         api_number, io_data_objects, iocs = api
         _check_u32("API 号", api_number)
+        _check_u16("IO 数据对象数", len(io_data_objects))
+        _check_u16("IOCS 条数", len(iocs))
         api_bytes += struct.pack(">I", api_number)
         api_bytes += struct.pack(">H", len(io_data_objects))
         for item in io_data_objects:
@@ -657,6 +707,7 @@ def build_iocr_block(
             api_bytes += struct.pack(">HHH", slot, subslot, frame_offset)
         api_count += 1
 
+    _check_u16("API 数", api_count)
     body = (
         struct.pack(">HHH", iocr_type, iocr_reference, lt)
         + struct.pack(">I", iocr_properties)
@@ -692,14 +743,22 @@ def build_expected_submodule_block(
     DataDescription(2) | SubmoduleDataLength(2) | LengthIOCS(1) |
     LengthIOPS(1)`。
 
+    ⚠️ **一个子模块可以有多条 DataDescription** —— `SubmoduleProperties`
+    的低两位（Type）决定条数：**3 = 输入+输出 → 必须写两条**
+    （第一条 Input、第二条 Output）。少写一条，tshark 那边立刻
+    `[Malformed Packet: PNIO (Device Interface)]`，所以本构造器在
+    `Type == 3` 而条数不足 2 时**直接报错**。
+
     `apis` 的每一项是 `(API 号, 槽号, 模块标识号, 模块属性, 子模块列表)`；
-    子模块列表的元素是 `(子槽号, 子模块标识号, 子模块属性, 数据描述,
-    子模块数据长度, IOCS 长度, IOPS 长度)` 七元组。
+    子模块列表的元素是 `(子槽号, 子模块标识号, 子模块属性, 数据描述列表)`；
+    数据描述列表的元素是 `(数据描述, 子模块数据长度, IOCS 长度, IOPS 长度)`
+    四元组。
 
     `DataDescription`：**1 = Input、2 = Output**（大端）。
 
     依据：Scapy `pnio_rpc.py:1105-1114` 的形状 + **tshark 4.4.14 实测**
-    （逐字段对拍，零 expert 告警）。
+    （逐字段对拍，零 expert 告警；Type=3 的两条 DataDescription 由
+    tshark 的 `dissect_ExpectedSubmoduleBlockReq_block` 逐位实测钉死）。
     """
     api_bytes = b""
     api_count = 0
@@ -709,31 +768,37 @@ def build_expected_submodule_block(
         _check_u16("槽号", slot)
         _check_u32("模块标识号", module_ident)
         _check_u16("模块属性", module_properties)
+        _check_u16("子模块数", len(submodules))
         api_bytes += struct.pack(">IHI", api_number, slot, module_ident)
         api_bytes += struct.pack(">H", module_properties)
         api_bytes += struct.pack(">H", len(submodules))
         for sub in submodules:
-            (
-                subslot,
-                ident,
-                properties,
-                data_description,
-                data_length,
-                length_iocs,
-                length_iops,
-            ) = sub
+            subslot, ident, properties, data_descriptions = sub
             _check_u16("子槽号", subslot)
             _check_u32("子模块标识号", ident)
             _check_u16("子模块属性", properties)
-            _check_u16("数据描述", data_description)
-            _check_u16("子模块数据长度", data_length)
-            _check_u8("IOCS 长度", length_iocs)
-            _check_u8("IOPS 长度", length_iops)
+            _check_u16("数据描述条数", len(data_descriptions))
+            expected = 2 if properties & SUBMODULE_PROPERTIES_TYPE_MASK == (
+                SUBMODULE_PROPERTIES_TYPE_INPUT_AND_OUTPUT
+            ) else 1
+            if len(data_descriptions) < expected:
+                raise ValueError(
+                    f"子模块属性 0x{properties:04x}（Type = "
+                    f"{properties & SUBMODULE_PROPERTIES_TYPE_MASK}）要求 {expected} 条 "
+                    f"DataDescription，实际给了 {len(data_descriptions)} 条"
+                )
             api_bytes += struct.pack(">HIH", subslot, ident, properties)
-            api_bytes += struct.pack(">HH", data_description, data_length)
-            api_bytes += bytes((length_iocs, length_iops))
+            for dd in data_descriptions:
+                data_description, data_length, length_iocs, length_iops = dd
+                _check_u16("数据描述", data_description)
+                _check_u16("子模块数据长度", data_length)
+                _check_u8("IOCS 长度", length_iocs)
+                _check_u8("IOPS 长度", length_iops)
+                api_bytes += struct.pack(">HH", data_description, data_length)
+                api_bytes += bytes((length_iocs, length_iops))
         api_count += 1
 
+    _check_u16("API 数", api_count)
     body = struct.pack(">H", api_count) + api_bytes
     return build_rpc_block(
         block_type=BLOCK_TYPE_EXPECTED_SUBMODULE_BLOCK_REQ,

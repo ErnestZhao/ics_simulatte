@@ -11,6 +11,7 @@ AlarmCRBlockReq）。
 from __future__ import annotations
 
 import struct
+import uuid
 
 import pytest
 
@@ -39,6 +40,61 @@ def test_the_rpc_header_is_80_bytes_and_starts_with_the_dce_rpc_version():
     assert frame[4:7] == b"\x00\x00\x00"  # DREP = 大端 / ASCII / IEEE
 
 
+def test_the_fragment_length_counts_the_stub_and_nothing_else():
+    """`fragment_length` = **stub 长度**（NDR 封装 + 块序列），不含 80 字节头。
+
+    这是 tshark 的阈值（实测 `stub-1` 就报 Malformed、`stub` 起正常）与
+    Scapy 的 `LenField`（「filled with the size of the payload」）**共同**的口径。
+    """
+    body = rpc.build_ar_block(ar_uuid=bytes(16), station_name=b"test")
+    frame = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_CONNECT, body=body)
+    stub_len = len(frame) - rpc.RPC_HEADER_LEN
+    assert struct.unpack(">H", frame[74:76])[0] == stub_len
+
+
+def test_the_rpc_header_is_byte_for_byte_the_scapy_dce_rpc_layout():
+    """80 字节头与 Scapy 的 `DceRpc4` **逐字节相同**（含 fragment_length）。"""
+    from scapy.contrib.pnio_rpc import ARBlockReq, PNIOServiceReqPDU
+    from scapy.layers.dcerpc import DceRpc4
+
+    ar_block = rpc.build_ar_block(ar_uuid=bytes(16), station_name=b"")
+    mine = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_CONNECT, body=ar_block)
+
+    scapy_block = ARBlockReq(
+        ARType=1,
+        ARUUID=uuid.UUID(bytes=bytes(16)),
+        SessionKey=0,
+        CMInitiatorMacAdd="00:00:00:00:00:00",
+        CMInitiatorObjectUUID=uuid.UUID(bytes=rpc.UUID_IO_DEVICE_INTERFACE),
+        CMInitiatorStationName="",
+    )
+    scapy_frame = bytes(
+        DceRpc4(
+            ptype=0,
+            flags1=rpc.PFC_FLAGS,
+            flags2=0,
+            endian=0,  # 大端 DREP —— PROFINET 恒为大端
+            encoding=0,
+            float=0,
+            reserved1=0,
+            serial_hi=0,
+            object=uuid.UUID(bytes=rpc.UUID_PROFINET_IO),
+            if_id=uuid.UUID(bytes=rpc.UUID_IO_DEVICE_INTERFACE),
+            act_id=uuid.UUID(bytes=bytes(16)),
+            server_boot=0,
+            if_vers=1,
+            seqnum=1,
+            opnum=0,
+            ihint=0xFFFF,
+            ahint=0xFFFF,
+            auth_proto=0,
+            serial_lo=0,
+        )
+        / PNIOServiceReqPDU(blocks=[scapy_block])
+    )
+    assert mine[: rpc.RPC_HEADER_LEN] == scapy_frame[: rpc.RPC_HEADER_LEN]
+
+
 def test_the_object_uuid_is_the_profinet_io_object_by_default():
     frame = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_CONNECT)
     parsed = rpc.parse_dce_rpc_stub(frame)
@@ -46,11 +102,84 @@ def test_the_object_uuid_is_the_profinet_io_object_by_default():
     assert parsed["interface_id"] == "dea00001-6c97-11d1-8271-00a02442df7d"
 
 
+def test_a_response_carries_the_status_and_no_args_max():
+    """响应方向：第一个 4 字节是 `status`（四个错误码字节），**没有** `args_max`。"""
+    frame = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_CONNECT, ptype=rpc.PTYPE_RESPONSE)
+    parsed = rpc.parse_dce_rpc_stub(frame)
+    assert "status" in parsed
+    assert "args_max" not in parsed
+    assert parsed["status"] == 0
+
+
+def test_the_status_is_four_error_code_bytes():
+    """`status` 的四个字节是 ErrorCode / ErrorDecode / ErrorCode1 / ErrorCode2。"""
+    frame = bytearray(rpc.build_dce_rpc_stub(opnum=0, ptype=rpc.PTYPE_RESPONSE))
+    frame[rpc.RPC_HEADER_LEN : rpc.RPC_HEADER_LEN + 4] = b"\x01\x02\x03\x04"
+    parsed = rpc.parse_dce_rpc_stub(bytes(frame))
+    assert parsed["status"] == 0x01020304
+    # 响应方向第一个 4 字节是 status，不是 args_max
+    assert frame[rpc.RPC_HEADER_LEN : rpc.RPC_HEADER_LEN + 4] == b"\x01\x02\x03\x04"
+
+
+def test_a_response_defaults_to_the_controller_interface():
+    """响应方向的 interface 槽缺省是**控制器**接口（请求方向才是设备接口）。"""
+    response = rpc.build_dce_rpc_stub(opnum=0, ptype=rpc.PTYPE_RESPONSE)
+    request = rpc.build_dce_rpc_stub(opnum=0, ptype=rpc.PTYPE_REQUEST)
+    assert rpc.parse_dce_rpc_stub(response)["interface_id"] == (
+        "dea00002-6c97-11d1-8271-00a02442df7d"
+    )
+    assert rpc.parse_dce_rpc_stub(request)["interface_id"] == (
+        "dea00001-6c97-11d1-8271-00a02442df7d"
+    )
+
+
+def test_the_dead_call_id_parameter_is_gone():
+    """DCE/RPC v4 connectionless 头里没有 call id 槽 —— 那个参数是死参数，已删。"""
+    with pytest.raises(TypeError):
+        rpc.build_dce_rpc_stub(opnum=0, call_id=42)
+
+
+def test_an_argument_body_shorter_than_announced_is_rejected():
+    """报文体被截断（args_len > 实际字节）必须报错，不能静默返回半截。"""
+    frame = bytearray(
+        rpc.build_dce_rpc_stub(opnum=0, body=rpc.build_ar_block(ar_uuid=bytes(16)))
+    )
+    struct.pack_into(">I", frame, rpc.RPC_HEADER_LEN + 4, 999)  # args_len
+    with pytest.raises(ValueError, match="截断"):
+        rpc.parse_dce_rpc_stub(bytes(frame))
+
+
+def test_an_invalid_block_sequence_is_rejected():
+    """块序列不合法时必须报错 —— 块个数要填进 max_count，数错了 tshark 那边是乱码。"""
+    with pytest.raises(ValueError):
+        rpc.build_dce_rpc_stub(opnum=0, body=b"\x01\x02\x03")
+    with pytest.raises(ValueError):
+        rpc.build_dce_rpc_stub(
+            opnum=0, body=rpc.build_rpc_block(block_type=1, body=b"abcd")[:-1]
+        )
+
+
+def test_an_over_long_stub_is_rejected_with_a_value_error():
+    """stub 长到 fragment_length 溢出 u16 时报 ValueError，不能漏出 struct.error。"""
+    big = rpc.build_rpc_block(block_type=0x0101, block_version=0x0100, body=b"\x00" * 65533)
+    with pytest.raises(ValueError):
+        rpc.build_dce_rpc_stub(opnum=0, body=big)
+
+
+def test_a_block_length_below_two_is_rejected():
+    """块长度字段至少要装下 2 字节的版本号。"""
+    with pytest.raises(ValueError):
+        rpc.parse_rpc_block(b"\x01\x01\x00\x01\x01\x00")
+
+
 def test_the_uuid_constants_are_the_raw_16_byte_rfc4122_order():
     """UUID 常量是**线上字节序**（RFC 4122 大端），不是 GUID 混合端序。"""
     assert rpc.UUID_PROFINET_IO == bytes.fromhex("dea000006c9711d1827100c04e208814")
     assert rpc.UUID_IO_DEVICE_INTERFACE == bytes.fromhex(
         "dea000016c9711d1827100a02442df7d"
+    )
+    assert rpc.UUID_IO_CONTROLLER_INTERFACE == bytes.fromhex(
+        "dea000026c9711d1827100a02442df7d"
     )
     assert len(rpc.UUID_PROFINET_IO) == 16
 
@@ -223,7 +352,7 @@ def test_the_iocr_api_items_are_six_bytes_each():
 
 def test_the_expected_submodule_block_lists_apis_and_submodules():
     block = rpc.build_expected_submodule_block(
-        apis=[(0, 1, 0x00000001, 0, [(1, 0x00000002, 0, 1, 4, 1, 1)])]
+        apis=[(0, 1, 0x00000001, 0, [(1, 0x00000002, 0, [(1, 4, 1, 1)])])]
     )
     parsed = rpc.parse_rpc_block(block)
     assert parsed["block_type"] == 0x0104
@@ -241,6 +370,55 @@ def test_the_expected_submodule_block_lists_apis_and_submodules():
     assert body[26:28] == struct.pack(">H", 4)  # SubmoduleDataLength
     assert body[28] == 1  # LengthIOCS
     assert body[29] == 1  # LengthIOPS
+
+
+def test_a_submodule_with_input_and_output_writes_two_data_descriptions():
+    """子模块属性低两位 = 3（输入+输出）时**要写两条** DataDescription。"""
+    block = rpc.build_expected_submodule_block(
+        apis=[
+            (
+                0,
+                1,
+                0x00000001,
+                0,
+                [
+                    (
+                        1,
+                        0x00000002,
+                        rpc.SUBMODULE_PROPERTIES_TYPE_INPUT_AND_OUTPUT,
+                        [(1, 4, 1, 1), (2, 2, 1, 1)],
+                    )
+                ],
+            )
+        ]
+    )
+    body = rpc.parse_rpc_block(block)["body"]
+    assert body[22:24] == struct.pack(">H", 0x0003)  # SubmoduleProperties
+    assert body[24:26] == struct.pack(">H", 1)  # 第一条：Input
+    assert body[26:28] == struct.pack(">H", 4)  # SubmoduleDataLength
+    assert body[28] == 1  # LengthIOCS
+    assert body[29] == 1  # LengthIOPS
+    assert body[30:32] == struct.pack(">H", 2)  # 第二条：Output
+    assert body[32:34] == struct.pack(">H", 2)  # SubmoduleDataLength
+    assert body[34] == 1  # LengthIOCS
+    assert body[35] == 1  # LengthIOPS
+
+
+def test_a_submodule_with_input_and_output_needs_two_data_descriptions():
+    """条数不足两条时必须报错 —— 少写一条，tshark 那边就是 `[Malformed Packet]`。"""
+    with pytest.raises(ValueError, match="DataDescription"):
+        rpc.build_expected_submodule_block(
+            apis=[
+                (
+                    0,
+                    1,
+                    0x00000001,
+                    0,
+                    [(1, 0x00000002, rpc.SUBMODULE_PROPERTIES_TYPE_INPUT_AND_OUTPUT,
+                      [(1, 4, 1, 1)])],
+                )
+            ]
+        )
 
 
 # ---------------------------------------------------------------- AlarmCR 块
