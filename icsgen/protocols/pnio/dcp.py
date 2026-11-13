@@ -37,6 +37,14 @@ FrameID 由上层（帧装配）负责，本模块只给出常量。
   · `DCPDataLength: 24` —— (4 + 10) + (4 + 6) = 24，与 Σ(4 + BlockLength) 一致；
   · `tshark -Y "_ws.expert"` 输出为空 —— 零 expert 告警。
 
+⚠️ **块的字对齐（P5 Task 4/5 真样本实测订正）**：`parse_dcp_message` 逐块走位
+不是简单 `4 + block_length`。真样本（`emrek/Profinet/pro6.pcap` 帧 3 的
+DCP Set）里 NameOfStation 值为 `"%n%n%n "`（**7 字节、奇数**），
+`DCPBlockLength=9`（= 2 + 7），块尾却多 1 个 `00` pad —— **pad 不计入
+`block_length`、但计入 `dcp_data_length`**。故下一块从 `4 + block_length`
+向上取偶的偏移起（`size + (size & 1)`）。本仓自造的 NameOfStation 用
+`"device1\x00"`（8 字节、偶数），不触发 pad；只有吃真字节才需要这条对齐。
+
 另测：把头里 reserved 那两字节换成 `abcd`，tshark 报 `Reserved: 43981`
 （= 0xABCD）—— 证明 reserved 确实是 **2 字节**，DCP 头因此是 10 字节。
 
@@ -410,6 +418,10 @@ def parse_dcp_message(data: bytes) -> dict:
     while offset < len(body):
         block = parse_block(body[offset:])
         blocks.append(block)
-        offset += 4 + block["block_length"]
+        # 块按 **2 字节字对齐**：物理块 = 4 字节头 + block_length，再补到偶数
+        # （真设备的 NameOfStation 值常为奇数长度，块尾有 1 个不计入
+        # block_length、但计入 dcp_data_length 的 pad 字节 —— 真样本实测）。
+        size = 4 + block["block_length"]
+        offset += size + (size & 1)
     header["blocks"] = blocks
     return header

@@ -283,6 +283,33 @@ def test_parse_dcp_message_ignores_the_bytes_after_the_data_length():
     assert parsed["data_length"] == 24
 
 
+def test_parse_dcp_message_skips_the_word_alignment_pad_of_an_odd_block():
+    """奇数长度值（如真设备 NameOfStation `"%n%n%n "`）的块尾有 1 个
+    字对齐 pad —— 它不计入 `block_length`、但计入 `dcp_data_length`，
+    下一块必须跳过它。
+
+    字节直接取自真样本 `emrek/Profinet/pro6.pcap` 帧 3（DCP Set 请求），
+    tshark 逐块解为 `option=2/qualifier=1` + `option=5/qualifier=0`。
+    不依赖 tshark，故 CI 上也会跑（尾巴 #4 的回归护栏）。
+    """
+    message = bytes.fromhex(
+        "0400" "00000001" "0000" "0014"  # Set / Request / xid=1 / 数据长 20
+        "0202" "0009" "0001" "256e256e256e20" "00"  # NameOfStation 值 7 字节 + pad
+        "0502" "0002" "0000"  # Control / End-Transaction，qualifier 0
+    )
+    parsed = dcp.parse_dcp_message(message)
+    assert parsed["service_id"] == dcp.DCP_SERVICE_SET
+    assert parsed["data_length"] == 20
+    assert len(parsed["blocks"]) == 2
+    name_block, control_block = parsed["blocks"]
+    assert (name_block["option"], name_block["sub_option"]) == (2, 2)
+    assert name_block["block_length"] == 9  # 2 + 7，不含 pad
+    assert name_block["block_info"] == 1  # Set 请求里即 BlockQualifier
+    assert name_block["value"] == b"%n%n%n "  # 7 字节，不含尾随 pad
+    assert (control_block["option"], control_block["sub_option"]) == (5, 2)
+    assert control_block["block_info"] == 0  # End-Transaction 临时语义
+
+
 # ---- Get 请求（报文体**不是**块序列）----
 
 

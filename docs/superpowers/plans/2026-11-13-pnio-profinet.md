@@ -1294,6 +1294,24 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
      本仓的字节实现无需改动 —— 它本就在 tshark 能读的位置上。
 4. **DCP Set 的 block_qualifier 语义未逐字节验证**：Scapy 与 tshark 都只有
    1 字节，语义未确证。
+   - ✅ **P5 Task 5 已用真样本逐字节确证**（2026-11-13）：真设备 DCP Set
+     请求（`ChangeIPUsingDCP.pcap` / `emrek/Profinet/pro1.pcap` /
+     `pro6.pcap` / `profinet-wireshark-bug.pcap`）里 **tshark 不仅解出那 2
+     字节，还解成语义串**：`BlockQualifier: Save the value permanent`（=1）
+     / `Use the value temporary`（=0），与规范 §7.3 一致。新测
+     `test_dcp_set_block_qualifier_agrees_with_tshark_on_real_frames` 逐块比
+     对 `pn_dcp.block_qualifier` 与我们 `parse_dcp_message` 的 `block_info`（
+     两者同一字节位置），且断言样本里确实出现 qualifier=1 —— catalog
+     `pnio.dcp_set_request` 缺省 1（永久保存）由此拿到真字节支撑。
+   - ⚠️ **真样本顺带揭出的解析缺陷（本任务一并修）**：pro6 帧 3 的多块
+     Set 里 NameOfStation 值为奇数长（`"%n%n%n "` 7 字节，
+     `DCPBlockLength=9`），块尾有 1 个**不计入 block_length、但计入
+     dcp_data_length** 的字对齐 pad；旧 `parse_dcp_message` 按 `4 +
+     block_length` 走位会错把 pad 当下一块头（报「块被截断」）。修为按
+     2 字节字对齐跳过（`size + (size & 1)`）。**仅解析侧，零 golden
+     风险**（本仓自造 NameOfStation 用 `"device1\x00"` 8 字节偶数、不触发
+     pad）；另补不依赖 tshark 的回归护栏
+     `test_parse_dcp_message_skips_the_word_alignment_pad_of_an_odd_block`。
 5. **PTCP / 报警 ACK / 分片只有 tshark 单重校验**：Scapy 无类。
    - ✅ **P5 Task 4 已升级为字段级 tshark 交叉**（2026-11-13）：`rt.parse_rt_frame`
      按 `frame_id_class` 分派到 `parse_rt_frag_frame` / `parse_rt_alarm_frame` /
@@ -1338,6 +1356,16 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
 9. ⚠️ **「RT_CLASS_1 是否也带那 1 字节 IOxS —— 不确定」**（2026-11-13
    实施中实测登记）：**RTC1 的 FrameData 布局与设备相关**（由 GSD 描述与设备
    实现决定），而**本机没有真实 PROFINET 抓包样本**可证。
+   - ⚠️ **P5 Task 5 穷举本地样本（2026-11-13）**：对 `datasets/pcap-samples/`
+     下**全部** PROFINET 真样本（profinet/ 与 emrek/Profinet/ 共 7 份）用
+     tshark 扫 `pn_rt.frame_id` 分布：全部落在 **DCP 的 0xFE 段**
+     （0xFE1E/0xFE1F/0xFEDD）或为 RPC over UDP —— **无一帧 RTC1 循环**
+     （`frame_id ∈ 0x8000–0xBFFF`）或 RTC3 循环。故**本地样本无法确证
+     RTC1 字节布局**，尾巴 #9 仍为**单重校验**（只能证 RTC3）。
+   - **外部候选（rockdPro / Malware-Traffic-Analysis / DigitalCorpora
+     / Wireshark wiki）需联网，P5 期间网络不可达** → 本条原样继承 P6（
+     P5 结项尾巴第 1 条）：待 RTC1 真样本一到，先按 frame_id_class
+     分流（RTC1 无/有 IOxS）再定。
    - **本仓的处理**：**先按「带」实现**（RT_CLASS_1 与 RT_CLASS_3 共用同一套
      RT 帧布局，IOxS 恒占 1 字节且在循环数据区最前）；
    - **待确认**：**Task 10 的互通校验**时与真实设备 / 真实抓包对照确认；

@@ -429,6 +429,91 @@ def test_dcp_identify_requests_from_real_devices_are_readable():
     assert xid_hits >= 10, f"DCP Identify 的 xid 交叉验证过少：{xid_hits}（应 ≥ 10）"
 
 
+def _run_tshark_dcp_set_rows(pcap: Path) -> dict[int, tuple[list[int], list[int]]]:
+    """DCP Set 请求帧 → {帧号: (option 逐块, block_qualifier 逐块)}。
+
+    只取 `service_id==4 && service_type==0`（Set 请求）；同一字段多块的
+    值用 `aggregator=,` 连起来，故列间分隔符用 `_SEP`、块间用 `,`。
+    """
+    args = [
+        "tshark", "-r", str(pcap),
+        "-Y", "pn_dcp.service_id==4 && pn_dcp.service_type==0",
+        "-T", "fields",
+        "-E", f"separator={_SEP}",
+        "-E", "aggregator=,",
+        "-E", "occurrence=a",
+        "-e", "frame.number",
+        "-e", "pn_dcp.option",
+        "-e", "pn_dcp.block_qualifier",
+    ]
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    rows: dict[int, tuple[list[int], list[int]]] = {}
+    for line in result.stdout.splitlines():
+        parts = line.split(_SEP)
+        if len(parts) < 3 or not parts[0]:
+            continue
+        try:
+            num = int(parts[0])
+        except ValueError:
+            continue
+        opts = [int(x) for x in parts[1].split(",") if x != ""]
+        quals = [int(x) for x in parts[2].split(",") if x != ""]
+        if quals:
+            rows[num] = (opts, quals)
+    return rows
+
+
+def test_dcp_set_block_qualifier_agrees_with_tshark_on_real_frames():
+    """P5 Task 5（尾巴 #4 逐字节确证）：真样本里的 DCP Set 请求，本仓
+    `parse_dcp_message` 逐块读到的 `block_info` 必须与 tshark 的
+    `pn_dcp.block_qualifier` **逐个相等**，`option` 也对齐。
+
+    这补上 P4 尾巴 #4「block_qualifier 语义未逐字节验证」：tshark 不仅把那
+    2 字节解成数，还解成语义串（**1=「Save the value permanent」、0=「Use
+    the value temporary」**，与规范 §7.3 一致）—— 本仓 catalog 的
+    `pnio.dcp_set_request.block_qualifier` 缺省 1（永久保存）由此被真设备
+    字节**确证**。同时多块 Set（如 pro6 的 NameOfStation 奇数长值）需要
+    `parse_dcp_message` 的字对齐 pad 跳过（本任务一并修好）。
+    """
+    set_caps = []
+    for label, pcap in _available_captures():
+        rows = _run_tshark_dcp_set_rows(pcap)
+        if rows:
+            set_caps.append((label, pcap, rows))
+    if len(set_caps) < 2:
+        pytest.skip("真样本里含 DCP Set 请求的不足 2 份")
+
+    compared = 0
+    seen_values: set[int] = set()
+    for label, pcap, rows in set_caps:
+        packets = rdpcap(str(pcap))
+        for num, (opts, quals) in rows.items():
+            payload = _l2_payload(packets[num - 1])
+            assert payload is not None, f"{label} 帧 {num}：Set 帧却剥不出二层载荷"
+            assert rt.frame_id_class(int.from_bytes(payload[:2], "big")) == "DCP"
+            msg = dcp.parse_dcp_message(payload[2:])
+            blocks = msg["blocks"]
+            assert len(blocks) == len(quals), (
+                f"{label} 帧 {num}：块数不一致 —— tshark {len(quals)} vs 我们 {len(blocks)}"
+            )
+            for i, (block, tq, topt) in enumerate(zip(blocks, quals, opts)):
+                assert block["block_info"] == tq, (
+                    f"{label} 帧 {num} 块 {i}：block_qualifier 不一致 —— "
+                    f"tshark={tq} vs 我们的 block_info={block['block_info']}"
+                )
+                assert block["option"] == topt, (
+                    f"{label} 帧 {num} 块 {i}：option 不一致 —— "
+                    f"tshark={topt} vs 我们={block['option']}"
+                )
+                seen_values.add(tq)
+                compared += 1
+    assert compared >= 3, f"block_qualifier 逐块交叉过少：{compared}（应 ≥ 3）"
+    assert 1 in seen_values, (
+        f"未在真样本里观察到 qualifier=1（永久保存）—— catalog 缺省 1 失去实证：{seen_values}"
+    )
+
+
 def test_real_rpc_le_drep_captures_now_parse_and_agree_with_tshark():
     """P5 Task 1：真设备 RPC 帧（LE-DREP）本仓解析器已能吃下，与 tshark 对拍。
 
