@@ -10,6 +10,9 @@
 ① 它跑在**以太网二层**上（RT/DCP/PTCP 是 EtherType 0x8892 的帧，不是 TCP 流）；
 ② 它的**交叉校验要分层**：RT 与 RPC 层拿 Scapy 当字节 oracle，DCP 层只能拿
 tshark 当 oracle（Scapy 的 DCP 构造器有实测缺陷，规格 §1.3）。
+⚠️ **勘误（2026-11-13 实施中实测）**：RT 层与 Scapy 对拍的范围是
+**「去掉 IOxS 字节之后」的 RTCPDU** —— IOxS 那 1 字节**不与 Scapy 对拍**
+（Scapy 的位序与 IEC 表相反，见 Task 4）；详见规格 §1.3.1。
 本期动三处内核（`guid` 类型 / `l2` 传输 / per-op transports），其余全部落在
 `icsgen/protocols/pnio/` 新目录。
 
@@ -40,6 +43,10 @@ pyyaml>=6.0、pytest>=8.0。
   逐字段解对，且**零 expert 告警**。⚠️ 交叉校验走完整网络栈：
   RT/DCP/PTCP 是**二层**（EtherType 0x8892），RPC 是 **UDP 34964**。
 - **Scapy 只当 oracle 与 dissector，不作解析器**：本仓的解析走自研模块。
+  ⚠️ **勘误（2026-11-13 实施中实测）**：Scapy 的 DCP **构造器**与 RPC 块有
+  若干与 tshark / 规范不一致之处 → **本仓一律以 tshark 与规范为准**
+  （裁定 P4-18，规格 §2）；Scapy 在 RT / RPC 层用于**逐字节对拍**
+  （RT 层**去掉 IOxS 字节后**），在 DCP 层**只当 dissector**。
 - **服务端参照系是自研的 IO Device 侧**：没有现成 Python PROFINET 实现可复用。
 - **不许编造缺省值**：catalog 里每个参数的 `default` 都必须能说出「它代表什么」。
   P2 的尾巴 T9-3 与 P3 的同一条口径**不许重演**。
@@ -52,7 +59,8 @@ pyyaml>=6.0、pytest>=8.0。
 
 ### 本计划对规格的追加裁定
 
-规格 §2 已给 P4-1…P4-13 十三条裁定，实现时按此执行，不再讨论。**本计划追加三条**：
+规格 §2 已给 P4-1…P4-13 十三条裁定，实现时按此执行，不再讨论。**本计划追加三条**
+（P4-14…P4-16）+ **实施中追加的一条**（P4-18，见规格 §2）：
 
 | # | 争议点 | 裁定 | 理由 |
 |---|---|---|---|
@@ -60,6 +68,7 @@ pyyaml>=6.0、pytest>=8.0。
 | **P4-15** | DCP 层的字节 oracle | **tshark**（字段级断言），Scapy **只当 dissector**（能解我们的帧即可） | Scapy 的 DCP 构造器有实测缺陷（规格 §1.3）：`DCPDeviceIDBlock` 的 `LenField` 没有 `length_of` → 序列化成 0；`DCPNameOfStationBlock` 的长度没补偶数 → PadField 落在计数之外 |
 | **P4-16** | `guid` 的解码形态 | **返回 `bytes` 对象**（16 字节），不是 UUID 字符串 | 线上就是 16 字节；转字符串是解释层的活，不该在 codec 里做 |
 | **P4-17** | 服务端的二层部分怎么收帧 | **RPC/CM 用普通 UDP socket（跨平台可测）；DCP 与 RT 的二层收发用 AF_PACKET**（Linux 特有，需 `CAP_NET_RAW`），**无权限时明确报错**并让相关测试 skip | PROFINET 的 DCP/RT 直接跑在以太网上，没有 IP 端口可绑 —— 这是二层协议的固有约束，不是实现取巧 |
+| **P4-18** ⚠️**实施中追加（2026-11-13）** | Scapy 的 DCP 构造器与 RPC 块与 tshark / 规范不一致时以谁为准 | **一律以 tshark 与规范为准**；Scapy 在 **RT / RPC 层用于逐字节对拍**（RT 层**去掉 IOxS 字节后**才逐字节一致，IOxS 字节不与 Scapy 对拍），在 **DCP 层只当 dissector** | 实施中实测：Scapy 的 DCP 构造器有缺陷、RPC 块有四处与 tshark 不一致、IOxS 的位序与 IEC 表相反 —— **Scapy 不是规范** |
 
 ### 实施前事实核查（P4 的开工清单）
 
@@ -68,12 +77,67 @@ P3 的计划在实施前查出了 **7 处计划缺陷**。P4 开工前**必须**
 
 | # | 要核实的 | 怎么核 | 若结论为「否」怎么办 |
 |---|---|---|---|
-| **F1** | Scapy 的 `PNIORealTimeCyclicPDU` 的**线上字段顺序**是否与协议一致（协议是 CycleCounter 在前，Scapy 声明的是 data 在前）| 用 Scapy 构一帧 RT，写 pcap，`tshark -V` 看解出的 cycleCounter 与 dataStatus 在哪几个字节 | 若 Scapy 的顺序与协议不符 → **Scapy 在 RT 层也不能当字节 oracle**，改用 tshark 当 oracle 并登记 |
-| **F2** | RT_CLASS_3 帧里 **IOxS 字节是否存在、在哪个位置** | `tshark -V` 解一帧 9 字节的 RTC3，逐字节对 | 若不存在 → RTCPDU 少一个字节，布局要照实测写 |
+| **F1** | Scapy 的 `PNIORealTimeCyclicPDU` 的**线上字段顺序**是否与协议一致 ⚠️ **旧前提已作废**（原写「协议是 CycleCounter 在前，Scapy 声明的是 data 在前」—— **实测证明这句是错的**，见下方「勘误（2026-11-13 实施中实测）」F1）| 用 Scapy 构一帧 RT，写 pcap，`tshark -V` 看解出的 cycleCounter 与 dataStatus 在哪几个字节 | **实测结论：Scapy 的字段声明顺序 = 线上顺序**（线上是「循环数据在前、RT 头在帧尾」）→ **Scapy 在 RT 层可以当字节 oracle**（IOxS 那 1 字节除外）|
+| **F2** | RT_CLASS_3 帧里 **IOxS 字节是否存在、在哪个位置** | `tshark -V` 解一帧 9 字节的 RTC3，逐字节对 | **实测结论：IOxS 存在**，位于**循环数据区最前面（1 字节）**，**不属于** RTCPDU 头字段；tshark 的 `pn_rt` **没有** IOxS 字段 |
 | **F3** | DCP Block 的 `block_length` 是否**含 2 字节 BlockInfo** | 用规格 §1.3 给的手构黄金字节验 tshark 输出 | 若不含 → `DCPDataLength` 的算术要改（规格 §1.3 记的是**含**）|
-| **F4** | `scapy.layers.dcerpc.DceRpc4` 的 **connectionless 头布局**与 ptype/flags 取值 | 读 Scapy 源码 + 用 tshark 验一帧 `PNIOServiceReqPDU` | 若 Scapy 的构造不被 tshark 认账 → RPC 层也要改用 tshark 当 oracle 并登记 |
+| **F4** | `scapy.layers.dcerpc.DceRpc4` 的 **connectionless 头布局**与 ptype/flags 取值 | 读 Scapy 源码 + 用 tshark 验一帧 `PNIOServiceReqPDU` | **实测结论：Scapy 的头布局与 tshark 逐项对得上 —— 但只在 DREP 取大端时成立**；另有 `pfc_flags` / `fragment_length` / 块版本 / 响应 NDR 首字段四处约束，见 Task 6 的「勘误（2026-11-13 实施中实测）」|
 | **F5** | `icsgen/protocols/registry.py` 的 `_TRANSPORT_KINDS` 与 `icsgen/generator.py` 的 transport 名推导 | 读两个文件 | 照现状改（Task 2 已给出确切行号）|
 | **F6** | `icsgen/spec/catalog.py` 的 `coverage_count()` 与 `OperationEntry` | 读文件 | 照现状改（Task 3 已给出确切行号）|
+
+### 勘误（2026-11-13 实施中实测）—— F1 / F2 的结论推翻了原前提
+
+> 本节是 **实施期实测**的订正记录。**原前提写错了**（不是「实测结果与预期不同」，
+> 而是「前提本身与线上字节相反」）。**下面标「旧值」的表述一律作废**，
+> 以本节的实测结论为准。事实依据：Scapy **2.8.0**（`.venv/lib/python3.11/
+> site-packages/scapy/contrib/pnio.py`）+ tshark **4.4.14**（`/usr/bin/tshark`）。
+
+**F1 —— 前提相反：线上顺序是「循环数据在前、RT 头在帧尾」**
+
+- **旧值（作废）**：计划写「协议是 CycleCounter 在前，Scapy 声明的是 data 在前」，
+  并预设「若 Scapy 的顺序与协议不符 → Scapy 不能当字节 oracle」。
+- **实测结论**：**Scapy 的字段声明顺序 = 线上顺序**。线上字节布局是
+
+      frameID(2, 大端) | IOxS(1) | 循环数据(N) | CycleCounter(2, 大端) |
+      DataStatus(1) | TransferStatus(1)
+
+  即**循环数据排在前面，RT 头（CycleCounter / DataStatus / TransferStatus）
+  排在帧尾**。⚠️ 「CycleCounter 在前」是**错**的。
+- **依据**：
+  - Scapy `pnio.py:156-165` 的 `PNIORealTimeCyclicDefaultRawData` ——
+    `StrField("data", '', remain=4)`，注释明写「4 is the sum of the size of the
+    CycleCounter + DataStatus + TransferStatus **trailing** from
+    PNIORealTimeCyclicPDU」（`pnio.py:159-161`）—— **trailing** 即「在尾部」；
+  - tshark **双向**实测：Scapy 自建 `PNIORealTimeCyclicPDU(data=[...],
+    cycleCounter=0x1234, dataStatus=0x35, transferStatus=0)` → 字节
+    `de ad be ef 12 34 35 00`，tshark 解出 `pn_rt.cycle_counter` = 0x1234、
+    `pn_rt.ds` = 0x35、`pn_rt.transfer_status` = 0x00；反向手构（把
+    `12 34 35 00` 放到数据区**前面**）→ tshark 解出 cycle_counter = 0xDEAD、
+    ds = 0xBE、transfer_status = 0xEF —— 证明 tshark 的 RT 头取的是**帧尾 4 字节**；
+  - RT_CLASS_1（0x8000）与 RT_CLASS_3（0x0100）两种 frameID 实测一致。
+- **裁定**：**Scapy 在 RT 层可以当字节 oracle** —— 本仓 RT 层的黄金字节就是
+  与它逐字节对拍出来的。⚠️ **唯一例外是 IOxS 那 1 字节**（见 F2）。
+
+**F2 —— IOxS 存在，在循环数据区的最前面**
+
+- **旧值（作废）**：计划的 F2 预设「若不存在 → RTCPDU 少一个字节」，
+  并把 IOxS 当成 RTCPDU 头的字段。
+- **实测结论**：**IOxS 存在**，是**循环数据区最前面的 1 字节**，
+  **不属于 RTCPDU 头字段**（RTCPDU 头 = CycleCounter + DataStatus +
+  TransferStatus，共 4 字节，在**帧尾**）。
+- **依据**：
+  - tshark 的 `pn_rt` **只解出** `frame_id` / `cycle_counter` / `ds` /
+    `transfer_status` 四项，外加一段不透明的「PROFINET IO Cyclic Service Data
+    Unit」—— **没有任何 IOxS 字段**；
+  - Scapy `pnio.py:128-153` 的 `PNIORealTime_IOxS` 也**不是**
+    `PNIORealTimeCyclicPDU` 的字段：它是 `data` 这个 `PacketListField` 里
+    的一个 1 字节元素 —— 即 **IOxS 属于循环数据区，位于其最前面**；
+  - 佐证：`pnio.py:159-161` 的 `remain=4` 说明「数据区之后固定还剩 4 字节」，
+    那 4 字节才是 RT 头。
+- ⚠️ **IOxS 的位序与 Scapy 相反**：Scapy 的 `BitField` 把**第一个声明的字段放
+  最高位** —— 实测 `PNIORealTime_IOxS(dataState=1)` 序列化成 `0x80` 而非
+  `0x01`。**本仓按 IEC 61158-6-10 的位表实现**（bit0 = dataState、
+  bit1-2 = instance、bit3-6 = reserved、bit7 = extension）→ **IOxS 字节
+  不与 Scapy 对拍**。
 
 ---
 
@@ -84,7 +148,7 @@ P3 的计划在实施前查出了 **7 处计划缺陷**。P4 开工前**必须**
 | Task 1 | codec 补 `guid`（16 字节定长字节串）| 无 |
 | Task 2 | 传输层补 `l2`（ether_type / L2 分支 / transport 名推导 / kind 映射）| 无 |
 | Task 3 | catalog 支持 per-op transports | 无 |
-| Task 4 | **RT 层**字节层（RT 帧 / RTCPDU / IOxS / 分片）| 1 |
+| Task 4 | **RT 层**字节层（RT 帧 / RTCPDU / IOxS）⚠️ **勘误（2026-11-13 实施中实测）**：原写「/ 分片」—— **分片已划出**，见 Task 4 的裁定 | 1 |
 | Task 5 | **DCP 层**字节层（DCP 头 + Block 编解码）| 1 |
 | Task 6 | **RPC/CM 层**字节层（DCE/RPC 头 + NDR + 块）| 1 |
 | Task 7 | S7 同形的布局与操作目录（30 op / 84 条）| 4, 5, 6 |
@@ -400,7 +464,22 @@ git commit -m "feat: catalog 支持 per-op transports —— 覆盖条目数不�
 
 ---
 
-### Task 4: RT 层字节层
+### Task 4: RT 层字节层（RT 帧 / RTCPDU / IOxS）
+
+⚠️ **勘误（2026-11-13 实施中实测）**：原标题是「RT 层字节层（RT 帧 / RTCPDU /
+IOxS / 分片）」。**「分片」已划出本任务** —— 分片帧（`rt_fragmentation` /
+`rt3_frag_follow`）的布局由 **Task 7 的 catalog 自建**，Task 4 **只提供**
+`FRAGMENTATION_FRAME_ID` 常量与 `frame_id_class` 的 `FRAGMENTATION` 分类，
+**不给分片帧的构造器**。
+
+**裁定理由**：PROFINET 的分片帧（`rt_fragmentation` / `rt3_frag_follow`）的
+载荷布局是 **`pn_rt.frag` / `pn_rt.frag_status.fragment_number` /
+`pn_rt.frag_status.more_follows`** 那一族（tshark 有这些字段，Scapy 没有），
+且**没有可对拍的第二个实现** —— 只能由 tshark 单重校验。既然没有可对拍的
+字节级参照系，把分片帧的构造器放进 Task 4 只会让 Task 4 承担一条
+「单重校验」的负担而无收益；而 Task 7 的 catalog 本来就要为每个 op 声明
+布局与缺省值。**故裁定：分片帧的布局自建于 Task 7，Task 4 只保留
+`FRAGMENTATION_FRAME_ID` 与 `frame_id_class` 的分类能力。**
 
 **Files:**
 - Create: `icsgen/protocols/pnio/__init__.py`
@@ -413,27 +492,54 @@ git commit -m "feat: catalog 支持 per-op transports —— 覆盖条目数不�
   - `build_rt_frame(*, frame_id: int, data: bytes, cycle_counter: int = 0,
     data_status: int = 0x35, transfer_status: int = 0, ioxs: int = 0) -> bytes`
   - `parse_rt_frame(data: bytes) -> dict`
-  - `build_rtc3(*, slot: int = 1, subslot: int = 1, length: int = 0, ...) -> bytes`
+  - `build_ioxs(*, data_state: int = 1, instance: int = 0, reserved: int = 0,
+    extension: bool = False) -> int`
   - 常量：`ETHER_TYPE_PROFINET = 0x8892`、
-    `RT_CLASS_1 = 0x8000`、`RT_CLASS_2 = 0x8000`、`RT_CLASS_3 = 0x0100`、
+    `RT_CLASS_1 = 0x8000`、`RT_CLASS_3 = 0x0100`、
     `RT_CLASS_UDP = 0xC000`、`FRAGMENTATION_FRAME_ID = 0xFF80`、
     `DCP_GET_SET = 0xFEFD`、`DCP_IDENTIFY_REQUEST = 0xFEFE`、
     `DCP_IDENTIFY_RESPONSE = 0xFEFF`、`DCP_HELLO_REQUEST = 0xFEFC`、
     `ALARM_HIGH = 0xFC01`、`ALARM_LOW = 0xFE01`、
     `PTCP_ANNOUNCE = 0xFF00`、`PTCP_SYNC = 0x0080`
-  - `frame_id_class(frame_id: int) -> str`（RT_CLASS_1/2/3/UDP/其它）
+  - `frame_id_class(frame_id: int) -> str` —— **8 类**：
+    `RT_CLASS_1` / `RT_CLASS_3` / `RT_CLASS_UDP` / `FRAGMENTATION` /
+    `DCP` / `ALARM` / `PTCP` / `OTHER`
+
+> ⚠️ **勘误（2026-11-13 实施中实测）—— 本清单删掉了两项**：
+>
+> ① **删掉 `build_rtc3(*, slot: int = 1, subslot: int = 1, length: int = 0, ...)`**
+>    —— **PROFINET 的 RT_CLASS_3 帧里没有 slot / subslot / length 字段**，
+>    那个签名的语义不成立。RT 帧里能放循环数据的只有 `frame_id` / `data` /
+>    `cycle_counter` / `data_status` / `transfer_status` / `ioxs`，其中
+>    `build_rt_frame(frame_id=0x0100, …)` 已覆盖 RTC3 的需要。
+>    （slot / subslot 属于 AR / IOCR 的**建立期**，在 RPC/CM 层的 IOCR 块里 ——
+>    见 Task 7 的 catalog 缺省要求。）
+>
+> ② **删掉 `RT_CLASS_2 = 0x8000`** —— 它是**编出来的别名**：Scapy 的
+>    `i2s_frameid`（`pnio.py:40-58`）里**没有** RT_CLASS_2，**0x4000–0x7FFF
+>    无归属**（tshark 把 0x1000–0x7FFF 标成 reserved）。`RT_CLASS_2` 的真身是
+>    `pnio_rpc.py:264` 的 **IOCR 属性码 2**（`IOCR_BLOCK_REQ_IOCR_PROPERTIES`
+>    的 `0x2: "RT_CLASS_2"`）—— 那是 **RPC 侧**的东西，不是 FrameID。
 
 **事实依据（规格 §1.3）**：Scapy `pnio.py:22-37` 的 `PNIO_FRAME_IDS`、
-`:40-58` 的 `i2s_frameid`（0x0100–0x0FFF → RT_CLASS_3；0x8000–0xC000 →
-RT_CLASS_1；0xC000–0xFC00 → RT_CLASS_UDP；0xFF80–0xFF90 → 分片）、
+`:40-58` 的 `i2s_frameid`（0x0100–0x0FFF → RT_CLASS_3；0x8000–0xBFFF →
+RT_CLASS_1；0xC000–0xFBFF → RT_CLASS_UDP；0xFF80–0xFF8F → 分片）、
 `:128-153` 的 `PNIORealTime_IOxS`（1 字节：bit0 dataState、bit1-2 instance、
 bit3-6 reserved、bit7 extension）、`:168-278` 的 `PNIORealTimeCyclicPDU`。
+（Scapy 源码里写的是 `0x8000 <= x < 0xC000` / `0xC000 <= x < 0xFC00` /
+`0xFF80 <= x < 0xFF90` —— 与上面的闭区间写法等价。）
 
 ⚠️ **F1 与 F2 必须先核实**（见上面的核查清单）：Scapy 声明的字段顺序
-（data 在前）与协议顺序（CycleCounter 在前）是否一致、IOxS 字节是否存在。
+（data 在前）与**协议顺序**（⚠️ **旧前提作废**：原写「CycleCounter 在前」——
+**实测证明这句是错的**，见下方勘误）是否一致、IOxS 字节是否存在。
 **核实办法**：用 Scapy 构一帧 → 写 pcap → `tshark -V` 看它解出的
 cycleCounter / dataStatus / transferStatus 分别落在哪几个字节；
 再手构一帧按实测结论排布 → tshark 解出的值必须与 Scapy 的一致。
+
+> ⚠️ **勘误（2026-11-13 实施中实测）**：上面那段「核实办法」的**前提写错了**
+> （把「CycleCounter 在前」当成了协议顺序）。**实测结论见「实施前事实核查」下的
+> 「勘误（2026-11-13 实施中实测）」F1 / F2 两节** —— 线上是**循环数据在前、
+> RT 头在帧尾**，IOxS 在循环数据区的最前面。**实现按实测结论写**。
 
 #### Step 1: 写失败测试
 
@@ -446,7 +552,24 @@ def test_an_rt3_frame_starts_with_the_frame_id_and_is_big_endian():
 ```
 
 （9 = cycleCounter(2) + dataStatus(1) + transferStatus(1) + IOxS(1) + data(4)
-—— **这个 9 要按 F1/F2 的核实结论确认**。）
+—— **这个 9 是对的**，按 F1/F2 的核实结论确认。）
+
+> ⚠️ **勘误（2026-11-13 实施中实测）**：「9」这个数**保留**（对），
+> 但要补一句**布局事实**：**RT 头在帧尾**。所以帧的字节顺序是
+> `frameID(2) | IOxS(1) | data(4) | RT头(4)`，
+> **样例断言里 RT 头取的是 `frame[-4:]`**（不是 `frame[3:7]`）：
+
+```python
+def test_the_rt_header_sits_at_the_tail_of_the_frame():
+    """RT 头在帧尾 —— 循环数据在前（实测钉死，最容易写错的地方）。"""
+    frame = rt.build_rt_frame(
+        frame_id=0x0100, data=b"\x11\x22\x33\x44",
+        cycle_counter=0x1234, data_status=0x35, transfer_status=0x00,
+    )
+    assert frame[-4:] == bytes.fromhex("12343500")
+    assert frame[2] == 0x00          # IOxS：循环数据区的第 1 字节
+    assert frame[3:7] == b"\x11\x22\x33\x44"
+```
 
 ```python
 def test_the_frame_id_class_follows_the_profinet_ranges():
@@ -456,6 +579,33 @@ def test_the_frame_id_class_follows_the_profinet_ranges():
     assert rt.frame_id_class(0xFF80) == "FRAGMENTATION"
 ```
 
+> ⚠️ **勘误（2026-11-13 实施中实测）** —— `frame_id_class` 的返回值说明改为
+> **8 类**，并写明 **0x1000–0x7FFF → `OTHER`**（reserved；Scapy 的
+> `i2s_frameid` 与 tshark 一致 —— 都没有归属）：
+
+```python
+def test_the_reserved_frame_id_range_falls_into_other():
+    """0x1000–0x7FFF 无归属 —— Scapy 的 i2s_frameid 与 tshark 都标 reserved。"""
+    assert rt.frame_id_class(0x1000) == "OTHER"
+    assert rt.frame_id_class(0x7FFF) == "OTHER"
+```
+
+`frame_id_class` 的**完整 8 类**：
+
+| 返回值 | 区间 / 取值 |
+|---|---|
+| `ALARM` | 散点 0xFC01 / 0xFE01 |
+| `DCP` | 散点 0xFEFD / 0xFEFE / 0xFEFF / 0xFEFC |
+| `PTCP` | 散点 0x0020 / 0x0080 / 0xFF00 / 0xFF20 / 0xFF40 / 0xFF41 / 0xFF42 / 0xFF43 |
+| `RT_CLASS_3` | 0x0100–0x0FFF |
+| `RT_CLASS_1` | 0x8000–0xBFFF |
+| `RT_CLASS_UDP` | 0xC000–0xFBFF |
+| `FRAGMENTATION` | 0xFF80–0xFF8F |
+| **`OTHER`** | **其余全部** —— 含 **0x1000–0x7FFF**（reserved，无归属）|
+
+⚠️ DCP / 报警 / PTCP 的 FrameID 是**散点**，且落在 RT_CLASS_UDP 那段区间里 ——
+必须**先**按散点认。
+
 #### Step 2: 实现
 
 模块 docstring 写明事实依据与出处（规格 §1.3 的行号 + 本机 tshark 4.4.14 的
@@ -463,9 +613,22 @@ def test_the_frame_id_class_follows_the_profinet_ranges():
 `RT_CLASS_*` 常量** —— 本模块自己定义（裁定 P4-7）。
 
 **交叉校验要求**：本层的黄金字节必须**同时**满足两条 ——
-① 与 Scapy 的 `PNIORealTimeCyclicPDU` 逐字节一致（若 F1 核实发现 Scapy 的
-顺序有缺陷，则改为与 tshark 的字段级断言一致，并**登记在案**）；
-② tshark 解出的 cycleCounter / dataStatus / transferStatus / IOxS 值正确。
+
+> ⚠️ **勘误（2026-11-13 实施中实测）** —— 两条都要改：
+>
+> ① **「与 Scapy 的 `PNIORealTimeCyclicPDU` 逐字节一致」要改成**
+>    **「RTCPDU 去掉 IOxS 字节后与 Scapy 逐字节一致」** —— 因为线上多出的
+>    那 1 字节 IOxS 在循环数据区的**最前面**、而 Scapy 把它算作 `data` 里的
+>    一个元素（见 F2）。去掉它之后，两边才是同一段字节。
+> ② **补一条**：「**IOxS 字节不与 Scapy 对拍**」—— Scapy 的 `BitField` 把
+>    **第一个声明的字段放最高位**（实测 `PNIORealTime_IOxS(dataState=1)`
+>    序列化成 `0x80` 而非 `0x01`），与它自己注释引的 IEC 表相反。
+>    **本仓按 IEC 位表实现**（bit0=dataState、bit1-2=instance、
+>    bit3-6=reserved、bit7=extension）→ IOxS 的黄金字节**只由本仓的
+>    `build_ioxs` 与 tshark 的字节级观察定，不与 Scapy 对拍**。
+> ③ tshark 解出的 cycleCounter / dataStatus / transferStatus 值正确
+>    —— 这条**保留**（IOxS 本来就不在 tshark 的 `pn_rt` 字段表里，
+>    所以 tshark 侧只能断言那三项 + 「帧长对得上」）。
 
 #### Step 3: 验证
 
@@ -501,7 +664,21 @@ git commit -m "feat: PROFINET 的 RT 层字节层 —— RT 帧与循环数据"
     `DCP_REQUEST = 0x00`、`DCP_RESPONSE = 0x01`、
     `DCP_BLOCK_DEVICE_NAME_OF_STATION = (0x02, 0x02)`、
     `DCP_BLOCK_DEVICE_ID = (0x02, 0x03)`、
-    `DCP_BLOCK_IP_PARAM = (0x01, 0x02)`、`DCP_BLOCK_DEVICE_ROLE = (0x02, 0x07)`
+    `DCP_BLOCK_IP_PARAM = (0x01, 0x02)`、
+    `DCP_BLOCK_DEVICE_ROLE = (0x02, 0x04)`、
+    `DCP_BLOCK_DEVICE_INSTANCE = (0x02, 0x07)`
+
+> ⚠️ **勘误（2026-11-13 实施中实测）** —— `DCP_BLOCK_DEVICE_ROLE` 的值订正：
+>
+> - **旧值（作废）**：`(0x02, 0x07)`。
+> - **新值**：**`(0x02, 0x04)`**。
+> - **实测依据**：tshark 4.4.14 实测 —— `option=0x02/sub=0x04` →
+>   `Suboption: Device Role (4)`；`option=0x02/sub=0x07` →
+>   `Suboption: Device Instance (7)`。Scapy 的 `DCP_SUBOPTIONS`
+>   （`pnio_dcp.py:84-103`）**同**：`0x02` 组下 `0x04: "Device Role"`、
+>   `0x07: "Device Instance"`。
+> - **因此补上**：`DCP_BLOCK_DEVICE_INSTANCE = (0x02, 0x07)`（原先没有这个
+>   常量）。
 
 **事实依据（规格 §1.3）**：
 - DCP 头 **10 字节**：`service_id(1) | service_type(1) | xid(4) | reserved(2) | dcp_data_length(2)`
@@ -588,8 +765,11 @@ git commit -m "feat: PROFINET 的 DCP 层字节层 —— 头与 Block 编解码
   - `build_dce_rpc_stub(*, opnum: int, ptype: int = 0, object_id: bytes | None = None,
     interface_id: bytes | None = None, body: bytes = b"") -> bytes`
   - `parse_dce_rpc_stub(data: bytes) -> dict`
-  - `build_block(*, block_type: int, block_version: int = 0, body: bytes = b"") -> bytes`
-  - `parse_block(data: bytes) -> dict`
+  - ⚠️ **勘误（2026-11-13 实施中实测）**：下面原写的 `build_block` /
+    `parse_block` 是**旧名（作废）** —— RPC 层的块函数**必须带 `rpc_` 前缀**
+    （与 DCP 层的 `build_block` / `parse_block` 撞名），实现的实名是
+    **`build_rpc_block(*, block_type: int, block_version: int = 0, body: bytes = b"") -> bytes`**
+    与 **`parse_rpc_block(data: bytes) -> dict`**；
   - `build_ar_block(*, ...) -> bytes`、`build_iocr_block(*, ...) -> bytes`、
     `build_expected_submodule_block(*, ...) -> bytes`、`build_alarm_cr_block(*, ...) -> bytes`
 
@@ -601,8 +781,25 @@ git commit -m "feat: PROFINET 的 DCP 层字节层 —— 头与 Block 编解码
   - 常量：`RPC_PORT = 34964`、`OPNUM_CONNECT = 0`、`OPNUM_RELEASE = 1`、
     `OPNUM_READ = 2`、`OPNUM_WRITE = 3`、`OPNUM_CONTROL = 4`、
     `OPNUM_READ_IMPLICIT = 5`、`PTYPE_REQUEST = 0`、`PTYPE_RESPONSE = 2`、
-    `UUID_IO_DEVICE_INTERFACE`（Scapy `pnio_rpc.py:1492-1518` 的 `if_id`）、
-    `UUID_PROFINET_IO = "dea00000-6c97-11d1-8271-00002442df7d"` 的原始 16 字节
+    `UUID_IO_DEVICE_INTERFACE`（Scapy `pnio_rpc.py:313-321` 的
+    `UUID_IO_DeviceInterface` = `dea00001-6c97-11d1-8271-00a02442df7d`）、
+    `UUID_IO_CONTROLLER_INTERFACE`（`dea00002-6c97-11d1-8271-00a02442df7d`）、
+    `UUID_PROFINET_IO`（RPC 头 object 槽）= `dea00000-6c97-11d1-8271-00c04e208814`
+
+> ⚠️ **勘误（2026-11-13 实施中实测）** —— `UUID_PROFINET_IO` 的**末段**订正：
+>
+> - **旧值（作废）**：`dea00000-6c97-11d1-8271-00002442df7d`。
+> - **新值**：**`dea00000-6c97-11d1-8271-00c04e208814`**。
+> - **依据**：Scapy 的 `PNIOServiceReqPDU.overload_fields`（`pnio_rpc.py:1505`）
+>   给的是 `RandUUID("dea00000-6c97-11d1-8271-******")` —— **末段是随机的
+>   6 字节**，规范并未规定它；`00002442df7d` 是 `UUID_IO_DeviceInterface` 的
+>   末段（`pnio_rpc.py:313-321`），**抄到 object 槽上是错的**。
+>   实测以 **`00c04e208814`**（RFC 4122 版本的 PROFINET IO 根 UUID）为 object
+>   槽的 UUID，tshark 才把接口认成 `PNIO (Device Interface)`。
+> - 本仓常量（`icsgen/protocols/pnio/rpc.py`）：
+>   `UUID_PROFINET_IO = bytes.fromhex("dea000006c9711d1827100c04e208814")`、
+>   `UUID_IO_DEVICE_INTERFACE = bytes.fromhex("dea000016c9711d1827100a02442df7d")`、
+>   `UUID_IO_CONTROLLER_INTERFACE = bytes.fromhex("dea000026c9711d1827100a02442df7d")`。
 
 **事实依据（规格 §1.3 / §1.4）**：
 - RPC 走 **UDP 34964 + DCE/RPC v4 connectionless（ptype 0 请求 / 2 响应）**
@@ -612,12 +809,57 @@ git commit -m "feat: PROFINET 的 DCP 层字节层 —— 头与 Block 编解码
 - DCE/RPC 的块：`block_type(2) + block_length(2) + block_version_high/low(1+1)`
   （Scapy `pnio_rpc.py:325-365`），`post_build` 自动填 `block_length = len - 4`。
 - `PNIOServiceReqPDU`（`:1492-1518`）：ptype=0，`object` 缺省
-  `dea00000-6c97-11d1-8271-…`，`if_id` = UUID_IO_DeviceInterface。
+  `dea00000-6c97-11d1-8271-…`，`if_id` = UUID_IO_DeviceInterface
+  （`RPC_INTERFACE_UUID`，`:313-321`）。
 - `ARBlockReq/Res`（`:776-832`）、`IOCRBlockReq/Res`（`:868`）、
   `ExpectedSubmoduleBlockReq/Res`（`:1048-1120`）、`AlarmCRBlockReq/Res`（`:1133-1181`）。
 
 ⚠️ **P4-14**：IOConnect 的顶层字段（**IOObjectID / SequenceNumber**）在
 Scapy 与 tshark 里**都不可见** —— 按规范实现，并在 docstring 里**登记为单重校验**。
+
+> ⚠️ **勘误（2026-11-13 实施中实测）—— F4 的六条实测结论**
+>
+> 事实依据：Scapy **2.8.0**（`scapy/layers/dcerpc.py` 的 `DceRpc4`、
+> `scapy/contrib/pnio_rpc.py`）+ tshark **4.4.14**。
+>
+> ① **DCE/RPC 头必须用大端 DREP（`00 00 00`）** —— 此时 Scapy 的
+>    `DceRpc4` 与 tshark **逐项对得上**：`Object UUID / Interface / Activity /
+>    Server boot time / Interface Ver / Sequence num / Opnum / Interface Hint /
+>    Activity Hint / Fragment len / Fragment num / Auth proto / Serial Low`。
+>    ⚠️ **UUID 的线上字节序由 DREP 决定**（Scapy 的 `EField` 按 DREP 的
+>    endianness 在 `UUIDField.FORMAT_BE` 与 `FORMAT_LE` 之间切换）；换成
+>    **小端 DREP**（UUID 变成 `0100a0de-…`）时 **tshark 不再切到 `pn_io`**，
+>    只剩一个泛泛的 DCE/RPC 帧 → **PROFINET 的 DREP 恒为大端**。
+> ② **`pfc_flags` 不能为 0** —— UDP 34964 上没有静态绑定的 dissector，靠
+>    **启发式**认帧；`pfc_flags = 0` 时 **WireGuard 的启发式**（首字节 4、
+>    其后 3 字节为 0）会先把 UDP 载荷抢走，帧就变成 `WireGuard Protocol`。
+>    **本仓取 `0x83`**（first_frag | last_frag | object），非零即可避开。
+> ③ **`fragment_length` = NDR 体长 + 12** —— 即「从 `opnum` 起到帧尾」的
+>    字节数。填小了 tshark 直接报 `[Malformed Packet: DCERPC]`。
+> ④ **块版本必须是 1.0**（`0x0100`）—— `block_version = 0` 时 tshark 报
+>    `Block version 0.0 not implemented yet!`（expert 告警）。
+> ⑤ **响应方向的 NDR 第一个 4 字节是 `status`，不是 `args_max`** ——
+>    tshark 把它拆成 **ErrorCode / ErrorDecode / ErrorCode1 / ErrorCode2**
+>    四个字节。请求方向才是 `args_max`。
+> ⑥ **opnum 语义表出自 tshark 的 Info 文本**（Scapy **没有**这张表）：
+
+    | opnum | tshark 的 Info 文本 |
+    |---|---|
+    | 0 | `Connect request, ARBlockReq` |
+    | 1 | `Release request, ARBlockReq` |
+    | 2 | `Read request, ARBlockReq` |
+    | 3 | `Write request, ARBlockReq` |
+    | 4 | `Control request, ARBlockReq` |
+    | 5 | `Read Implicit request, ARBlockReq` |
+    | ≥ 6 | `Unknown operation N request` |
+
+> **另有四处 Scapy 与 tshark 的真实差异**（本仓**以 tshark / 规范为准**）：
+> NDR 的 `max_count`/`actual_count`（Scapy 填**字节数**、tshark 要**块个数**）、
+> `ARProperties` 的 bit29/bit28、`IOCRProperties` 的 **bit11**（MediaRedundancy
+> 是 **bit11**，不是 bit13）、`AlarmCRProperties` 的 Priority/Transport 位
+> （Scapy 在 bit31/30，tshark 在 **bit0/bit1**）；且
+> `IOCR_PROPERTIES_RT_CLASS_MASK` 是 **0x0F**（**4 位**）。
+> 详见规格 §9 的尾巴第 9 条。
 
 #### Step 1: 写失败测试
 
@@ -687,10 +929,29 @@ git commit -m "feat: PROFINET 的 RPC/CM 层字节层 —— DCE/RPC 头与块"
 **每个操作要声明自己的 `transports`**（Task 3 的新字段）：
 RT/DCP/PTCP → `["l2"]`；`rt_class_udp` → `["udp"]`；RPC/CM 与参数块 → `["udp"]`。
 
-⚠️ **每个 `default` 都必须有协议依据** —— 例如 `rt3_cyclic_read` 的 `slot`
-缺省 1、`subslot` 缺省 1、`length` 缺省按 RT_CLASS_3 的最小循环数据长度；
-`cm_connect` 的 `pdu_size` 缺省 480（PROFINET RT_CLASS_3 的协商 PDU 长度）。
+⚠️ **每个 `default` 都必须有协议依据** —— 例如 `rt3_cyclic_read` 的
+`length` 缺省按 RT_CLASS_3 的最小循环数据长度；`cm_connect` 的 `pdu_size`
+缺省 480（PROFINET RT_CLASS_3 的协商 PDU 长度）。
 **不许**出现「编出来的」占位缺省值。
+
+> ⚠️ **勘误（2026-11-13 实施中实测）—— RT 帧里没有 slot / subslot 字段**
+>
+> - **旧值（作废）**：本节原写「`rt3_cyclic_read` 的 `slot` 缺省 1、
+>   `subslot` 缺省 1」—— **RT 层无处安放这两个参数**。
+> - **实测结论**：**PROFINET 的 RT 帧里没有 slot / subslot 字段**。
+>   RT 帧的字节布局只有 `frameID | IOxS | 循环数据 | CycleCounter |
+>   DataStatus | TransferStatus`（见 Task 4 与规格 §1.3）——
+>   **没有 slot、没有 subslot、没有 length 字段**。
+>   slot / subslot 属于 **AR / IOCR 的建立期**，在 **RPC/CM 层的 IOCR 块**里
+>   （`build_iocr_block` 的 API 列表：IO 数据对象与 IOCS 都是
+>   `SlotNumber(2) | SubslotNumber(2) | FrameOffset(2)`）。
+> - **裁定**：**RT 类操作（`rt3_cyclic_read` / `rt3_cyclic_write` /
+>   `rt1_cyclic` / `rt3_alarm_*` / `rt3_alarm_ack` / `rt_fragmentation` /
+>   `rt3_frag_follow`）不声明 `slot` / `subslot` 参数**。
+>   这两个参数**若要出现，只能在 `cm_connect` 那一族**（IOCR 块的建立期）。
+> - RT 类操作可声明的参数只剩**帧级**的那些：`frame_id` / `data`（循环数据）/
+>   `cycle_counter` / `data_status` / `transfer_status` / `ioxs` /
+>   `length`（循环数据长度）。
 
 #### Step 1: 写失败测试
 
@@ -826,7 +1087,7 @@ def test_the_generated_frames_are_parsed_by_the_profinet_dissectors(tmp_path):
 
 | 层 | 断言方式 |
 |---|---|
-| RT | 与 **Scapy** 的 `PNIORealTimeCyclicPDU` **逐字节一致** + tshark 零告警 |
+| RT | 与 **Scapy** 的 `PNIORealTimeCyclicPDU` **逐字节一致**（⚠️ **勘误（2026-11-13 实施中实测）**：比较范围是**去掉 IOxS 字节之后**的 RTCPDU —— IOxS 字节**不与 Scapy 对拍**，见 Task 4）+ tshark 零告警 |
 | DCP | **tshark 字段级**断言（service_id / block_length / block_info / 名称值）+ Scapy 能解（当 dissector）|
 | RPC | 与 **Scapy** 的 `pnio_rpc` 块类逐字节一致 + tshark 零告警 |
 | PTCP / 报警ACK / 分片 | 只有 tshark 零告警 —— **单重校验，如实登记** |
@@ -943,7 +1204,7 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
 | 3 | 覆盖条目 ≥ 60 | `icsgen catalog --protocol pnio --count` → 84 |
 | 4 | 操作类型数 = 30 | 与规格 §4 的清单一致 |
 | 5 | 每个变体都能构建 | 遍历 op × 变体 |
-| 6 | **RT/RPC 与 Scapy 逐字节一致** | 自写对照脚本 |
+| 6 | **RT/RPC 与 Scapy 逐字节一致** | 自写对照脚本（⚠️ **勘误（2026-11-13 实施中实测）**：RT 层比较的是**去掉 IOxS 字节之后**的 RTCPDU）|
 | 7 | **DCP 被 tshark 逐字段解对** | `tshark -T fields` 断言 |
 | 8 | **全层 tshark 零 expert 告警** | 本机实测（CI 上跳过并登记）|
 | 9 | **与自研服务端互通** | 自研编码 → 服务端 → 读回同样的值 |
@@ -975,3 +1236,19 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
    若无对应规则，则是**声明性的**（定位正确、有守卫、有断言，但没有变异规则
    消费），按 Phase 0 的口径登记不改内核。
 8. **母规格 §4.2 写 Scapy 2.7.0，本机实际是 2.8.0** —— 行号引用以 2.8.0 为准。
+9. ⚠️ **「RT_CLASS_1 是否也带那 1 字节 IOxS —— 不确定」**（2026-11-13
+   实施中实测登记）：**RTC1 的 FrameData 布局与设备相关**（由 GSD 描述与设备
+   实现决定），而**本机没有真实 PROFINET 抓包样本**可证。
+   - **本仓的处理**：**先按「带」实现**（RT_CLASS_1 与 RT_CLASS_3 共用同一套
+     RT 帧布局，IOxS 恒占 1 字节且在循环数据区最前）；
+   - **待确认**：**Task 10 的互通校验**时与真实设备 / 真实抓包对照确认；
+   - ⚠️ 这是**单重校验** —— 本仓与 tshark 的一致性只能证明 RTC3 的布局，
+     证明不了 RTC1。
+10. ⚠️ **Scapy 与 tshark 在 RPC 块上的四处真实差异**（2026-11-13 实施中
+    实测登记，本仓**以 tshark / 规范为准** —— 裁定 P4-18）：NDR 的
+    `max_count`/`actual_count`（Scapy 填**字节数**、tshark 要**块个数**）、
+    `ARProperties` 的 bit29/bit28、`IOCRProperties` 的 **bit11**
+    （MediaRedundancy 是 **bit11**，不是 bit13）、`AlarmCRProperties` 的
+    Priority/Transport 位（Scapy 在 bit31/30，tshark 在 **bit0/bit1**）；
+    另 `IOCR_PROPERTIES_RT_CLASS_MASK` 是 **0x0F**（4 位）。
+    详见规格 §9 的尾巴第 9 条。
