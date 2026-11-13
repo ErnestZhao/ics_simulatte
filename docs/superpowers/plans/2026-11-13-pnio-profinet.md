@@ -1222,10 +1222,46 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
 1. **与真实 PROFINET 设备对拍**：本机没有 PROFINET 抓包样本 → 只能做到
    「与 Scapy 一致」（RT/RPC）+「与 tshark 一致」（DCP）+「与自研服务端互通」
    三重 —— **第三重（真实设备）做不了**。
+   - ⚠️ **状态更新（2026-11-13 收尾）**：**tshark↔inspector 一致性已验证** ——
+     `tests/test_pnio_parser_consistency.py` 对 catalog 30 op × 84 变体产生的
+     每一帧字节，**同时**喂给我们的 `rt.parse_rt_frame` /
+     `dcp.parse_dcp_header` / `rpc.parse_dce_rpc_stub` +
+     `_peek_rw_block`，与 tshark 4.4.14 `-T fields` 输出的
+     `pn_rt.frame_id/cycle_counter/ds/transfer_status`、
+     `pn_dcp.service_id/service_type/xid/data_length`、
+     `dcerpc.ver/pkt_type/opnum/dg_frag_len` 与读写块的
+     `pn_io.seq_number/api/slot_nr/subslot_nr/index/record_data_length`
+     **逐字段 diff**，任一侧有值就必须相等；本文件另包含两个 sanity 门槛
+     （映射表里的 our_key 至少被我们解出过一次、tshark 侧字段名必须在
+     `-G fields` 里注册）—— 防止「映射错位→双侧永远缺席→比对假通过」。
+   - **这不等于与设备对拍** —— 它只保证「同一份字节，我们的 inspector 与
+     tshark 的解读恒等」（没有解析器偏差）；**不能**证明我们的字节布局
+     与真实设备一致，因为**输入仍是我们自己造的**。
+   - **未来接入**：外部 pcap 一到 `reference/captures/profinet/`，
+     `_assert_row_agrees` + 两套 `_L2_MAP` / `_RPC_MAP` 直接吃 pcap 里的
+     原始帧即可（只需一个遍历 pcap 帧的入口，不需重写映射表）。
+     候选来源：GitLab `rockdPro/Profinet-samplecaptures`、Wireshark
+     wiki SampleCaptures、DigitalCorpora `ics-*` 系列、Brad Duncan
+     Malware-Traffic-Analysis OT 演练包。
 2. **tshark 交叉校验在 CI 上跳过**：CI 的 runner 没有 tshark —— 需要一条
    **不依赖 tshark** 的等价断言兜底（自己解自己的字节）。
 3. **IOObjectID 与 SequenceNumber 单重校验**（裁定 P4-14）：Scapy 无类、
    tshark 无字段 → 按规范实现，无法用工具交叉校验。
+   - ⚠️ **状态订正（2026-11-13 收尾）**：本条的“SequenceNumber”要拆两层看：
+     · **读写块（IOD Read/Write Req）的 SeqNumber** —— tshark 4.4.14
+       **实际有字段**：`hf_pn_io_seq_number`（`pn_io.seq_number`）在
+       `packet-dcerpc-pn-io.c:18897-18898` 注册，在
+       `dissect_ReadWrite_header` 的 `:7823-7830` 会读 —— 本仓的
+       `tests/test_pnio_parser_consistency.py` 已把它纳入逐字段 diff，
+       **从单重校验升级为 tshark 交叉校验**；
+     · **IOConnect 顶层 SequenceNumber / IOObjectID**（本层按 IEC
+       塑进 DCE/RPC 桩头的 sequence number / object UUID 槽） ——
+       **PROFINET 无专属字段**依旧成立；但通用 DCE/RPC 层的
+       `dcerpc.dg_seqnum` 与 `dcerpc.obj_id` 实际可读 —— 属于
+       「跨协议间接观察」而非「PROFINET 直接观察」，**仍归单重校验**。
+   - **归因**：本条初始登记写的是“PROFINET 无字段”，实测后应拆为
+     “读写块 SeqNumber 已交叉校验 / IOConnect 顶层两个字段仍单重”。
+     本仓的字节实现无需改动 —— 它本就在 tshark 能读的位置上。
 4. **DCP Set 的 block_qualifier 语义未逐字节验证**：Scapy 与 tshark 都只有
    1 字节，语义未确证。
 5. **PTCP / 报警 ACK / 分片只有 tshark 单重校验**：Scapy 无类。
