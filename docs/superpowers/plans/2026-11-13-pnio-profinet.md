@@ -1321,6 +1321,15 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
    PROFINET 的其余概念（frame_id / dcp_service / opnum / slot / index …）
    若无对应规则，则是**声明性的**（定位正确、有守卫、有断言，但没有变异规则
    消费），按 Phase 0 的口径登记不改内核。
+   - ✅ **终态登记（2026-11-13 P5 Task 7，Step 3）**：P5 **决定不改内核**。
+     `icsgen/codec/mutation.CONCEPTS` 仍是硬编码四元组；扩容需改内核 + 引擎，
+     会牵动 Modbus / ENIP / S7 三方并重跑全部 golden（Global Constraints：
+     Phase 0 内核能力缺口只记报告、不顺手改）。边界由新测
+     `test_the_declarative_pnio_concepts_are_locked_out_of_kernel_rules`
+     （结构性：内核概念恒 4 个、pnio 仅别名 3 个；行为性：四条概念类规则
+     跑遍 30 seed 也从不改动 opnum@68 / slot@128 / subslot@130 / dcp_service@2
+     所在字节）钉死。**若未来 P6 需要基于这些字段的定向变异，届时再改内核**
+     —— 已在 P5 结项尾巴第 3 条继承到 P6。
 8. **母规格 §4.2 写 Scapy 2.7.0，本机实际是 2.8.0** —— 行号引用以 2.8.0 为准。
    - ⚠️ **状态订正（2026-11-13 P5 Task 8）**：已闭合 —— 母规格 §4.1 的
      表格行订正为 2.8.0，`pyproject.toml` 约束从 `>=2.6` 提到

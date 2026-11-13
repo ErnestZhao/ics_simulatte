@@ -123,7 +123,7 @@ Task 6 → Task 7 → Task 5（真样本扩边依赖前面解析器就位）。
 | Task 4 PTCP / Alarm / 分片字段升级 | ☑ 已闭合 | `rt.parse_rt_frame` 按类别分派 + 三个专用解析器；`_L2_MAP` 加 frag/alarm/ptcp 字段；`inspect.py` 分支显示；新测 `test_ptcp_alarm_fragmentation_agree_with_tshark_field_by_field`；订正 P5-F4（PTCP 有 `pn_ptcp.sequence_id`）|
 | Task 5 真样本扩边 | ☒ 未开工 | — |
 | Task 6 codec bytes 对称 | ☑ 已闭合 | `encoder._pack_fixed_bytes` + `decoder` 定长 bytes 按 count 对齐（不多不少报错）；`test_codec_extended.py` 6 新测；全仓无布局用此组合，零 golden 风险 |
-| Task 7 内核变异规则 | ☒ 未开工 | — |
+| Task 7 内核变异规则 | ☑ 接受不闭合（不改内核，Step 3）| `test_the_declarative_pnio_concepts_are_locked_out_of_kernel_rules` 结构性+行为性钉死「声明性概念无规则消费」边界；内核 `CONCEPTS` 四元组不变，其它协议零牵动、零 golden 重跑 |
 | Task 8 Scapy 版本订正 | ☑ 已闭合 | `8460da3 docs: 版本口径统一到 Scapy 2.8.0` |
 
 **Task 5 依赖外部样本**：若 rockdPro / Malware-Traffic-Analysis 等来源在开
@@ -521,8 +521,14 @@ git commit -am "docs: 版本口径统一到 Scapy 2.8.0 —— 闭合 P4 尾巴 
 1. **RTC1 布局是否含 IOxS 的最终结论**（继承 P4 尾巴 #9）：Task 5 若拿不到
    RTC1 真样本，本条写回 P6。
 2. **DCP Set 的 block_qualifier 语义**（继承 P4 尾巴 #4）：同上。
-3. **内核变异规则扩容**（继承 P4 尾巴 #7）：若 Task 7 选「不改」，本条写回
-   P6，并注明「等真的有定向变异需求时再做」。
+3. **内核变异规则扩容**（继承 P4 尾巴 #7）：**P5 决定不改内核**（Step 3）——
+   PROFINET 的 `frame_id` / `dcp_service` / `opnum` / `slot` / `subslot` 是
+   **声明性登记**：白名单能定位、有守卫、有断言，但内核四条字段规则（
+   length / code / address / crc）不消费它们。扩容需改 `icsgen/codec/mutation.CONCEPTS`
+   （硬编码四元组）+ 引擎，会牵动 Modbus / ENIP / S7 三方并重跑全部 golden，
+   属 Phase 0 内核能力缺口 —— 按 Global Constraints 只登记不顺手改。边界由
+   `test_the_declarative_pnio_concepts_are_locked_out_of_kernel_rules` 钉死；
+   **若未来 P6 需要基于这些字段的定向变异，届时再改内核**。
 4. **codec `bytes` 定长字段不对称**（继承 P4 尾巴 #6）：若 Task 6 选「不修」，
    本条写回 P6。
 5. **CI 装 tshark 是否更划算**（继承 Task 2 结论）：若 P5-F3 显示 apt 装包

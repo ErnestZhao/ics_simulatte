@@ -22,7 +22,7 @@ pcap** 喂 tshark：混在一个文件里 tshark 会因链路层封装不一致�
 | RT | 与 Scapy `PNIORealTimeCyclicPDU` 逐字节 + tshark 零告警 | test_pnio_rt.py / 本文件 |
 | DCP | tshark 字段级 + Scapy 能解 | test_pnio_dcp.py |
 | RPC | 与 Scapy `pnio_rpc` 块逐字节 + tshark 零告警 | test_pnio_rpc.py / 本文件 |
-| PTCP / 报警 / 分片 | **只有 tshark 零告警** —— 单重校验，如实登记 | 本文件 |
+| PTCP / 报警 / 分片 | **P5 Task 4 升级为 tshark 字段级交叉**（`test_pnio_parser_consistency`）；字节层仍靠 tshark 零告警 | test_pnio_parser_consistency.py / 本文件 |
 """
 
 from __future__ import annotations
@@ -177,6 +177,60 @@ def test_the_kernel_rules_hit_the_pnio_fields(adapter):
     assert mutate_frames([rt], ["length_field_corrupt"], 42, whitelist) == []
     # PROFINET 没有 crc 概念 → crc_corrupt 在所有层都不适用
     assert mutate_frames([rt, read, conn], ["crc_corrupt"], 42, whitelist) == []
+
+
+def test_the_declarative_pnio_concepts_are_locked_out_of_kernel_rules(adapter):
+    """P5 Task 7（尾巴 #7 决策）：`opnum` / `dcp_service` / `slot` / `subslot`
+    是**声明性概念** —— 定位 / 守卫 / 断言齐全，但内核四条字段规则不消费它们。
+
+    决策：P5 **不改内核** —— `icsgen/codec/mutation.CONCEPTS` 仍是硬编码的
+    四元组，加概念会牵动 Modbus / ENIP / S7 三方并重跑全部 golden（Global
+    Constraints：内核能力缺口只记报告、不顺手改）。本测试把这条边界**钉死**：
+      · 结构：内核概念恒 4 个，pnio 只别名其中 3 个（code / length / address，
+        crc 无对应）；四个声明性概念既不是内核概念、也不在别名目标里；
+      · 行为：四条概念类规则跑遍多种 seed，也从不改动这四个概念所在字节
+        （opnum@68-69 / slot@128-129 / subslot@130-131 / dcp_service@2）。
+    未来若要真消费它们，必须显式改内核并更新本测试 —— 强制重新审视。
+    """
+    from icsgen.codec.mutation import CONCEPTS as KERNEL_CONCEPTS
+    from icsgen.protocols.pnio.mutation import CONCEPTS as PNIO_CONCEPTS
+    from icsgen.protocols.pnio.mutation import KERNEL_ALIASES
+
+    # 结构性边界
+    assert set(KERNEL_CONCEPTS) == {"length", "code", "address", "crc"}
+    assert set(KERNEL_ALIASES) == {"length", "code", "address"}  # crc 无对应
+    declarative = set(PNIO_CONCEPTS) - set(KERNEL_ALIASES.values())
+    assert declarative == {"opnum", "dcp_service", "slot", "subslot"}
+    for name in declarative:
+        assert name not in KERNEL_CONCEPTS
+
+    # 行为性边界：四条概念类规则从不碰声明性概念所在的字节
+    whitelist = get_whitelist("pnio")
+    read = adapter.build(Operation(op="pnio.cm_read"), BuildContext()).payload
+    dcp = adapter.build(Operation(op="pnio.dcp_get_request"), BuildContext()).payload
+    concept_rules = [
+        "func_code_corrupt",
+        "length_field_corrupt",
+        "address_corrupt",
+        "crc_corrupt",
+    ]
+    frames_and_spans = [
+        (read, [(68, 70), (128, 130), (130, 132)]),  # opnum / slot / subslot
+        (dcp, [(2, 3)]),  # dcp_service
+    ]
+    for rule in concept_rules:
+        for seed in range(30):
+            for frame, spans in frames_and_spans:
+                results = mutate_frames([frame], [rule], seed, whitelist)
+                if not results:
+                    continue
+                mutated = results[0].frames[0]
+                assert len(mutated) == len(frame)
+                for lo, hi in spans:
+                    assert mutated[lo:hi] == frame[lo:hi], (
+                        f"{rule}/seed{seed} 改动了声明性概念字节 {lo}:{hi} —— "
+                        "「声明性、无规则消费」的边界被破坏（内核是否被改了？）"
+                    )
 
 
 # ---- CI 等价断言（不依赖 tshark） ----
