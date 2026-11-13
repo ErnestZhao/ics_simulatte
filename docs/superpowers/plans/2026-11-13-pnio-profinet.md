@@ -1282,8 +1282,13 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
      · **IOConnect 顶层 SequenceNumber / IOObjectID**（本层按 IEC
        塑进 DCE/RPC 桩头的 sequence number / object UUID 槽） ——
        **PROFINET 无专属字段**依旧成立；但通用 DCE/RPC 层的
-       `dcerpc.dg_seqnum` 与 `dcerpc.obj_id` 实际可读 —— 属于
-       「跨协议间接观察」而非「PROFINET 直接观察」，**仍归单重校验**。
+       `dcerpc.dg_seqnum` 与 `dcerpc.obj_id` 实际可读。
+     - ✅ **P5 Task 3 已升级为「跨协议间接观察」**（2026-11-13）：
+       `tests/test_pnio_parser_consistency.py` 把 `dcerpc.dg_seqnum →
+       sequence_number` / `dcerpc.obj_id → object_id`（UUID 归一为 128-bit
+       int）纳入 `_RPC_MAP` 逐帧 diff，catalog 9 RPC op × 变体的 54 帧
+       全部命中 —— 两侧同时有值就必须相等。仍非「PROFINET 直接观察」，
+       而是通用 DCE/RPC 槽的跨协议交叉。
    - **归因**：本条初始登记写的是“PROFINET 无字段”，实测后应拆为
      “读写块 SeqNumber 已交叉校验 / IOConnect 顶层两个字段仍单重”。
      本仓的字节实现无需改动 —— 它本就在 tshark 能读的位置上。

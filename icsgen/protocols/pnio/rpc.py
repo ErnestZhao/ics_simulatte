@@ -174,9 +174,21 @@ stub 开头，tshark 会把 `args_max` 读歪成 0x12340000）。
   · `SequenceNumber` → DCE/RPC 头的 **sequence number 槽**
     （`sequence_number` 参数）。
 
-**这两处只有规范依据，没有第二个实现可以对拍 —— 登记为「单重校验」。**
-本模块不额外造字节：stub 体的开头就是 NDR 参数封装（tshark 实测如此，
-见上）。
+**这两处只有规范依据，没有 PROFINET 专属字段可以正面对拍 —— 但 P5 Task 1/3
+后已能走通用 DCE/RPC 层字段间接观察（见下）。** 本模块不额外造字节：stub
+体的开头就是 NDR 参数封装（tshark 实测如此，见上）。
+
+✅ **P5 Task 3 状态更新（2026-11-13）：从「单重校验」升级为「跨协议间接观察」。**
+既然这两个字段本就坐在 DCE/RPC 头的通用槽上，tshark 的**通用 DCE/RPC dissector**
+就能读到它们（虽然不是通过 PROFINET 专属字段）：
+
+  · `IOObjectID` → tshark 的 `dcerpc.obj_id`（object UUID 槽）；
+  · `SequenceNumber` → tshark 的 `dcerpc.dg_seqnum`（sequence number 槽）。
+
+`tests/test_pnio_parser_consistency.py` 已把这两个通用字段纳入逐帧 diff（catalog
+9 RPC op × 变体的 54 帧全部命中）：两侧同时有值就必须相等。这仍**不是**
+「PROFINET 直接观察」（工具不知道这个 UUID 在 IOConnect 语义下叫 IOObjectID），
+而是「我们塑进的通用槽 ↔ tshark 读同一通用槽」的跨协议交叉。
 """
 
 from __future__ import annotations

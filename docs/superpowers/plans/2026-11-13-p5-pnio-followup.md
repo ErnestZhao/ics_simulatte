@@ -119,7 +119,7 @@ Task 6 → Task 7 → Task 5（真样本扩边依赖前面解析器就位）。
 |---|---|---|
 | Task 1 RPC LE-DREP 支持 | ☑ 已闭合 | `icsgen/protocols/pnio/rpc.py` 加 `drep` 参数 + 混合端序 UUID；`test_pnio_rpc.py` 6 新测；RPC 真样本并入主对拍 |
 | Task 2 CI 无 tshark 的等价断言 | ☑ 已闭合 | `tests/test_pnio_self_consistency.py`（5 测）+ P4 尾巴 #2 订正 |
-| Task 3 IOConnect 顶层观察 | ☒ 未开工 | — |
+| Task 3 IOConnect 顶层观察 | ☑ 已闭合 | `_RPC_MAP` 加 `dcerpc.dg_seqnum`/`dcerpc.obj_id`（UUID→int）+ rpc.py docstring 订正 P4 尾巴 #3 |
 | Task 4 PTCP / Alarm / 分片字段升级 | ☒ 未开工 | — |
 | Task 5 真样本扩边 | ☒ 未开工 | — |
 | Task 6 codec bytes 对称 | ☒ 未开工 | — |

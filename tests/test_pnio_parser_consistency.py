@@ -33,8 +33,10 @@ CI 上没有 tshark → 整个模块 skip。CI 的兜底在 `test_pnio_end_to_en
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -88,6 +90,10 @@ _RPC_FIELDS = [
     "dcerpc.pkt_type",
     "dcerpc.opnum",
     "dcerpc.dg_frag_len",
+    # P5 Task 3：IOConnect 顶层两字段的「跨协议间接观察」（尾巴 #3）——
+    # PROFINET 无专属字段，但通用 DCE/RPC 层可读 sequence / object 槽。
+    "dcerpc.dg_seqnum",
+    "dcerpc.obj_id",
     "pn_io.seq_number",
     "pn_io.api",
     "pn_io.slot_nr",
@@ -100,6 +106,8 @@ _RPC_MAP = {
     "dcerpc.pkt_type": "ptype",
     "dcerpc.opnum": "opnum",
     "dcerpc.dg_frag_len": "fragment_length",
+    "dcerpc.dg_seqnum": "sequence_number",
+    "dcerpc.obj_id": "object_id",
     "pn_io.seq_number": "seq_number",
     "pn_io.api": "api",
     "pn_io.slot_nr": "slot_nr",
@@ -261,6 +269,24 @@ def _norm_int(value: str) -> int | None:
         return None
 
 
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+
+
+def _norm_field(value: str) -> int | None:
+    """归一化 tshark 的字段值：整数或 UUID 串都折成 int；解不出返回 None。
+
+    P5 Task 3 需要比 `dcerpc.obj_id`（tshark 给 `dea00000-6c97-…-…` 形式的
+    UUID 串）—— `_norm_int` 对它会返回 None（跳过），这里把它转成 128-bit int
+    后才能与 `_our_rpc_fields` 里的 `object_id`（int）对齐。
+    """
+    s = (value or "").strip()
+    if not s:
+        return None
+    if _UUID_RE.fullmatch(s):
+        return int(s.replace("-", ""), 16)
+    return _norm_int(s)
+
+
 # ---------------------------------------------------------------- 我们的 inspector
 
 
@@ -329,13 +355,20 @@ def _our_l2_fields(entry, payload: bytes) -> dict[str, int]:
 
 
 def _our_rpc_fields(payload: bytes) -> dict[str, int]:
-    """从一条 RPC 帧抽「我们的 inspector 应看到的字段字典」。"""
+    """从一条 RPC 帧抽「我们的 inspector 应看到的字段字典」。
+
+    P5 Task 3：额外回 `sequence_number`（头里的 sequence 槽）与
+    `object_id`（头里的 object UUID 槽，转 128-bit int）—— 让 IOConnect 顶层
+    两字段能被通用 DCE/RPC 层的 `dcerpc.dg_seqnum` / `dcerpc.obj_id` 间接观察。
+    """
     stub = rpc.parse_dce_rpc_stub(payload)
     out = {
         "rpc_vers": stub["rpc_vers"],
         "ptype": stub["ptype"],
         "opnum": stub["opnum"],
         "fragment_length": stub["fragment_length"],
+        "sequence_number": stub["sequence_number"],
+        "object_id": uuid.UUID(stub["object_id"]).int,
     }
     if stub["opnum"] in (rpc.OPNUM_READ, rpc.OPNUM_WRITE, rpc.OPNUM_READ_IMPLICIT):
         rw = _peek_rw_block(stub["body"])
@@ -362,7 +395,7 @@ def _assert_row_agrees(
     """
     compared = 0
     for ts_field, our_key in field_map.items():
-        ts_val = _norm_int(tshark_row.get(ts_field, ""))
+        ts_val = _norm_field(tshark_row.get(ts_field, ""))
         our_val = ours.get(our_key)
         if ts_val is None or our_val is None:
             continue
