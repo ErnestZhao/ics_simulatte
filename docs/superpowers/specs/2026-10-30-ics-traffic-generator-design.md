@@ -67,7 +67,7 @@ tshark 交叉校验与 snap7 服务端两重口径）与
 
 | 工具 | 版本 | 实测结论 |
 |---|---|---|
-| Scapy | 2.7.0（本机已装） | contrib 层含 modbus / enipTCP / opc_da / pnio(+dcp,+rpc) / mqtt / scada-iec104 / ethercat / knx |
+| Scapy | 2.8.0（P5 订正，P4 实施时本机实测 —— 原写 2.7.0） | contrib 层含 modbus / enipTCP / opc_da / pnio (contrib.pnio + contrib.pnio_dcp + contrib.pnio_rpc) / mqtt / scada-iec104 / ethercat / knx |
 | pymodbus | 3.16.1 | 客户端+服务端双模，服务端可作 Modbus PLC 被测端 |
 | python-snap7 | 3.3.1 | **自带 S7 服务端**（`snap7/server/`）；`snap7/s7protocol.py` 提供 S7 功能码、PDU 类型、用户数据组/子功能的权威枚举 |
 | asyncua | 2.1.0 | OPC UA 客户端+服务端 |
