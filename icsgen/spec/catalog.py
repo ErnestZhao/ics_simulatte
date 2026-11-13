@@ -40,6 +40,10 @@ class OperationEntry(BaseModel):
     #: 服务码的字节宽度。Modbus 恒为 1；ENIP 的封装层命令是 2 字节
     #: （CIP 服务码是 1 字节）—— 两个数值空间由这个宽度区分。
     code_width: int = 1
+    #: 该操作所在的传输。没声明时按目录的全局传输算。
+    #: PROFINET 的每个操作只存在于一种传输上（RT/DCP/PTCP 在 l2、RPC 在 udp），
+    #: 不声明就会按全局传输数乘一遍，覆盖条目数失真。
+    transports: list[str] | None = None
 
 
 class CatalogModel(BaseModel):
@@ -72,13 +76,17 @@ class Catalog:
         return len(self.operations)
 
     def coverage_count(self) -> int:
-        """覆盖条目数 = Σ(每个操作类型的变体数) × 传输数。
+        """覆盖条目数 = Σ(每个操作类型的变体数 × 该操作的传输数)。
 
         这是 §15 丰富度指标的度量口径：一条覆盖条目对应一个
         (操作类型, 变体, 传输) 组合，即一条可生成的流量样本。
+        操作没声明自己的传输时，按目录的全局传输算。
         """
-        variants = sum(len(entry.variants) for entry in self.operations.values())
-        return variants * len(self.transports)
+        total = 0
+        for entry in self.operations.values():
+            transports = entry.transports if entry.transports is not None else self.transports
+            total += len(entry.variants) * len(transports)
+        return total
 
 
 def _check_default(entry: OperationEntry, param: str, schema: dict, path: Path) -> None:

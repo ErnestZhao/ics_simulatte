@@ -3,7 +3,7 @@
 import pytest
 import yaml
 
-from icsgen.spec.catalog import Catalog, load_catalog
+from icsgen.spec.catalog import Catalog, OperationEntry, load_catalog
 from icsgen.spec.loader import (
     ScenarioError,
     ScenarioOperationModel,
@@ -222,6 +222,38 @@ def test_validate_operations_returns_operations(tmp_path):
     assert len(operations) == 1
     assert operations[0].params == {"quantity": 3}
     assert operations[0].tier is Tier.LEGIT
+
+
+def test_load_catalog_reads_per_operation_transports(tmp_path):
+    """catalog.yaml 里可以逐操作声明传输 —— PROFINET 的每个操作只在一种传输上。"""
+    content = {
+        "protocol": "demo",
+        "transports": ["l2", "udp"],
+        "operations": [
+            {"name": "demo.l2_op", "layout": "x", "variants": ["normal"], "transports": ["l2"]},
+            {"name": "demo.any_op", "layout": "x", "variants": ["normal"]},
+        ],
+    }
+    path = _write(tmp_path, "catalog.yaml", content)
+    catalog = load_catalog(path)
+    assert catalog.get("demo.l2_op").transports == ["l2"]
+    assert catalog.get("demo.any_op").transports is None
+    # l2_op 只算 1 条；any_op 按全局两个传输算 2 条
+    assert catalog.coverage_count() == 3
+
+
+def test_coverage_count_uses_each_operation_s_own_transports():
+    """操作声明了自己的传输时，按它算 —— 否则 84 会被乘成 168。"""
+    catalog = Catalog(
+        protocol="pnio",
+        transports=("l2", "udp"),
+        operations={
+            "a": OperationEntry(name="a", layout="x", variants=["normal"], transports=["l2"]),
+            "b": OperationEntry(name="b", layout="x", variants=["normal"]),
+        },
+    )
+    # a 声明 l2（1 条）；b 没声明，按目录的两个传输算（2 条）
+    assert catalog.coverage_count() == 3
 
 
 def test_validate_operations_context_appears_in_message(tmp_path):
