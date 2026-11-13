@@ -1,0 +1,973 @@
+# P4-PROFINET 实施计划 —— PROFINET IO
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 交付 PROFINET IO 协议族 —— **30 个操作类型 / 84 条覆盖条目**（门槛 ≥ 60）、
+自研的三层报文层（RT / DCP / RPC-CM）、二层与 UDP 两种传输、
+分层交叉校验（RT/RPC 对 Scapy、DCP 对 tshark）、以及自研的 IO Device 服务端。
+
+**Architecture:** P4-PROFINET 是**纯新增协议**，但与 P1–P3 有两点根本不同 ——
+① 它跑在**以太网二层**上（RT/DCP/PTCP 是 EtherType 0x8892 的帧，不是 TCP 流）；
+② 它的**交叉校验要分层**：RT 与 RPC 层拿 Scapy 当字节 oracle，DCP 层只能拿
+tshark 当 oracle（Scapy 的 DCP 构造器有实测缺陷，规格 §1.3）。
+本期动三处内核（`guid` 类型 / `l2` 传输 / per-op transports），其余全部落在
+`icsgen/protocols/pnio/` 新目录。
+
+**Tech Stack:** Python 3.11+、scapy**2.8.0**（**只用于交叉校验**，RT/RPC 层当字节
+oracle、DCP 层当 dissector）、**tshark 4.4.14**（`/usr/bin/tshark`，DCP 层的字节
+oracle + 全层零 expert 告警）、pydantic>=2.0、jsonschema>=4.20、typer>=0.9、
+pyyaml>=6.0、pytest>=8.0。
+
+**Spec:** `docs/superpowers/specs/2026-11-13-pnio-profinet-design.md`（本期规格）
+、母规格 `docs/superpowers/specs/2026-10-30-ics-traffic-generator-design.md`。
+
+---
+
+## Global Constraints
+
+以下约束对**每个任务**都生效：
+
+- **内核改动限定三处**：`guid` 类型（Task 1）、`l2` 传输（Task 2）、per-op
+  transports（Task 3）。**其余一律不碰** `icsgen/codec/**`、`icsgen/mutate/**`、
+  `icsgen/protocols/variants.py`。若实施中发现还需要别的内核能力，**要记进报告**
+  而不是顺手改。
+- **Modbus / ENIP / S7 产出逐字节不变**：既有测试全绿 + `tests/test_golden_bytes.py`
+  的黄金快照必须通过。**注意 Task 2 会改 `generator.py` 的 transport 名推导** ——
+  既有协议里没有用 `udp` 传输的，所以产出不变，但**必须实测确认**。
+- **PROFINET 全链路大端**：DCP / RPC / RT 的多字节字段都是网络序。
+  测试必须**逐字节断言**，不能只断言「解出来相等」。
+- **交叉校验靠 tshark**：产出的帧必须能被 **tshark 4.4.14 的 PROFINET 解析器**
+  逐字段解对，且**零 expert 告警**。⚠️ 交叉校验走完整网络栈：
+  RT/DCP/PTCP 是**二层**（EtherType 0x8892），RPC 是 **UDP 34964**。
+- **Scapy 只当 oracle 与 dissector，不作解析器**：本仓的解析走自研模块。
+- **服务端参照系是自研的 IO Device 侧**：没有现成 Python PROFINET 实现可复用。
+- **不许编造缺省值**：catalog 里每个参数的 `default` 都必须能说出「它代表什么」。
+  P2 的尾巴 T9-3 与 P3 的同一条口径**不许重演**。
+- **纯 Python 依赖**：不引入 npm / 前端构建链。
+- **测试从仓库根目录运行**：`.venv/bin/python -m pytest -q -W error`。
+- **验收标准可量化、可自动判定**：每条结论由一条断言守住。
+- **不修改 git config**：提交身份固定为 `ErnestZhao <zhaoshuai0402@163.com>`。
+- **不顺手重构**：发现别处的问题就记下来，在报告里写明，不要顺手改。
+- **attribution 禁用**：commit message **不带** `Co-Authored-By` 行。
+
+### 本计划对规格的追加裁定
+
+规格 §2 已给 P4-1…P4-13 十三条裁定，实现时按此执行，不再讨论。**本计划追加三条**：
+
+| # | 争议点 | 裁定 | 理由 |
+|---|---|---|---|
+| **P4-14** | RPC 层的 IOConnect 顶层字段（IOObjectID / SequenceNumber）在 Scapy 与 tshark 里**都不可见** | **按规范（IEC 61158-6-10）实现，并在 docstring 里登记为「单重校验」** | 工具里没有参照系，硬造一个「看起来对」的字节比留白更糟 —— 留白能让缺口显形 |
+| **P4-15** | DCP 层的字节 oracle | **tshark**（字段级断言），Scapy **只当 dissector**（能解我们的帧即可） | Scapy 的 DCP 构造器有实测缺陷（规格 §1.3）：`DCPDeviceIDBlock` 的 `LenField` 没有 `length_of` → 序列化成 0；`DCPNameOfStationBlock` 的长度没补偶数 → PadField 落在计数之外 |
+| **P4-16** | `guid` 的解码形态 | **返回 `bytes` 对象**（16 字节），不是 UUID 字符串 | 线上就是 16 字节；转字符串是解释层的活，不该在 codec 里做 |
+| **P4-17** | 服务端的二层部分怎么收帧 | **RPC/CM 用普通 UDP socket（跨平台可测）；DCP 与 RT 的二层收发用 AF_PACKET**（Linux 特有，需 `CAP_NET_RAW`），**无权限时明确报错**并让相关测试 skip | PROFINET 的 DCP/RT 直接跑在以太网上，没有 IP 端口可绑 —— 这是二层协议的固有约束，不是实现取巧 |
+
+### 实施前事实核查（P4 的开工清单）
+
+P3 的计划在实施前查出了 **7 处计划缺陷**。P4 开工前**必须**先核实这 6 条 ——
+**每条都要给出实测结论**，查不出来的**不许靠猜**：
+
+| # | 要核实的 | 怎么核 | 若结论为「否」怎么办 |
+|---|---|---|---|
+| **F1** | Scapy 的 `PNIORealTimeCyclicPDU` 的**线上字段顺序**是否与协议一致（协议是 CycleCounter 在前，Scapy 声明的是 data 在前）| 用 Scapy 构一帧 RT，写 pcap，`tshark -V` 看解出的 cycleCounter 与 dataStatus 在哪几个字节 | 若 Scapy 的顺序与协议不符 → **Scapy 在 RT 层也不能当字节 oracle**，改用 tshark 当 oracle 并登记 |
+| **F2** | RT_CLASS_3 帧里 **IOxS 字节是否存在、在哪个位置** | `tshark -V` 解一帧 9 字节的 RTC3，逐字节对 | 若不存在 → RTCPDU 少一个字节，布局要照实测写 |
+| **F3** | DCP Block 的 `block_length` 是否**含 2 字节 BlockInfo** | 用规格 §1.3 给的手构黄金字节验 tshark 输出 | 若不含 → `DCPDataLength` 的算术要改（规格 §1.3 记的是**含**）|
+| **F4** | `scapy.layers.dcerpc.DceRpc4` 的 **connectionless 头布局**与 ptype/flags 取值 | 读 Scapy 源码 + 用 tshark 验一帧 `PNIOServiceReqPDU` | 若 Scapy 的构造不被 tshark 认账 → RPC 层也要改用 tshark 当 oracle 并登记 |
+| **F5** | `icsgen/protocols/registry.py` 的 `_TRANSPORT_KINDS` 与 `icsgen/generator.py` 的 transport 名推导 | 读两个文件 | 照现状改（Task 2 已给出确切行号）|
+| **F6** | `icsgen/spec/catalog.py` 的 `coverage_count()` 与 `OperationEntry` | 读文件 | 照现状改（Task 3 已给出确切行号）|
+
+---
+
+## 任务清单与依赖
+
+| 任务 | 内容 | 依赖 |
+|---|---|---|
+| Task 1 | codec 补 `guid`（16 字节定长字节串）| 无 |
+| Task 2 | 传输层补 `l2`（ether_type / L2 分支 / transport 名推导 / kind 映射）| 无 |
+| Task 3 | catalog 支持 per-op transports | 无 |
+| Task 4 | **RT 层**字节层（RT 帧 / RTCPDU / IOxS / 分片）| 1 |
+| Task 5 | **DCP 层**字节层（DCP 头 + Block 编解码）| 1 |
+| Task 6 | **RPC/CM 层**字节层（DCE/RPC 头 + NDR + 块）| 1 |
+| Task 7 | S7 同形的布局与操作目录（30 op / 84 条）| 4, 5, 6 |
+| Task 8 | 适配器 + inspect + 注册表登记 | 2, 3, 7 |
+| Task 9 | 端到端：变异白名单、数据集、CLI、CI 断言、分层交叉校验 | 8 |
+| Task 10 | 自研 IO Device 服务端 + 互通校验 | 8 |
+
+Task 1 / 2 / 3 之间没有依赖，可并行；Task 4 / 5 / 6 只依赖 Task 1，可并行；
+Task 7 依赖三层的字节层；Task 8 依赖目录与传输层；Task 9 是 P3 Task 7 的同形；
+Task 10 依赖适配器。
+
+---
+
+### Task 1: codec 补 `guid`
+
+**Files:**
+- Modify: `icsgen/codec/fields.py`（`FIELD_SIZES` 加一条）
+- Modify: `icsgen/codec/encoder.py`、`icsgen/codec/decoder.py`（各加一个分支）
+- Test: `tests/test_codec_extended.py`（追加用例）
+
+**Interfaces:**
+- Consumes: 无
+- Produces: `Field("ar_uuid", "guid")` 可用 —— 16 字节定长字节串，编码原样写出、
+  解码返回 `bytes` 对象（裁定 P4-16）
+
+**背景事实（已实测，规格 §1.6）**：`Field("x", "bytes", count=16)` **编码**给
+16 字节，**解码**只给 1 字节 —— 定长 `bytes` 字段的编解码不对称。所以 ARUUID
+**不能**用 `bytes` 表达，必须新增 `guid`。
+
+#### Step 1: 写失败测试
+
+⚠️ 本仓 codec 的实际 API 是 `fields` **元组** + `encode(fields, values)`，
+**没有** `Layout(name=..., fields=[...])` 形态；`Field` 的第 3 个位置参数是
+`count_of`（不是位宽）。下面代码片段给出的是**意图**，实际写法以
+`tests/test_codec_extended.py` 的既有形状为准。
+
+```python
+def test_guid_round_trips_as_sixteen_bytes():
+    """guid 是 16 字节定长字节串 —— PROFINET 的 ARUUID 就是它。"""
+    fields = (Field("ar_uuid", "guid"),)
+    raw = bytes(range(16))
+    assert encode(fields, {"ar_uuid": raw}) == raw
+    assert decode(fields, raw)["ar_uuid"] == raw
+
+
+def test_guid_rejects_a_value_that_is_not_sixteen_bytes():
+    """长度不对必须报错 —— 静默补零会造出说不清来源的字节。"""
+    fields = (Field("ar_uuid", "guid"),)
+    with pytest.raises(CodecError):
+        encode(fields, {"ar_uuid": b"\x00" * 15})
+```
+
+#### Step 2: 实现
+
+`icsgen/codec/fields.py`：
+
+```python
+FIELD_SIZES: dict[str, int] = {
+    "uint8": 1,
+    "int8": 1,
+    "uint16": 2,
+    "int16": 2,
+    "uint24": 3,
+    "uint32": 4,
+    "int32": 4,
+    "bytes": 1,
+    "guid": 16,      # ← 新增：16 字节定长字节串（UUID / ARUUID）
+}
+```
+
+`icsgen/codec/encoder.py` 的 `_pack_value` —— 放在 `uint24` 分支之后：
+
+```python
+    if ftype == "guid":
+        # 16 字节定长字节串（UUID / ARUUID）—— 不是整数，原样写出。
+        # 长度必须正好 16：短了要报错，不能补零 —— 补出来的字节说不清来源。
+        try:
+            raw = bytes(value)
+        except (TypeError, ValueError) as exc:
+            raise CodecError(f"值 {value!r} 无法编码为 {ftype}") from exc
+        if len(raw) != size:
+            raise CodecError(f"{ftype} 必须是 {size} 字节，收到 {len(raw)} 字节")
+        return raw
+```
+
+`icsgen/codec/decoder.py` 的 `_unpack_value` —— 放在 `if ftype == "bytes":` 旁边：
+
+```python
+    if ftype == "guid":
+        return chunk
+```
+
+`icsgen/codec/decoder.py` 的 `_unpack_array` —— 让 `array[guid]` 也能解出 bytes
+元素（**加能力，不改既有行为**）：
+
+```python
+    if element == "bytes":
+        items = [...]
+    elif element == "guid":
+        items = [
+            data[offset + index * width : offset + (index + 1) * width]
+            for index in range(f.count)
+        ]
+    else:
+        items = [...]
+```
+
+#### Step 3: 验证
+
+- `.venv/bin/python -m pytest -q tests/test_codec_extended.py` → 绿；
+- 全套 `.venv/bin/python -m pytest -q -W error` → **既有测试必须全绿**（加能力不改行为）。
+
+#### Step 4: 提交
+
+```
+git add icsgen/codec/fields.py icsgen/codec/encoder.py icsgen/codec/decoder.py tests/test_codec_extended.py
+git commit -m "feat: codec 补 guid —— PROFINET ARUUID 的 16 字节定长字节串"
+```
+
+---
+
+### Task 2: 传输层补 `l2`
+
+**Files:**
+- Modify: `icsgen/transport/spec.py`（`TRANSPORT_KINDS` 加 `"l2"`；`TransportSpec` 加 `ether_type`）
+- Modify: `icsgen/transport/link.py`（`encapsulate` 加 L2 分支）
+- Modify: `icsgen/generator.py`（transport 名由 `spec.kind` 推导）
+- Modify: `icsgen/protocols/registry.py`（`_TRANSPORT_KINDS` 加 `"l2"` 与 `"udp"`）
+- Test: `tests/test_transport_link.py`（追加用例）
+
+**Interfaces:**
+- Consumes: 无
+- Produces: `TransportSpec(kind="l2", ether_type=0x8892)` 可用；`encapsulate`
+  对 `l2` 产出 **Ethernet II 头 + 载荷**（**不带 IP 头**）
+
+**背景事实（已实测）**：PROFINET 的 RT/DCP/PTCP 是二层帧（EtherType 0x8892），
+RPC 是 UDP 34964。本仓的 `TransportSpec` **已有** `mac_src`/`mac_dst`；
+`icsgen/emit/dataset.py:220,236` 的非 serial 分支已走 `LINKTYPE_ETHERNET`，
+所以 pcap 产出链路**不需要改**。
+
+#### Step 1: 写失败测试
+
+```python
+def test_an_l2_frame_gets_an_ethernet_header_and_no_ip_header():
+    """PROFINET 的 RT/DCP 是二层帧 —— 只有 Ethernet II 头，不能有 IP。"""
+    spec = TransportSpec(kind="l2", ether_type=0x8892,
+                          mac_src="00:0e:8c:01:02:03", mac_dst="00:0e:8c:04:05:06")
+    frame = encapsulate(b"\x01\x00\x03\x00", spec)
+    assert frame[:6] == bytes.fromhex("000e8c040506")
+    assert frame[6:12] == bytes.fromhex("000e8c010203")
+    assert frame[12:14] == bytes.fromhex("8892")
+    assert frame[14:] == b"\x01\x00\x03\x00"
+```
+
+#### Step 2: 实现
+
+`icsgen/transport/spec.py`：
+
+```python
+#: 传输种类：tcp / udp / serial / l2
+TRANSPORT_KINDS = ("tcp", "udp", "serial", "l2")
+
+#: 二层帧的缺省 EtherType —— PROFINET IO 的 RT/DCP/PTCP 都是 0x8892。
+DEFAULT_ETHER_TYPE = 0x8892
+```
+
+`TransportSpec` 加一个字段（**放在 `vlan_id` 之后、`session` 之前**，
+避免位置参数错位）：
+
+```python
+    ether_type: int = DEFAULT_ETHER_TYPE
+```
+
+`icsgen/transport/link.py` 的 `encapsulate` —— 在 `if transport.kind == "tcp":`
+**之前**插入：
+
+```python
+    if transport.kind == "l2":
+        # 二层帧：只有 Ethernet II 头 —— PROFINET 的 RT/DCP/PTCP 直接跑在
+        # 以太网上，不带 IP/TCP/UDP 封装。
+        ether = Ether(src=transport.mac_src, dst=transport.mac_dst, type=transport.ether_type)
+        if transport.vlan_id is not None:
+            ether = Ether(src=transport.mac_src, dst=transport.mac_dst, type=0x8100)
+            ether = ether / Dot1Q(vlan=transport.vlan_id)
+        return bytes(ether / payload)
+```
+
+`icsgen/transport/spec.py` 加 kind → 数据集传输名的映射（**artifact 里记录的
+transport 名与 catalog 的传输名是两套**，别混）：
+
+```python
+#: kind → 数据集里记录的传输名。serial 在数据集里叫 rtu（沿用 P1 的口径）。
+KIND_NAMES = {"tcp": "tcp", "udp": "udp", "serial": "rtu", "l2": "l2"}
+```
+
+`icsgen/generator.py:52` 与 `:60` —— 两处都是
+`transport="rtu" if spec.kind == "serial" else "tcp"`，改成：
+
+```python
+transport=KIND_NAMES[spec.kind],
+```
+
+（**注意**：这会顺带修掉「UDP 被标成 tcp」的既有 bug。既有协议里**没有**用
+`udp` 传输的，所以 Modbus/ENIP/S7 的产出不变 —— 但**必须实测确认**，
+见 Step 3。）
+
+`icsgen/protocols/registry.py:18-19`：
+
+```python
+_TRANSPORT_KINDS = {"tcp": "tcp", "udp": "udp", "rtu": "serial", "l2": "l2"}
+```
+
+`icsgen/cli.py:250` 的 `--transport` 帮助文本（现在写的是「tcp 或 serial」）
+补上 `"l2"` 与 `"udp"`。
+
+#### Step 3: 验证
+
+- `.venv/bin/python -m pytest -q tests/test_transport_link.py` → 绿；
+- 全套 `.venv/bin/python -m pytest -q -W error` → **既有测试必须全绿**；
+- **额外确认**：Modbus/ENIP/S7 的数据集 manifest 里 `transport` 字段仍是
+  `tcp`/`rtu`（**不许变成别的**）—— 跑一遍既有的数据集测试即可。
+
+#### Step 4: 提交
+
+```
+git add icsgen/transport/spec.py icsgen/transport/link.py icsgen/generator.py icsgen/protocols/registry.py tests/test_transport_link.py
+git commit -m "feat: 传输层补 l2 —— PROFINET 的二层帧与 EtherType"
+```
+
+---
+
+### Task 3: catalog 支持 per-op transports
+
+**Files:**
+- Modify: `icsgen/spec/catalog.py`（`OperationEntry` 加 `transports`；`coverage_count()` 改按 op 累加）
+- Test: `tests/test_catalog.py`（追加用例）
+
+**Interfaces:**
+- Consumes: 无
+- Produces: `OperationEntry.transports: list[str] | None = None`；
+  `coverage_count()` 改为 **Σ(op 的变体数 × 该 op 的传输数)**
+
+**背景（已实测）**：现状 `coverage_count()` 是 `Σ(变体数) × len(self.transports)`。
+PROFINET 的每个操作**只存在于一种传输上**（RT/DCP/PTCP 在 l2，RPC 在 udp），
+若目录写 `transports: [l2, udp]`，84 会被算成 168 —— **门槛指标失真**。
+
+#### Step 1: 写失败测试
+
+```python
+def test_coverage_count_uses_each_operation_s_own_transports():
+    """操作声明了自己的传输时，按它算 —— 否则 84 会被乘成 168。"""
+    catalog = Catalog(
+        protocol="pnio",
+        transports=("l2", "udp"),
+        operations={
+            "a": OperationEntry(name="a", layout="x", variants=["normal"], transports=["l2"]),
+            "b": OperationEntry(name="b", layout="x", variants=["normal"]),
+        },
+    )
+    # a 声明 l2（1 条）；b 没声明，按目录的两个传输算（2 条）
+    assert catalog.coverage_count() == 3
+```
+
+#### Step 2: 实现
+
+`icsgen/spec/catalog.py` 的 `OperationEntry` 加一个字段：
+
+```python
+    #: 该操作所在的传输。没声明时按目录的全局传输算。
+    #: PROFINET 的每个操作只存在于一种传输上（RT/DCP/PTCP 在 l2、RPC 在 udp），
+    #: 不声明就会按全局传输数乘一遍，覆盖条目数失真。
+    transports: list[str] | None = None
+```
+
+`Catalog.coverage_count()`：
+
+```python
+    def coverage_count(self) -> int:
+        """覆盖条目数 = Σ(每个操作类型的变体数 × 该操作的传输数)。
+
+        这是 §15 丰富度指标的度量口径：一条覆盖条目对应一个
+        (操作类型, 变体, 传输) 组合，即一条可生成的流量样本。
+        操作没声明自己的传输时，按目录的全局传输算。
+        """
+        total = 0
+        for entry in self.operations.values():
+            transports = entry.transports if entry.transports is not None else self.transports
+            total += len(entry.variants) * len(transports)
+        return total
+```
+
+⚠️ **既有行为不变**：Modbus / ENIP / S7 的操作都没声明 `transports` →
+走 `self.transports` → 与现状逐字节相同的数。
+
+#### Step 3: 验证
+
+- `.venv/bin/python -m pytest -q tests/test_catalog.py` → 绿；
+- 全套 `.venv/bin/python -m pytest -q -W error` → **既有测试必须全绿**；
+- `.venv/bin/icsgen catalog --protocol modbus --count` / `--protocol enip --count`
+  / `--protocol s7 --count` → **三个数与改动前完全相同**（改动前分别是
+  Modbus 与 ENIP 的既有值、S7 的 68）。
+
+#### Step 4: 提交
+
+```
+git add icsgen/spec/catalog.py tests/test_catalog.py
+git commit -m "feat: catalog 支持 per-op transports —— 覆盖条目数不再按全局传输乘"
+```
+
+---
+
+### Task 4: RT 层字节层
+
+**Files:**
+- Create: `icsgen/protocols/pnio/__init__.py`
+- Create: `icsgen/protocols/pnio/rt.py`
+- Test: `tests/test_pnio_rt.py`
+
+**Interfaces:**
+- Consumes: Task 1 的 `guid`（本层实际不用，但同包）
+- Produces:
+  - `build_rt_frame(*, frame_id: int, data: bytes, cycle_counter: int = 0,
+    data_status: int = 0x35, transfer_status: int = 0, ioxs: int = 0) -> bytes`
+  - `parse_rt_frame(data: bytes) -> dict`
+  - `build_rtc3(*, slot: int = 1, subslot: int = 1, length: int = 0, ...) -> bytes`
+  - 常量：`ETHER_TYPE_PROFINET = 0x8892`、
+    `RT_CLASS_1 = 0x8000`、`RT_CLASS_2 = 0x8000`、`RT_CLASS_3 = 0x0100`、
+    `RT_CLASS_UDP = 0xC000`、`FRAGMENTATION_FRAME_ID = 0xFF80`、
+    `DCP_GET_SET = 0xFEFD`、`DCP_IDENTIFY_REQUEST = 0xFEFE`、
+    `DCP_IDENTIFY_RESPONSE = 0xFEFF`、`DCP_HELLO_REQUEST = 0xFEFC`、
+    `ALARM_HIGH = 0xFC01`、`ALARM_LOW = 0xFE01`、
+    `PTCP_ANNOUNCE = 0xFF00`、`PTCP_SYNC = 0x0080`
+  - `frame_id_class(frame_id: int) -> str`（RT_CLASS_1/2/3/UDP/其它）
+
+**事实依据（规格 §1.3）**：Scapy `pnio.py:22-37` 的 `PNIO_FRAME_IDS`、
+`:40-58` 的 `i2s_frameid`（0x0100–0x0FFF → RT_CLASS_3；0x8000–0xC000 →
+RT_CLASS_1；0xC000–0xFC00 → RT_CLASS_UDP；0xFF80–0xFF90 → 分片）、
+`:128-153` 的 `PNIORealTime_IOxS`（1 字节：bit0 dataState、bit1-2 instance、
+bit3-6 reserved、bit7 extension）、`:168-278` 的 `PNIORealTimeCyclicPDU`。
+
+⚠️ **F1 与 F2 必须先核实**（见上面的核查清单）：Scapy 声明的字段顺序
+（data 在前）与协议顺序（CycleCounter 在前）是否一致、IOxS 字节是否存在。
+**核实办法**：用 Scapy 构一帧 → 写 pcap → `tshark -V` 看它解出的
+cycleCounter / dataStatus / transferStatus 分别落在哪几个字节；
+再手构一帧按实测结论排布 → tshark 解出的值必须与 Scapy 的一致。
+
+#### Step 1: 写失败测试
+
+```python
+def test_an_rt3_frame_starts_with_the_frame_id_and_is_big_endian():
+    """RT 帧：frameID(2) 大端 + RTCPDU。"""
+    frame = rt.build_rt_frame(frame_id=0x0100, data=b"\x11\x22\x33\x44")
+    assert frame[:2] == bytes.fromhex("0100")
+    assert len(frame) == 2 + 9
+```
+
+（9 = cycleCounter(2) + dataStatus(1) + transferStatus(1) + IOxS(1) + data(4)
+—— **这个 9 要按 F1/F2 的核实结论确认**。）
+
+```python
+def test_the_frame_id_class_follows_the_profinet_ranges():
+    assert rt.frame_id_class(0x0100) == "RT_CLASS_3"
+    assert rt.frame_id_class(0x8000) == "RT_CLASS_1"
+    assert rt.frame_id_class(0xC000) == "RT_CLASS_UDP"
+    assert rt.frame_id_class(0xFF80) == "FRAGMENTATION"
+```
+
+#### Step 2: 实现
+
+模块 docstring 写明事实依据与出处（规格 §1.3 的行号 + 本机 tshark 4.4.14 的
+实测结论），特别是：**Scapy 的 `PNIO_FRAME_IDS` 里只有字符串、没有数值型的
+`RT_CLASS_*` 常量** —— 本模块自己定义（裁定 P4-7）。
+
+**交叉校验要求**：本层的黄金字节必须**同时**满足两条 ——
+① 与 Scapy 的 `PNIORealTimeCyclicPDU` 逐字节一致（若 F1 核实发现 Scapy 的
+顺序有缺陷，则改为与 tshark 的字段级断言一致，并**登记在案**）；
+② tshark 解出的 cycleCounter / dataStatus / transferStatus / IOxS 值正确。
+
+#### Step 3: 验证
+
+- `.venv/bin/python -m pytest -q tests/test_pnio_rt.py` → 绿；
+- 全套 `.venv/bin/python -m pytest -q -W error` → 全绿；
+- **交叉校验脚本**（放 /tmp，不要留在仓库里）：本模块造的帧 →
+  pcap（Ether/0x8892）→ `tshark -r` → 逐字段断言 + `_ws.expert` 为空。
+
+#### Step 4: 提交
+
+```
+git add icsgen/protocols/pnio/__init__.py icsgen/protocols/pnio/rt.py tests/test_pnio_rt.py
+git commit -m "feat: PROFINET 的 RT 层字节层 —— RT 帧与循环数据"
+```
+
+---
+
+### Task 5: DCP 层字节层
+
+**Files:**
+- Create: `icsgen/protocols/pnio/dcp.py`
+- Test: `tests/test_pnio_dcp.py`
+
+**Interfaces:**
+- Produces:
+  - `build_dcp_header(*, service_id: int, service_type: int, xid: int = 0, data_length: int = 0) -> bytes`（**10 字节**）
+  - `parse_dcp_header(data: bytes) -> dict`
+  - `build_block(*, option: int, sub_option: int, block_info: int = 0, value: bytes) -> bytes`
+  - `parse_block(data: bytes) -> dict`
+  - `build_dcp_message(*, service_id: int, service_type: int, xid: int, blocks: bytes = b"") -> bytes`
+  - 常量：`DCP_SERVICE_GET = 0x03`、`DCP_SERVICE_SET = 0x04`、
+    `DCP_SERVICE_IDENTIFY = 0x05`、`DCP_SERVICE_HELLO = 0x06`、
+    `DCP_REQUEST = 0x00`、`DCP_RESPONSE = 0x01`、
+    `DCP_BLOCK_DEVICE_NAME_OF_STATION = (0x02, 0x02)`、
+    `DCP_BLOCK_DEVICE_ID = (0x02, 0x03)`、
+    `DCP_BLOCK_IP_PARAM = (0x01, 0x02)`、`DCP_BLOCK_DEVICE_ROLE = (0x02, 0x07)`
+
+**事实依据（规格 §1.3）**：
+- DCP 头 **10 字节**：`service_id(1) | service_type(1) | xid(4) | reserved(2) | dcp_data_length(2)`
+  （Scapy `pnio_dcp.py:574-582`；实测 11 字节头 → tshark 报 `DCPDataLength 0`）。
+- Block：`option(1) | sub_option(1) | dcp_block_length(2) | block_info(2) | value(变长)`
+  （Scapy `:177-191`），**`block_length` 含 2 字节 BlockInfo 与 Value**。
+- **`DCPDataLength = Σ(4 + BlockLength)`**。
+- 服务 ID：**Get=0x03、Set=0x04、Identify=0x05**（Scapy `:44-46`）。
+
+**黄金字节（规格 §1.3 已实测，tshark 零告警）**：
+
+```
+feff | 05 01 00000001 0000 0018 | 0202 000a 0000 "device1\0" | 0203 0006 0000 002a 0313
+```
+
+拆开看：`feff` 是 RT frameID（DCP Identify Response），
+`05 01 00000001 0000 0018` 是 DCP 头（Identify / Response / xid=1 / reserved /
+数据长 24），`0202 000a 0000 "device1\0"` 是 NameOfStation 块
+（option=0x02 sub=0x02，长度 10 = 2 字节 BlockInfo + 8 字节名字），
+`0203 0006 0000 002a 0313` 是 DeviceID 块（长度 6 = 2 + 4）。
+
+#### Step 1: 写失败测试
+
+```python
+def test_the_dcp_identify_response_matches_the_verified_golden_bytes():
+    """黄金字节是 tshark 实测零告警的那一帧 —— 逐字节钉死。"""
+    message = dcp.build_dcp_message(
+        service_id=dcp.DCP_SERVICE_IDENTIFY,
+        service_type=dcp.DCP_RESPONSE,
+        xid=1,
+        blocks=(
+            dcp.build_block(option=0x02, sub_option=0x02, value=b"device1\x00")
+            + dcp.build_block(option=0x02, sub_option=0x03, value=bytes.fromhex("002a0313"))
+        ),
+    )
+    assert message == bytes.fromhex(
+        "05010000000100000018"
+        "0202000a00006465766963653100"
+        "020300060000002a0313"
+    )
+```
+
+⚠️ 上面的十六进制是**按规格 §1.3 的黄金字节反推的**，实施时**必须**用
+Scapy/tshark 实测确认每个字段（特别是 `dcp_data_length` 是不是 `0018`）
+—— **不许直接抄这串常量**。核实办法就写在规格 §1.3。
+
+#### Step 2: 实现
+
+模块 docstring 写明事实依据与出处，**并逐条登记口径差异**：
+
+- Scapy 的 DCP **构造器有缺陷**（裁定 P4-15）→ 本层**不与 Scapy 对拍字节**，
+  改与 **tshark 对拍字段**；
+- `block_length` **含** 2 字节 BlockInfo；
+- DCP 头**没有** 11 字节版本。
+
+#### Step 3: 验证
+
+- `.venv/bin/python -m pytest -q tests/test_pnio_dcp.py` → 绿；
+- 全套 `.venv/bin/python -m pytest -q -W error` → 全绿；
+- **交叉校验脚本**：本模块造的 DCP 帧 → pcap（Ether/0x8892）→ `tshark -r -V`
+  → 断言 `ServiceID` / `ServiceType` / `Xid` / `DCPDataLength` /
+  `BlockLength` / `NameOfStation` / `DeviceID` 的值**全部正确**，且
+  `_ws.expert` **为空**；
+- **反向校验**：用 **Scapy 的 `ProfinetDCP` 解析我们的帧**（当 dissector）——
+  确认 Scapy 能认出我们的块结构。
+
+#### Step 4: 提交
+
+```
+git add icsgen/protocols/pnio/dcp.py tests/test_pnio_dcp.py
+git commit -m "feat: PROFINET 的 DCP 层字节层 —— 头与 Block 编解码"
+```
+
+---
+
+### Task 6: RPC/CM 层字节层
+
+**Files:**
+- Create: `icsgen/protocols/pnio/rpc.py`
+- Test: `tests/test_pnio_rpc.py`
+
+**Interfaces:**
+- Produces:
+  - `build_dce_rpc_stub(*, opnum: int, ptype: int = 0, object_id: bytes | None = None,
+    interface_id: bytes | None = None, body: bytes = b"") -> bytes`
+  - `parse_dce_rpc_stub(data: bytes) -> dict`
+  - `build_block(*, block_type: int, block_version: int = 0, body: bytes = b"") -> bytes`
+  - `parse_block(data: bytes) -> dict`
+  - `build_ar_block(*, ...) -> bytes`、`build_iocr_block(*, ...) -> bytes`、
+    `build_expected_submodule_block(*, ...) -> bytes`、`build_alarm_cr_block(*, ...) -> bytes`
+
+⚠️ **命名**：DCP 层与 RPC 层各有一个「块」概念，但结构不同（DCP 的是
+`option/sub_option/block_length/block_info/value`，RPC 的是
+`block_type/block_length/block_version/body`）。RPC 层的函数**必须带 `rpc_`
+前缀**（`build_rpc_block` / `parse_rpc_block`），否则与 `dcp.build_block`
+混淆。
+  - 常量：`RPC_PORT = 34964`、`OPNUM_CONNECT = 0`、`OPNUM_RELEASE = 1`、
+    `OPNUM_READ = 2`、`OPNUM_WRITE = 3`、`OPNUM_CONTROL = 4`、
+    `OPNUM_READ_IMPLICIT = 5`、`PTYPE_REQUEST = 0`、`PTYPE_RESPONSE = 2`、
+    `UUID_IO_DEVICE_INTERFACE`（Scapy `pnio_rpc.py:1492-1518` 的 `if_id`）、
+    `UUID_PROFINET_IO = "dea00000-6c97-11d1-8271-00002442df7d"` 的原始 16 字节
+
+**事实依据（规格 §1.3 / §1.4）**：
+- RPC 走 **UDP 34964 + DCE/RPC v4 connectionless（ptype 0 请求 / 2 响应）**
+  （实测 ptype 11/12 不被 tshark 解析）。
+- **opnum 语义表**（实测穷举）：0=Connect / 1=Release / 2=Read / 3=Write /
+  4=Control / 5=Read Implicit。
+- DCE/RPC 的块：`block_type(2) + block_length(2) + block_version_high/low(1+1)`
+  （Scapy `pnio_rpc.py:325-365`），`post_build` 自动填 `block_length = len - 4`。
+- `PNIOServiceReqPDU`（`:1492-1518`）：ptype=0，`object` 缺省
+  `dea00000-6c97-11d1-8271-…`，`if_id` = UUID_IO_DeviceInterface。
+- `ARBlockReq/Res`（`:776-832`）、`IOCRBlockReq/Res`（`:868`）、
+  `ExpectedSubmoduleBlockReq/Res`（`:1048-1120`）、`AlarmCRBlockReq/Res`（`:1133-1181`）。
+
+⚠️ **P4-14**：IOConnect 的顶层字段（**IOObjectID / SequenceNumber**）在
+Scapy 与 tshark 里**都不可见** —— 按规范实现，并在 docstring 里**登记为单重校验**。
+
+#### Step 1: 写失败测试
+
+```python
+def test_a_connect_request_carries_the_dce_rpc_stub_and_the_ar_block():
+    """Connect 是 opnum 0 —— 承载 ARBlockReq。"""
+    frame = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_CONNECT, body=rpc.build_ar_block(...))
+    parsed = rpc.parse_dce_rpc_stub(frame)
+    assert parsed["opnum"] == 0
+    assert parsed["ptype"] == 0
+```
+
+#### Step 2: 实现
+
+模块 docstring 写明事实依据与出处，**并逐条登记口径差异**：
+
+- Scapy 的 `pnio_rpc.py` **从不 bind 到 UDP/TCP** → 必须自己拼
+  `scapy.layers.dcerpc.DceRpc4`；
+- opnum 的语义表**来自 tshark 实测**，不是 Scapy（Scapy 没有这张表）；
+- IOObjectID / SequenceNumber **单重校验**（P4-14）。
+
+#### Step 3: 验证
+
+- `.venv/bin/python -m pytest -q tests/test_pnio_rpc.py` → 绿；
+- 全套 `.venv/bin/python -m pytest -q -W error` → 全绿；
+- **交叉校验脚本**：本模块造的 RPC 帧 → pcap（UDP 34964）→ `tshark -r -T fields`
+  → 断言 `dcerpc.opnum` / `pn_io.ar_uuid` / `pn_io.session_key` /
+  `pn_io.number_of_iocrs` 等字段正确，且 `_ws.expert` **为空**；
+- **与 Scapy 逐字节对拍**（F4 核实后确认 Scapy 的构造被 tshark 认账才做）：
+  本模块的块编码 vs Scapy 的 `ARBlockReq` / `IOCRBlockReq` 逐字节一致。
+
+#### Step 4: 提交
+
+```
+git add icsgen/protocols/pnio/rpc.py tests/test_pnio_rpc.py
+git commit -m "feat: PROFINET 的 RPC/CM 层字节层 —— DCE/RPC 头与块"
+```
+
+---
+
+### Task 7: 布局与操作目录（30 op / 84 条）
+
+**Files:**
+- Create: `icsgen/protocols/pnio/layouts.py`
+- Create: `icsgen/protocols/pnio/catalog.yaml`
+- Test: `tests/test_pnio_catalog.py`
+
+**Interfaces:**
+- Consumes: Task 1 / 4 / 5 / 6
+- Produces: `LAYOUTS`、`get_layout(name)`；`icsgen/protocols/pnio/catalog.yaml`
+
+**操作清单与覆盖算术**（规格 §4，**逐字照用**）：
+
+24 带参 × 3 + 6 无参 × 2 = **84 条**（门槛 60，余量 24）。
+
+带参的 24 个：`rt3_cyclic_read` / `rt3_cyclic_write` / `rt3_alarm_high` /
+`rt3_alarm_low` / `rt3_alarm_ack` / `rt_fragmentation` / `rt3_frag_follow` /
+`dcp_identify_response` / `dcp_get_request` / `dcp_get_response` /
+`dcp_set_request` / `ptcp_sync` / `ptcp_announce` / `ptcp_delay_req` /
+`ptcp_delay_res` / `cm_connect` / `cm_release` / `cm_read` / `cm_write` /
+`cm_control` / `cm_read_implicit` / `ps_read_fparameter` /
+`ps_write_fparameter` / `ps_write_multiple`
+
+无参的 6 个：`rt1_cyclic` / `rt_class_udp` / `dcp_identify_request` /
+`dcp_identify_all` / `dcp_set_response` / `dcp_hello_request`
+
+**每个操作要声明自己的 `transports`**（Task 3 的新字段）：
+RT/DCP/PTCP → `["l2"]`；`rt_class_udp` → `["udp"]`；RPC/CM 与参数块 → `["udp"]`。
+
+⚠️ **每个 `default` 都必须有协议依据** —— 例如 `rt3_cyclic_read` 的 `slot`
+缺省 1、`subslot` 缺省 1、`length` 缺省按 RT_CLASS_3 的最小循环数据长度；
+`cm_connect` 的 `pdu_size` 缺省 480（PROFINET RT_CLASS_3 的协商 PDU 长度）。
+**不许**出现「编出来的」占位缺省值。
+
+#### Step 1: 写失败测试
+
+```python
+def test_catalog_declares_the_thirty_operations():
+    assert len(catalog.operations) == 30
+
+
+def test_coverage_count_reaches_the_p4_threshold():
+    """24 带参 × 3 + 6 无参 × 2 = 84 —— 门槛 60，余量 24。"""
+    assert catalog.coverage_count() == 84
+    assert catalog.coverage_count() >= 60
+
+
+def test_every_operation_declares_its_own_transports():
+    """不声明传输就会被按全局传输数乘一遍 —— 覆盖条目数失真。"""
+    for name, entry in catalog.operations.items():
+        assert entry.transports, name
+```
+
+#### Step 2: 实现
+
+- **布局**：照 `icsgen/protocols/enip/layouts.py` 的形状（`EnipLayout` dataclass
+  + `LAYOUTS` 字典 + `get_layout`）；
+- **catalog**：照 `icsgen/protocols/enip/catalog.yaml` 的形状
+  （`protocol` / `transports` / `operations[]`，每条含 `name` / `summary` /
+  `layout` / `func_code` / `code_width` / `variants` / `params` / `transports`）；
+- `func_code` 的口径：RT 层放 **frameID**，DCP 层放**服务 ID**，
+  RPC 层放 **opnum**；`code_width` 相应为 2（frameID / opnum 都是 2 字节，
+  DCP 服务 ID 是 1 字节）；
+- **P4 的目录必须支持 per-op transports**（Task 3 已就位）。
+
+#### Step 3: 验证
+
+- `.venv/bin/python -m pytest -q tests/test_pnio_catalog.py` → 绿；
+- 全套 `.venv/bin/python -m pytest -q -W error` → 全绿。
+
+⚠️ **`icsgen catalog --protocol pnio --count` 要到 Task 8 注册表登记后才可用**
+—— 本任务**只**用 pytest 断言 30 与 84。**别去改 `icsgen/protocols/registry.py`**
+（那是 Task 8 的活）。
+
+#### Step 4: 提交
+
+```
+git add icsgen/protocols/pnio/layouts.py icsgen/protocols/pnio/catalog.yaml tests/test_pnio_catalog.py
+git commit -m "feat: PROFINET 的布局与操作目录 —— 30 个操作类型、84 条覆盖条目"
+```
+
+---
+
+### Task 8: 适配器 + inspect + 注册表
+
+**Files:**
+- Create: `icsgen/protocols/pnio/adapter.py`
+- Create: `icsgen/protocols/pnio/inspect.py`
+- Modify: `icsgen/protocols/registry.py`（加 `_pnio_info()` 与登记项）
+- Test: `tests/test_pnio_adapter.py`
+
+**Interfaces:**
+- Consumes: Task 2, 3, 4, 5, 6, 7
+- Produces: `load_pnio_adapter()`；`inspect_frame(layout, payload, ctx, direction)`；
+  `get_adapter("pnio")` 返回它；`icsgen catalog --protocol pnio --count` → 84
+
+#### Step 1: 写失败测试
+
+```python
+def test_a_truncated_frame_reports_a_parse_failure_without_fabricating_fields():
+    """畸形帧的解析结果里**不得有编造的字段**（P2/P3 的口径）。"""
+    view = inspect_frame(LAYOUT, b"\x01\x00\x03\x00", BuildContext(), "request")
+    assert "解析失败" in view.summary
+    assert [f.name for f in view.fields] == []
+```
+
+#### Step 2: 实现
+
+- `build` 按 op 所属层选 **l2** 或 **udp**（catalog 的 per-op transports）；
+- **二层的帧不含 IP/TCP/UDP 封装** —— 封装由 `link.py` 的 L2 分支做；
+- `inspect_frame`：畸形帧返回「解析失败」且 **fields 为空**（P2/P3 的口径）；
+- `registry.py`：照 `_enip_info()` 加 `_pnio_info()`，
+  **`coverage_threshold` 填 60**（与 84 有 24 条余量）。
+
+#### Step 3: 验证
+
+- `.venv/bin/python -m pytest -q tests/test_pnio_adapter.py` → 绿；
+- 全套 `.venv/bin/python -m pytest -q -W error` → 全绿（Modbus/ENIP/S7 逐字节不变）；
+- `.venv/bin/icsgen catalog --protocol pnio --count` → **84**。
+
+#### Step 4: 提交
+
+```
+git add icsgen/protocols/pnio/adapter.py icsgen/protocols/pnio/inspect.py icsgen/protocols/registry.py tests/test_pnio_adapter.py
+git commit -m "feat: PROFINET 的适配器、帧解析与注册表登记"
+```
+
+---
+
+### Task 9: 端到端 —— 变异白名单、数据集、CLI、CI 断言、分层交叉校验
+
+**Files:**
+- Create: `icsgen/protocols/pnio/mutation.yaml`
+- Create: `icsgen/protocols/pnio/mutation.py`（协议专属白名单加载器，照 P3 的 `s7/mutation.py`）
+- Create: `scenarios/pnio_demo.yaml`
+- Create: `tests/test_pnio_end_to_end.py`
+- Modify: `pyproject.toml`（package-data 带上 pnio 的两个 YAML）
+- Modify: `README.md`
+- Modify: `.github/workflows/ci.yml`（加 `icsgen catalog --protocol pnio --count`）
+
+**Interfaces:**
+- Consumes: Task 3, 5, 7, 8
+- Produces: `get_whitelist("pnio")`；`icsgen generate scenarios/pnio_demo.yaml --protocol pnio`
+
+#### Step 1: 写失败测试
+
+**分层交叉校验**（本轮的核心断言）：
+
+```python
+def test_the_generated_frames_are_parsed_by_the_profinet_dissectors(tmp_path):
+    """产出的帧必须能被 tshark 的 PROFINET 解析器解对，且**零 expert 告警**。
+
+    ⚠️ 三个坑（实测踩出来的）：
+      · RT/DCP/PTCP 是二层（EtherType 0x8892），RPC 是 UDP 34964 —— 端口写错
+        则 tshark 静默不解任何东西；
+      · 每个包必须**不同的 src_port** 与**递增的 seq** —— 同 seq 被判重传丢弃；
+      · tshark 靠启发式把 pn_rt 递送给 pn_dcp/pn_io —— FrameID 必须落在正确区间。
+    """
+```
+
+⚠️ **tshark 不在 CI 里怎么办**：CI 的 runner 上**没有** tshark → 这条测试
+必须**在缺 tshark 时 `skip`**，并在报告里登记；CI 里另有一条**不依赖 tshark**
+的等价断言（自己解自己的字节）。
+
+**分层断言的分工**（规格 §5.1）：
+
+| 层 | 断言方式 |
+|---|---|
+| RT | 与 **Scapy** 的 `PNIORealTimeCyclicPDU` **逐字节一致** + tshark 零告警 |
+| DCP | **tshark 字段级**断言（service_id / block_length / block_info / 名称值）+ Scapy 能解（当 dissector）|
+| RPC | 与 **Scapy** 的 `pnio_rpc` 块类逐字节一致 + tshark 零告警 |
+| PTCP / 报警ACK / 分片 | 只有 tshark 零告警 —— **单重校验，如实登记** |
+
+**变异白名单**：
+
+```python
+def test_the_pnio_whitelist_locates_its_fields():
+    """白名单按各层声明字段位置 —— RT 的 frameID 在整帧第 2-3 字节（Ether 头之后）。"""
+```
+
+⚠️ **PROFINET 的白名单必须走协议专属加载器**（裁定 P4-12）：各层的偏移完全不同
+（RT 帧在二层、DCP 有自己的块结构、RPC 在 DCE/NDR 里），内核的四个概念名
+（length/code/address/crc）装不下。照 P3 的 `icsgen/protocols/s7/mutation.py`
+写一个 `icsgen/protocols/pnio/mutation.py`，并在 `registry.py` 的
+`ProtocolInfo.whitelist_loader` 钩子里挂上（P3 已建立该钩子）。
+
+**覆盖条目构建**（规格 §7 指标 5）：遍历 catalog 的 op × 变体，逐个 build +
+build_response，断言不抛异常且帧非空。
+
+#### Step 2: 实现
+
+- `mutation.yaml`：概念按 PROFINET 自己的字段名声明（frame_id / dcp_service /
+  dcp_block / opnum / slot / index / length …），加载器**别名**到内核那四个概念名；
+- **守卫**：基础守卫（「整帧是 PROFINET 帧」：二层 EtherType 0x8892 **或**
+  UDP 34964）**加**各字段自己的形态守卫（FrameID 区间 / 服务 ID / opnum /
+  块类型）。多条全部成立才算成立；
+- `scenarios/pnio_demo.yaml`：4 个操作，各带 normal / boundary / exception 变体；
+  ⚠️ **场景的 transport 必须能同时表达 l2 与 udp** —— 若一个场景文件只能有一种
+  transport，就把 l2 的操作与 udp 的操作**分成两个场景文件**
+  （`pnio_l2_demo.yaml` 与 `pnio_udp_demo.yaml`）；
+- `pyproject.toml`：package-data 加 `"icsgen.protocols.pnio" = ["catalog.yaml", "mutation.yaml"]`；
+- `README.md`：加 PROFINET 的协议列表与示例（照 ENIP / S7 那段的写法）；
+- `.github/workflows/ci.yml`：加一行 `icsgen catalog --protocol pnio --count`。
+
+#### Step 3: 验证
+
+- `.venv/bin/python -m pytest -q tests/test_pnio_end_to_end.py` → 绿；
+- 全套 `.venv/bin/python -m pytest -q -W error` → 全绿；
+- `.venv/bin/icsgen catalog --protocol pnio --count` → **84**；
+- `icsgen generate scenarios/pnio_demo.yaml -o /tmp/ds_pnio --protocol pnio` → 产出数据集；
+- `icsgen mutate /tmp/ds_pnio --output /tmp/ds_pnio_mut --rules all --seed 42` → 产出 mutated 层；
+- **分层交叉校验脚本**：全部 op × 变体 × 请求/应答 → pcap → `tshark -Y "_ws.expert"`
+  → **零条**；并逐层做上表的断言。
+
+#### Step 4: 提交
+
+```
+git add icsgen/protocols/pnio/mutation.yaml icsgen/protocols/pnio/mutation.py scenarios/pnio_demo.yaml tests/test_pnio_end_to_end.py pyproject.toml README.md .github/workflows/ci.yml
+git commit -m "feat: PROFINET 的端到端 —— 变异白名单、演示场景、分层交叉校验与 CI 断言"
+```
+
+---
+
+### Task 10: 自研 IO Device 服务端
+
+**Files:**
+- Create: `icsgen/protocols/pnio/server.py`
+- Modify: `icsgen/cli.py`（`serve --protocol pnio` 起 PROFINET IO Device 模拟端）
+- Test: `tests/test_pnio_server.py`
+
+**Interfaces:**
+- Consumes: Task 4, 5, 6, 8
+- Produces: `icsgen serve --protocol pnio --port <端口>` 起 IO Device 模拟端；
+  `get_adapter("pnio")` 的帧能被我们的服务端读出**同样的值**
+
+#### Step 1: 写失败测试
+
+```python
+def test_the_server_reads_back_the_value_our_encoder_wrote(tmp_path):
+    """自研编码 → 我们的服务端 → 读回同样的值（P4 版的交叉校验）。"""
+```
+
+#### Step 2: 实现
+
+- `server.py`：起一个**自研**的 PROFINET IO Device 侧服务端：
+  - **DCP**：Identify Request → Response（NameOfStation + DeviceID）；
+  - **RPC/CM**：Connect（回 ARUUID / SessionKey / IOCR）→ Read / Write → Release；
+  - **RT**：RT_CLASS_3 循环数据的收发；
+- ⚠️ **服务端没有现成的 Python 实现可复用** —— 这是本任务与 P3（snap7 驱动）
+  最大的不同。服务端报文即生成器产物，**同一套代码双向自证**。
+- ⚠️ **收帧方式按裁定 P4-17 分两种**：
+  - **RPC/CM 走普通 UDP socket**（绑 34964）—— 跨平台、可测，**互通的验收
+    至少覆盖这一层**；
+  - **DCP 与 RT 走二层**（AF_PACKET，需 `CAP_NET_RAW`）—— 无权限时**明确报错**，
+    相关测试 **skip** 并登记（本机是 root，多半能跑；CI 上不是）。
+- `cli.py`：`serve` 收到 `pnio` 时起 PROFINET 服务端；**未实现服务端实现的协议
+  仍要明确报错**（P2 计划缺陷 #27 的口径照搬）。
+
+#### Step 3: 验证
+
+- `.venv/bin/python -m pytest -q tests/test_pnio_server.py` → 绿；
+- 全套 `.venv/bin/python -m pytest -q -W error` → 全绿；
+- **CLI 冒烟**：`icsgen serve --protocol pnio --port <临时端口>` 起得来、能停掉；
+  `icsgen serve --protocol enip` 仍要**明确报错**；
+- **互通证据**：贴出「自研编码的写请求 → 我们的服务端 → 读回同样的字节」的
+  完整十六进制输出。
+
+#### Step 4: 提交
+
+```
+git add icsgen/protocols/pnio/server.py icsgen/cli.py tests/test_pnio_server.py
+git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、连接管理与循环数据"
+```
+
+---
+
+## P4-PROFINET 结项清单
+
+| # | 事项 | 判据 |
+|---|---|---|
+| 1 | 全套测试通过 | `.venv/bin/python -m pytest -q -W error` |
+| 2 | **Modbus / ENIP / S7 产出逐字节不变** | 既有黄金快照 + 三者的 catalog 计数不变 |
+| 3 | 覆盖条目 ≥ 60 | `icsgen catalog --protocol pnio --count` → 84 |
+| 4 | 操作类型数 = 30 | 与规格 §4 的清单一致 |
+| 5 | 每个变体都能构建 | 遍历 op × 变体 |
+| 6 | **RT/RPC 与 Scapy 逐字节一致** | 自写对照脚本 |
+| 7 | **DCP 被 tshark 逐字段解对** | `tshark -T fields` 断言 |
+| 8 | **全层 tshark 零 expert 告警** | 本机实测（CI 上跳过并登记）|
+| 9 | **与自研服务端互通** | 自研编码 → 服务端 → 读回同样的值 |
+| 10 | 畸形帧不编造字段 | inspector 层的字段集断言 |
+| 11 | 变异白名单生效 | 白名单定位 + 逐帧比对 |
+| 12 | Web 零改动 | 整个 Web 树不出现 `pnio` 字样 |
+| 13 | CI 配置存在并跑通 | `.github/workflows/ci.yml` + `catalog --protocol pnio --count` |
+| 14 | **内核只改了三处** | `git diff` 核对 `guid` / `l2` / per-op transports |
+| 15 | 独立复评 | 每个任务一轮：规格符合性 / 实现质量两个判定 |
+
+---
+
+## 留给 P4 后续子项目的尾巴（实施时如实登记，不在本计划处置）
+
+1. **与真实 PROFINET 设备对拍**：本机没有 PROFINET 抓包样本 → 只能做到
+   「与 Scapy 一致」（RT/RPC）+「与 tshark 一致」（DCP）+「与自研服务端互通」
+   三重 —— **第三重（真实设备）做不了**。
+2. **tshark 交叉校验在 CI 上跳过**：CI 的 runner 没有 tshark —— 需要一条
+   **不依赖 tshark** 的等价断言兜底（自己解自己的字节）。
+3. **IOObjectID 与 SequenceNumber 单重校验**（裁定 P4-14）：Scapy 无类、
+   tshark 无字段 → 按规范实现，无法用工具交叉校验。
+4. **DCP Set 的 block_qualifier 语义未逐字节验证**：Scapy 与 tshark 都只有
+   1 字节，语义未确证。
+5. **PTCP / 报警 ACK / 分片只有 tshark 单重校验**：Scapy 无类。
+6. **codec 的 `bytes` 定长字段解码不对称**（规格 §1.6）：本期只加 `guid`，
+   不改 `bytes` 的既有行为。
+7. **内核的变异规则只有四条字段类规则**（length/code/address/crc）——
+   PROFINET 的其余概念（frame_id / dcp_service / opnum / slot / index …）
+   若无对应规则，则是**声明性的**（定位正确、有守卫、有断言，但没有变异规则
+   消费），按 Phase 0 的口径登记不改内核。
+8. **母规格 §4.2 写 Scapy 2.7.0，本机实际是 2.8.0** —— 行号引用以 2.8.0 为准。
