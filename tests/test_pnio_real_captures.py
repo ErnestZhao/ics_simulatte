@@ -11,7 +11,7 @@
 能证明「我们的解析器对未知 PROFINET 输入的解读，与 tshark 一致」。两
 份合起来才是尾巴 #1 的完整闭合。
 
-── DCP 侧覆盖 6 份、44 帧**（本仓解析器能直接吃下真设备字节的样本）：
+── DCP 侧覆盖 6 份**（本仓解析器能直接吃下真设备字节的样本）：
 
   · `profinet/PROFINET-RT-DCP/PROFINET-RT.pcap` —— cloudshark 76038eaa4a3b
     的 DCP Identify 请求（14 帧）；
@@ -21,16 +21,14 @@
   · `emrek/Profinet/pro1.pcap` / `pro5.pcap` / `pro6.pcap` —— Wireshark
     用户样本里的 DCP（含 VLAN 变体）。
 
-── RPC 侧本仓解析器**目前吃不下**（`_RPC_CAPTURES_DEFERRED` + 一条
-`test_real_rpc_captures_reveal_le_drep_parser_gap` 显式登记这个缺口）：
+── RPC 侧覆盖 3 份（P5 Task 1 起已并入主清单）：
   · `profinet/profinet.pcap` / `emrek/Profinet/pro.pcap` / `pro3.pcap`
     的真设备 RPC 帧用 **小端 DREP（`10 00 00 00`）+ RFC 4122 混合端序
-    UUID**；本仓 `rpc.parse_dce_rpc_stub` 与生成器同假设 **大端 DREP**
-    （见 `icsgen/protocols/pnio/rpc.py:53-64` 的模块 docstring），对真
-    字节会抛 `RPC 帧被截断` —— 这条**不**是「偷偷少跑」，而是一次交叉
-    验证真正暴露出来的、需要未来重做 RPC 层字节序才能闭合的解析器缺口。
-    本文件另设一条测试**确证这个缺口存在**（tshark 能解、我们不能），
-    这样后续若有人加了 LE-DREP 支持、这条会失败提示更新文档。
+    UUID**；P5 Task 1 把 `rpc.build_dce_rpc_stub` / `parse_dce_rpc_stub`
+    改成**按 DREP 自动分流端序**（默认仍大端，保 P4 黄金快照不变），现在
+    能吃下这些真字节 —— `test_real_rpc_le_drep_captures_now_parse_and_agree_with_tshark`
+    逐帧比对 opnum / fragment_length 与 tshark 一致；主对拍也会把这些帧
+    的读写块字段（pn_io.seq_number / index / record_data_length …）纳入。
 
 **明确排除**（`_EXCLUDED_REASON`，本文件另设一条测试反向确证它们的确
 不含 PROFINET 载荷，防「偷偷少跑」）：
@@ -71,7 +69,9 @@ _SEP = "\x1f"
 ROOT = Path(__file__).resolve().parents[1]
 DATASETS = ROOT / "datasets" / "pcap-samples"
 
-#: 参与反向自证的真样本清单（本仓解析器能吃下）—— 存在才跑
+#: 参与反向自证的真样本清单（本仓解析器能吃下）—— 存在才跑。
+#: P5 Task 1 起，RPC 真样本（LE-DREP + 混合端序 UUID）已并入主清单：
+#: `rpc.parse_dce_rpc_stub` 现在按 DREP 自动分流端序，能吃下真设备字节。
 _REAL_CAPTURES: list[tuple[str, Path]] = [
     ("PROFINET-RT.pcap", DATASETS / "profinet/PROFINET-RT-DCP/PROFINET-RT.pcap"),
     ("ChangeIPUsingDCP.pcap", DATASETS / "profinet/PROFINET-RT-DCP/ChangeIPUsingDCP.pcap"),
@@ -79,11 +79,7 @@ _REAL_CAPTURES: list[tuple[str, Path]] = [
     ("emrek/pro1.pcap", DATASETS / "emrek/Profinet/pro1.pcap"),
     ("emrek/pro5.pcap", DATASETS / "emrek/Profinet/pro5.pcap"),
     ("emrek/pro6.pcap", DATASETS / "emrek/Profinet/pro6.pcap"),
-]
-
-#: RPC 真样本 —— tshark 能解、我们的 parser 因大端 DREP 假设不能解。
-#: 单独一条测试确证这个缺口存在（将来支持 LE-DREP 后该测试会 fail，提醒重写）。
-_RPC_CAPTURES_DEFERRED: list[tuple[str, Path]] = [
+    # ── P5 Task 1 并入的 RPC 真样本（LE-DREP）──
     ("profinet.pcap", DATASETS / "profinet/profinet.pcap"),
     ("emrek/pro.pcap", DATASETS / "emrek/Profinet/pro.pcap"),
     ("emrek/pro3.pcap", DATASETS / "emrek/Profinet/pro3.pcap"),
@@ -433,60 +429,60 @@ def test_dcp_identify_requests_from_real_devices_are_readable():
     assert xid_hits >= 10, f"DCP Identify 的 xid 交叉验证过少：{xid_hits}（应 ≥ 10）"
 
 
-def test_real_rpc_captures_reveal_le_drep_parser_gap():
-    """登记尾巴 #1 未闭合部分：真设备 RPC 帧上的 LE-DREP 本仓解析器吃不下。
+def test_real_rpc_le_drep_captures_now_parse_and_agree_with_tshark():
+    """P5 Task 1：真设备 RPC 帧（LE-DREP）本仓解析器已能吃下，与 tshark 对拍。
 
-    具体验证三件事：
-      1. tshark 确实在这些帧上解出了 pn_io 侧的读写块字段（opnum / seq_number
-         / record_data_length 至少一项）——确认它们真的是 PROFINET RPC 内容；
-      2. 本仓 `rpc.parse_dce_rpc_stub` 对相同字节**确实抛异常**（“RPC 帧被截断”）
-         ——确认解析器不能处理真字节；
-      3. 真字节的 DREP 与我们的不同（真=`10 00 00 00` 小端 vs 我们=`00 00 00 00`
-         大端）——把根因直接摆到断言里，方便定位。
+    这补上 P4 尾巴 #1a：以前 `parse_dce_rpc_stub` 假设大端，对 LE-DREP 真
 
-    将来若有人把 `rpc.build_dce_rpc_stub` / `parse_dce_rpc_stub` 重写成
-    LE-DREP + RFC 4122 混合端序 UUID，本测试会在第 2 步 fail（不再抛异常），
-    提醒作者把本样本归回 `_REAL_CAPTURES` + 删本测试。
+    字节直接报错；现在按 DREP 自动分流后：
+      1. 本仓 parser 不再抛异常，`drep_mode` 应为 `"little"`；
+      2. `opnum` / `fragment_length` 与 tshark 的 `dcerpc.opnum` /
+         `dcerpc.dg_frag_len` **逐个相等**；
+      3. 真字节的 DREP byte0 确为 `0x10`（小端声明）——把根因摆进断言。
     """
-    caps = [(label, p) for label, p in _RPC_CAPTURES_DEFERRED if p.exists()]
-    if not caps:
+    rpc_caps = [
+        (label, p)
+        for label, p in _available_captures()
+        if p.name in {"profinet.pcap", "pro.pcap", "pro3.pcap"}
+    ]
+    if not rpc_caps:
         pytest.skip("RPC 真样本不在位")
 
-    gap_confirmed = 0
-    for label, pcap in caps:
+    checked = 0
+    for label, pcap in rpc_caps:
         rows = _run_tshark_fields(pcap, _TS_FIELDS)
         packets = rdpcap(str(pcap))
         for idx, pkt in enumerate(packets, start=1):
             payload = _rpc_payload(pkt)
-            if payload is None:
+            if payload is None or len(payload) < 100 or payload[0] != 4:
                 continue
+            # 1) 本仓 parser 现在能吃下 LE-DREP
+            stub = rpc.parse_dce_rpc_stub(payload)
+            assert stub["drep_mode"] == "little", (
+                f"{label} 帧 {idx}：真设备 RPC 应为 LE-DREP，读到 {stub['drep_mode']}"
+            )
+            # 2) 与 tshark 的 dcerpc 头字段逐个对拍
             row = rows.get(idx, {})
-            # 1) tshark 侧确实能解出读写块字段
             tv_opnum = _norm_int(row.get("dcerpc.opnum", ""))
             tv_frag = _norm_int(row.get("dcerpc.dg_frag_len", ""))
-            assert tv_opnum is not None and tv_frag is not None, (
-                f"{label} 帧 {idx}：tshark 本应能解真 RPC 帧的 dcerpc 头，"
-                f"实际行={row!r}"
-            )
-            # 2) 真字节的 DREP 的确为小端
-            assert payload[4] == 0x10, (
-                f"{label} 帧 {idx}：本测试假设真字节 DREP byte0=0x10（小端），"
-                f"实际 0x{payload[4]:02x}"
-            )
-            # 3) 本仓 parser 对相同字节的确报错
-            with pytest.raises(ValueError, match="被截断|不足"):
-                rpc.parse_dce_rpc_stub(payload)
-            gap_confirmed += 1
-    assert gap_confirmed >= 4, (
-        f"至少应确认 4 帧的 LE-DREP 解析缺口，实际 {gap_confirmed}"
-    )
+            if tv_opnum is not None:
+                assert tv_opnum == stub["opnum"], (
+                    f"{label} 帧 {idx}：opnum 不一致 —— tshark={tv_opnum} vs 我们={stub['opnum']}"
+                )
+            if tv_frag is not None:
+                assert tv_frag == stub["fragment_length"], (
+                    f"{label} 帧 {idx}：fragment_length 不一致 —— "
+                    f"tshark={tv_frag} vs 我们={stub['fragment_length']}"
+                )
+            checked += 1
+    assert checked >= 5, f"至少应交叉验证 5 帧 LE-DREP RPC，实际 {checked}"
 
 
 def test_the_excluded_files_really_have_no_profinet_payload():
     """反向确证 `_EXCLUDED_REASON` 里的文件的确不含 PROFINET 载荷。
 
     防「偷偷少跑」—— 将来若有人往这些文件里补了真 PROFINET 字节，本测试
-    会 fail，提醒作者把它归回 `_REAL_CAPTURES` 或 `_RPC_CAPTURES_DEFERRED`。
+    会 fail，提醒作者把它归回 `_REAL_CAPTURES`。
 
     断言方式：tshark 的 `-Y` 过滤器同时试 `pn_rt` / `pn_dcp` / `pn_io` 与
     `dcerpc && udp.port==34964`，命中帧数为 0。

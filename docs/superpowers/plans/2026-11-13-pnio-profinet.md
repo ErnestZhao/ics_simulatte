@@ -1242,15 +1242,18 @@ git commit -m "feat: PROFINET 的 IO Device 服务端 —— 自研的发现、�
      处字段级一致**（阈值为 15 帧 / 40 字段，实际 3× 以上），涵盖
      `pn_rt.frame_id` + `pn_dcp.service_id/service_type/xid/data_length`；
      VLAN 剥壳、ARP 帧跳过、非 PROFINET EtherType 帧跳过 都已有单独断言。
-   - ⚠️ **尾巴 #1 剩余部分 → 新开子项 #1a：RPC 层 LE-DREP 支持缺失**。
+   - ✅ **尾巴 #1a（RPC 层 LE-DREP 支持）已在 P5 Task 1 闭合**（2026-11-13）。
      真设备的 RPC 帧**用 DREP=`10 00 00 00`（小端）+ RFC 4122 混合端序
      UUID**（具体实例：`profinet.pcap` / `emrek/Profinet/pro.pcap` /
-     `pro3.pcap` 共 5 帧）；本仓 `rpc.parse_dce_rpc_stub` 与生成器同假设
-     大端 DREP + 直列 UUID（见 `icsgen/protocols/pnio/rpc.py:53-64`），
-     对真字节会抛 `RPC 帧被截断`。tshark 能解、我们不能 —— 尾巴 #1
-     本项**未闭合**，且新登记为 **尾巴 #1a**，同时
-     `test_real_rpc_captures_reveal_le_drep_parser_gap` 会确证这个
-     缺口存在（将来支持 LE-DREP 后该测试会 fail 提醒重写）。
+     `pro3.pcap` 共 5 帧）；P5 Task 1 把 `rpc.build_dce_rpc_stub` 加
+     `drep="big"|"little"` 参数（默认 `"big"`，P4 黄金快照逐字节不变），
+     `rpc.parse_dce_rpc_stub` 按 `data[4] & 0x10` 自动分流端序 + 混合端序
+     UUID（`_uuid_to_bytes_mixed` / `_uuid_from_bytes_mixed`），现在能吃下
+     这 5 帧真字节。PROFINET 读写块（pn_io.*）**恒为大端**（P5-F1 实测），
+     与 DREP 无关。原 `test_real_rpc_captures_reveal_le_drep_parser_gap`
+     已删除、替换为 `test_real_rpc_le_drep_captures_now_parse_and_agree_with_tshark`；
+     3 份 RPC 样本已并入 `_REAL_CAPTURES` 主对拍（**44→49 帧 / 220→252 字段
+     级一致**）。
    - **这不等于与设备对拍（对 RTC1 字节布局而言）** —— DCP 侧已反证确认
      我们 ⇄ tshark  ⇄ 真字节三方一致；RTC1 循环帧本样本集里未出现，
      依旧靠尾巴 #9 （IOxS 带否）登记。

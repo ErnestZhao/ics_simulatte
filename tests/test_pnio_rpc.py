@@ -227,6 +227,74 @@ def test_the_body_survives_a_build_parse_round_trip():
     assert rpc.parse_dce_rpc_stub(frame)["body"] == body
 
 
+# ---------------------------------------------------------------- DREP 大小端（P5 Task 1）
+
+
+def test_the_uuid_mixed_endian_helper_round_trips():
+    """`_uuid_to_bytes_mixed` / `_uuid_from_bytes_mixed` 互逆，且与真设备字节一致。"""
+    canonical = rpc.UUID_IO_DEVICE_INTERFACE  # dea00001-6c97-11d1-8271-00a02442df7d
+    wire = rpc._uuid_to_bytes_mixed(canonical)
+    # 真设备的 if UUID 线上字节（profinet.pcap 实测）
+    assert wire.hex() == "0100a0de976cd111827100a02442df7d"
+    assert rpc._uuid_from_bytes_mixed(wire) == canonical
+
+
+def test_build_little_endian_drep_sets_drep_byte_and_mixed_uuid():
+    """`drep="little"` → DREP byte0=0x10，UUID 走混合端序。"""
+    frame = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_READ_IMPLICIT, drep="little")
+    assert frame[4] == rpc.DREP_LITTLE == 0x10
+    # object UUID 默认 dea00000-…，混合端序线上 = 00 00 a0 de …
+    assert frame[8:12] == bytes.fromhex("0000a0de")
+    parsed = rpc.parse_dce_rpc_stub(frame)
+    assert parsed["drep_mode"] == "little"
+    # 解回来的仍是规范字符串（不因为 LE 而变形成 0000a0de-…）
+    assert parsed["object_id"] == "dea00000-6c97-11d1-8271-00c04e208814"
+
+
+def test_big_and_little_drep_round_trip_to_equivalent_logical_fields():
+    """同一逻辑字段，大端与小端各生成一次，parse 结果必须等价。
+
+    覆盖 opnum / sequence_number / fragment_length / object_id / interface_id 五项
+    —— 这正是 P5 Task 1 Step 1 要求的等价断言。
+    """
+    body = rpc.build_iocd_read_block(
+        seq_num=10,
+        ar_uuid=bytes(16),
+        api=0,
+        slot=0,
+        subslot=1,
+        index=0xF840,
+        record_data_length=32768,
+    )
+    common = dict(opnum=rpc.OPNUM_READ_IMPLICIT, body=body, sequence_number=7)
+    big = rpc.parse_dce_rpc_stub(rpc.build_dce_rpc_stub(drep="big", **common))
+    lit = rpc.parse_dce_rpc_stub(rpc.build_dce_rpc_stub(drep="little", **common))
+    assert big["drep_mode"] == "big"
+    assert lit["drep_mode"] == "little"
+    for key in (
+        "opnum",
+        "sequence_number",
+        "fragment_length",
+        "object_id",
+        "interface_id",
+    ):
+        assert big[key] == lit[key], f"{key} 两端不等价：big={big[key]!r} lit={lit[key]!r}"
+    # 块序列恒为大端：两方向的 body 逐字节相同
+    assert big["body"] == lit["body"] == body
+
+
+def test_the_default_drep_is_still_big_endian():
+    """默认路径不变 —— 84 变体黄金快照依赖这一条。"""
+    frame = rpc.build_dce_rpc_stub(opnum=rpc.OPNUM_WRITE)
+    assert frame[4] == rpc.DREP_BIG == 0x00
+    assert rpc.parse_dce_rpc_stub(frame)["drep_mode"] == "big"
+
+
+def test_an_invalid_drep_is_rejected():
+    with pytest.raises(ValueError, match="drep"):
+        rpc.build_dce_rpc_stub(opnum=0, drep="middle")
+
+
 # ---------------------------------------------------------------- 块头
 
 

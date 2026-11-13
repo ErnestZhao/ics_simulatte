@@ -50,19 +50,33 @@ value`；RPC 层的块是 `block_type / block_length / block_version / body`。
 
 ## F4 的核实结论（2026-11-13，tshark 4.4.14 实测）
 
-**Scapy 的 `DceRpc4` 头布局与 tshark 一致 —— 但只在 DREP 取大端时成立。**
+**Scapy 的 `DceRpc4` 头布局与 tshark 一致 —— 但**字节序由 DREP 决定，不是一句「全大端」能盖住的**。
 
   · Scapy 的 `DceRpc4` 头是 80 字节，字段顺序与 tshark 解出的
     `Object UUID / Interface / Activity / Server boot time / Interface Ver /
     Sequence num / Opnum / Interface Hint / Activity Hint / Fragment len /
     Fragment num / Auth proto / Serial Low` **逐项对得上**；
-  · ⚠️ **UUID 的线上字节序由 DREP 决定**：Scapy 的 `EField` 会按 DREP 的
-    endianness 在 `UUIDField.FORMAT_BE` 与 `FORMAT_LE` 之间切换。PROFINET 用
-    **大端 DREP（`00 00 00`）**，此时 UUID 走 RFC 4122 字节序
-    （`dea00001-…`），tshark 才会认成 `PNIO (Device Interface)`；
-    换成小端 DREP（UUID 变成 `0100a0de-…`）时 **tshark 不再切到 pn_io**，
-    只剩一个泛泛的 DCE/RPC 帧。→ **PROFINET 的 DREP 恒为大端**，这也解释了
-    「PROFINET 全链路大端」。
+  · ✅ **DCE/RPC 层头字段与 NDR 参数封装的字节序由 DREP 决定**（P5 Task 1
+    实测，覆盖 P4 的错误断言）：
+      - **DREP `00 00 00`**（本仓默认，Wireshark 显示 `Order: Big-endian`）
+        → 头 u16/u32（`opnum` / `fragment_length` / `sequence_number` …）与
+        NDR 五字段全部**大端**，UUID 走 **RFC 4122 纯大端**；
+      - **DREP `10 00 00`**（真设备常见，Wireshark 显示 `Order:
+        Little-endian`）→ 头 u16/u32 与 NDR 五字段全部**小端**，UUID 走
+        **RFC 4122 混合端序**（GUID 布局：前 4B LE + 中 2+2B LE + 后 8B BE）。
+      - ⚠️ Wireshark 用 **DREP 首字节的 bit 4 (`0x10`)** 判端序（与
+        DCE/RPC C701 §14.2.1 规范里的「bit 0 = integer representation」不同），
+        本仓以 tshark 为准。
+  · ✅ **PROFINET 读写块（pn_io.*）**（`block_type / block_length / seq /
+    api / slot / subslot / index / record_data_length`）**恒为大端**，
+    与 DREP 无关 —— P5-F1 实测：真设备 LE-DREP 帧上的块字节按 BE 解读，
+    tshark 的 `pn_io` 子树完全对得上（`BlockType: 0x0009 / Index: 0xf840 /
+    RecordDataLength: 0x00008000`）。这是本仓「三层块一律 `>` pack」能同时
+    吃下 BE-DREP 与 LE-DREP 真样本的原因。
+  · 本仓 `build_dce_rpc_stub` 的 **`drep` 参数**（默认 `"big"`）保留 P4 的
+    默认字节 —— 大端 DREP + BE 头 + RFC 4122 顺序 UUID，与既有 84 变体的
+    黄金快照逐字节相同；`drep="little"` 是 P5 Task 1 新增的**可选**分支，
+    产出真设备常见的 LE-DREP + 混合端序 UUID 帧。
   · ⚠️ **`pfc_flags` 不能是 0**：UDP 34964 上没有静态绑定的 dissector，靠启发式
     认帧；`pfc_flags = 0` 时 WireGuard 的启发式（首字节 4、其后 3 字节为 0）
     会先把 UDP 载荷抢走，帧就变成 `WireGuard Protocol`。本模块取
@@ -216,6 +230,17 @@ UUID_IO_PARAMETER_SERVER_INTERFACE = bytes.fromhex("dea000046c9711d1827100a02442
 #: ⚠️ 不能是 0：UDP 34964 靠启发式认帧，0 会被 WireGuard 的启发式抢走。
 PFC_FLAGS = 0x83
 
+#: DREP 首字节（3 字节 DREP 的最高位，位于帧内 offset 4）。
+#: - `DREP_BIG = 0x00` → tshark 显示 `Order: Big-endian`，头字段与 NDR 走大端、
+#:   UUID 走 RFC 4122 纯大端。本仓默认。
+#: - `DREP_LITTLE = 0x10` → tshark 显示 `Order: Little-endian`，头字段与 NDR
+#:   走小端、UUID 走 GUID 混合端序。真设备常见。
+#: ⚠ Wireshark 用 bit 4 (0x10) 判端序（与 DCE/RPC C701 规范的 bit 0 不同）。
+DREP_BIG = 0x00
+DREP_LITTLE = 0x10
+#: DREP 首字节的端序掩码：置位 → 小端。
+DREP_ENDIAN_MASK = 0x10
+
 #: 块版本 —— PROFINET 的 RPC 块版本是 **1.0**。
 #: ⚠️ 0.0 会让 tshark 报 `Block version 0.0 not implemented yet!`。
 BLOCK_VERSION_1_0 = 0x0100
@@ -335,9 +360,11 @@ def _check_u32(name: str, value: int) -> None:
 
 
 def _uuid_to_bytes(value: bytes | bytearray | str | uuid.UUID, name: str) -> bytes:
-    """UUID → 线上字节序（RFC 4122 大端，16 字节）。
+    """任意形式的 UUID → **规范字节**（RFC 4122 的 16 字节形式，= `uuid.UUID.bytes`）。
 
-    ⚠️ **不是 GUID 混合端序** —— PROFINET 用大端 DREP，UUID 走 RFC 4122 顺序。
+    ⚠️ 返回的是**规范字节**，不是线上字节 —— 线上字节还得看 DREP：
+      · BE-DREP → 直接用规范字节（大端）；
+      · LE-DREP → 再过一道 `_uuid_to_bytes_mixed`（GUID 混合端序）。
     """
     if isinstance(value, uuid.UUID):
         raw = value.bytes
@@ -350,6 +377,31 @@ def _uuid_to_bytes(value: bytes | bytearray | str | uuid.UUID, name: str) -> byt
     if len(raw) != 16:
         raise ValueError(f"{name}长度非法：{len(raw)} 字节（UUID 必须是 16 字节）")
     return raw
+
+
+def _uuid_to_bytes_mixed(canonical: bytes) -> bytes:
+    """规范 UUID 字节 → **小端 DREP 下的线上字节**（RFC 4122 混合端序 / GUID 布局）。
+
+    布局：`time_low(4 LE) | time_mid(2 LE) | time_hi(2 LE) | clock_seq(2 BE)
+    | node(6 BE)`。真设备的 `dea00000-6c97-11d1-…` 在线上就是
+    `00 00 a0 de 97 6c d1 11 82 71 …`。
+    """
+    return (
+        canonical[0:4][::-1]
+        + canonical[4:6][::-1]
+        + canonical[6:8][::-1]
+        + canonical[8:16]
+    )
+
+
+def _uuid_from_bytes_mixed(wire: bytes) -> bytes:
+    """小端 DREP 线上字节 → 规范 UUID 字节（`_uuid_to_bytes_mixed` 的逆）。"""
+    return (
+        wire[0:4][::-1]
+        + wire[4:6][::-1]
+        + wire[6:8][::-1]
+        + wire[8:16]
+    )
 
 
 def _uuid_to_str(raw: bytes) -> str:
@@ -443,10 +495,11 @@ def build_dce_rpc_stub(
     body: bytes = b"",
     record_data: bytes = b"",
     sequence_number: int = 1,
+    drep: str = "big",
 ) -> bytes:
     """PROFINET IO 的 RPC 帧：DCE/RPC v4 connectionless 头 + NDR 参数封装 + 体。
 
-    布局（**全大端**）：
+    布局（头字段与 NDR 的字节序由 `drep` 决定；**块序列恒为大端**）：
 
         [0]  rpc_vers(1)=4 | ptype(1) | pfc_flags(1) | flags2(1) | drep(3)
              | serial_hi(1)
@@ -467,6 +520,14 @@ def build_dce_rpc_stub(
     `object_id` 默认 `UUID_PROFINET_IO`。`interface_id` 的缺省**按方向分流**：
     请求 → `UUID_IO_DEVICE_INTERFACE`（打给设备），响应 →
     `UUID_IO_CONTROLLER_INTERFACE`（打给控制器）。
+
+    `drep`（P5 Task 1 新增）取 `"big"`（默认）或 `"little"`：
+      · `"big"` → DREP `00 00 00`，头 u16/u32 与 NDR 走大端，UUID 走 RFC 4122
+        纯大端 —— **与 P4 的 84 变体黄金快照逐字节相同**；
+      · `"little"` → DREP `10 00 00`（真设备常见），头 u16/u32 与 NDR 走小端，
+        UUID 走 GUID 混合端序。
+    不管 `drep` 取何值，**块序列（`body` / `record_data` 里的 pn_io 块）恒为大端**
+    （P5-F1 实测）。
 
     ⚠️ **P4-14（单重校验）**：IOConnect 的 `IOObjectID` / `SequenceNumber`
     在 Scapy 与 tshark 里都不可见 —— 本层把它们落在 DCE/RPC 头里**真实存在**
@@ -489,6 +550,8 @@ def build_dce_rpc_stub(
         )
     _check_u16("opnum", opnum)
     _check_u32("序列号", sequence_number)
+    if drep not in ("big", "little"):
+        raise ValueError(f"drep 非法：{drep!r}（只接受 'big' 或 'little'）")
 
     obj = UUID_PROFINET_IO if object_id is None else _uuid_to_bytes(object_id, "对象 UUID")
     if interface_id is None:
@@ -500,30 +563,37 @@ def build_dce_rpc_stub(
     else:
         ifid = _uuid_to_bytes(interface_id, "接口 UUID")
 
+    little = drep == "little"
+    # 头字段与 NDR 的端序前缀；块序列不受影响（恒为 '>'）。
+    end = "<" if little else ">"
+    # 线上 UUID：LE-DREP 走混合端序，BE-DREP 直接用规范字节。
+    to_wire = _uuid_to_bytes_mixed if little else (lambda b: b)
+
     blocks = _split_blocks(body)
     count = len(blocks)
     args_len = len(body) + len(record_data)
     if ptype == PTYPE_REQUEST:
-        ndr = struct.pack(">IIIII", args_len, args_len, count, 0, count)
+        ndr = struct.pack(f"{end}IIIII", args_len, args_len, count, 0, count)
     else:
-        ndr = struct.pack(">IIIII", 0, args_len, count, 0, count)
+        ndr = struct.pack(f"{end}IIIII", 0, args_len, count, 0, count)
     stub = ndr + body + record_data
 
     # fragment_length = stub 长度（NDR 封装 + 块序列）—— 见模块 docstring 的口径登记
     fragment_length = len(stub)
     _check_u16("分片长度", fragment_length)
 
+    drep0 = DREP_LITTLE if little else DREP_BIG
     header = (
         struct.pack(">BBBB", 4, ptype, PFC_FLAGS, 0x00)
-        + b"\x00\x00\x00"  # DREP：大端 / ASCII / IEEE
+        + bytes((drep0, 0x00, 0x00))  # DREP：端序(bit4) / ASCII / IEEE
         + b"\x00"  # serial high
-        + obj
-        + ifid
+        + to_wire(obj)
+        + to_wire(ifid)
         + b"\x00" * 16  # activity
-        + struct.pack(">III", 0, 1, sequence_number)
-        + struct.pack(">H", opnum)
-        + struct.pack(">HH", 0xFFFF, 0xFFFF)  # interface / activity hint
-        + struct.pack(">HH", fragment_length, 0)  # fragment length / number
+        + struct.pack(f"{end}III", 0, 1, sequence_number)
+        + struct.pack(f"{end}H", opnum)
+        + struct.pack(f"{end}HH", 0xFFFF, 0xFFFF)  # interface / activity hint
+        + struct.pack(f"{end}HH", fragment_length, 0)  # fragment length / number
         + b"\x00\x00"  # auth proto / serial low
     )
     assert len(header) == RPC_HEADER_LEN  # noqa: S101 —— 结构自检，不是运行时校验
@@ -543,9 +613,16 @@ def parse_dce_rpc_stub(data: bytes) -> dict:
       · NDR：`args_max` / `status` / `args_len` / `max_count` / `offset` /
         `actual_count`（**请求才有 `args_max`、响应才有 `status`**；不属于该
         方向的那个字段缺席，而不是填 0 —— 0 是有意义的取值）；
-      · `body`：块序列的原始字节。
+      · `body`：块序列的原始字节；
+      · `drep_mode`：`"big"` 或 `"little"`（由 `data[4]` 的 bit 4 实测得出）。
 
-    UUID 字段给的是**规范字符串**（`dea00000-6c97-11d1-8271-00c04e208814`）。
+    **自动分流 DREP**（P5 Task 1）：头字段与 NDR 按 DREP 声明的端序解，
+    三个 UUID 字段（`object_id` / `interface_id` / `activity_id`）统一
+    返回**规范字符串**（`dea00000-…`）—— BE-DREP 下线上字节就是规范字节，
+    LE-DREP 下线上字节走混合端序，解时需先过一道 `_uuid_from_bytes_mixed`。
+
+    不管 DREP 取何值，**块序列（`body` / `record_data` 里的 pn_io 块）恒为大端**
+    （P5-F1 实测）—— 所以下面的块遍历循环固定用 `>H`。
     """
     if len(data) < RPC_HEADER_LEN:
         raise ValueError(f"DCE/RPC 头不足 {RPC_HEADER_LEN} 字节：{len(data)}")
@@ -560,13 +637,18 @@ def parse_dce_rpc_stub(data: bytes) -> dict:
         drep2,
         serial_hi,
     ) = struct.unpack(">BBBBBBBB", data[:8])
+    # 头字段与 NDR 的端序由 DREP 首字节的 bit 4 决定（tshark 实测）。
+    little = bool(drep0 & DREP_ENDIAN_MASK)
+    end = "<" if little else ">"
+    from_wire = _uuid_from_bytes_mixed if little else (lambda b: b)
+
     object_id = data[8:24]
     interface_id = data[24:40]
     activity_id = data[40:56]
-    server_boot, interface_version, sequence_number = struct.unpack(">III", data[56:68])
-    opnum = struct.unpack(">H", data[68:70])[0]
-    interface_hint, activity_hint = struct.unpack(">HH", data[70:74])
-    fragment_length, fragment_number = struct.unpack(">HH", data[74:78])
+    server_boot, interface_version, sequence_number = struct.unpack(f"{end}III", data[56:68])
+    opnum = struct.unpack(f"{end}H", data[68:70])[0]
+    interface_hint, activity_hint = struct.unpack(f"{end}HH", data[70:74])
+    fragment_length, fragment_number = struct.unpack(f"{end}HH", data[74:78])
     auth_proto, serial_lo = data[78], data[79]
 
     if len(data) < RPC_HEADER_LEN + _NDR_HEADER_LEN:
@@ -575,7 +657,7 @@ def parse_dce_rpc_stub(data: bytes) -> dict:
             f"{len(data) - RPC_HEADER_LEN}"
         )
     first, args_len, max_count, offset, actual_count = struct.unpack(
-        ">IIIII", data[RPC_HEADER_LEN : RPC_HEADER_LEN + _NDR_HEADER_LEN]
+        f"{end}IIIII", data[RPC_HEADER_LEN : RPC_HEADER_LEN + _NDR_HEADER_LEN]
     )
     body_start = RPC_HEADER_LEN + _NDR_HEADER_LEN
     region = data[body_start : body_start + args_len]
@@ -603,10 +685,11 @@ def parse_dce_rpc_stub(data: bytes) -> dict:
         "pfc_flags": pfc_flags,
         "flags2": flags2,
         "drep": bytes((drep0, drep1, drep2)),
+        "drep_mode": "little" if little else "big",
         "serial": (serial_hi << 8) | serial_lo,
-        "object_id": _uuid_to_str(object_id),
-        "interface_id": _uuid_to_str(interface_id),
-        "activity_id": _uuid_to_str(activity_id),
+        "object_id": _uuid_to_str(from_wire(object_id)),
+        "interface_id": _uuid_to_str(from_wire(interface_id)),
+        "activity_id": _uuid_to_str(from_wire(activity_id)),
         "server_boot": server_boot,
         "interface_version": interface_version,
         "sequence_number": sequence_number,
