@@ -84,6 +84,15 @@ FUNCTION_START_UPLOAD = 0x1D
 RETURN_CODE_SUCCESS = 0xFF
 
 
+def _param_defaults(entry: OperationEntry) -> dict[str, Any]:
+    """catalog 为这个操作类型声明的缺省值。"""
+    return {
+        name: spec["default"]
+        for name, spec in entry.params.items()
+        if isinstance(spec, dict) and "default" in spec
+    }
+
+
 class S7Adapter:
     """S7comm 协议适配器。"""
 
@@ -163,6 +172,14 @@ class S7Adapter:
         entry = self.catalog.get(op)
         layout = get_layout(entry.layout)
         return inspect_frame(layout, payload, ctx, direction)
+
+    def effective_params(self, op: Operation) -> dict[str, Any]:
+        """catalog 缺省值与场景参数合并后的取值（不含变体的顶上界）。
+
+        live 端点要用外部协议栈的 API 表达同一次操作，用的就是这份取值。
+        让它自己再拼一遍缺省值，就会出现「build 用一套、端点用另一套」。
+        """
+        return {**_param_defaults(self.catalog.get(op.op)), **op.params}
 
     # ---- 组装 ----
 
@@ -463,11 +480,7 @@ class S7Adapter:
         （区域码、字节地址、块号、口令、时刻）大多不是布局字段，变体规划
         看不见它们，不在这里顶，边界变体的帧就与正常变体逐字节相同。
         """
-        values: dict[str, Any] = {
-            name: spec["default"]
-            for name, spec in entry.params.items()
-            if isinstance(spec, dict) and "default" in spec
-        }
+        values: dict[str, Any] = _param_defaults(entry)
         values.update(op.params)
         if op.variant is Variant.BOUNDARY:
             for name, spec in entry.params.items():

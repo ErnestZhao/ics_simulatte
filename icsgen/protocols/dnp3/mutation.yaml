@@ -1,0 +1,56 @@
+# DNP3 的变异字段白名单。
+#
+# 变异规则本身与协议无关（`icsgen/mutate/rules.py`），协议相关的是
+# 「哪个字节是哪个字段」—— 这里把它声明成数据。四个概念名与内核一致，
+# 故直接用内核的加载器（不需要像 S7 / PROFINET 那样自带 loader）。
+#
+# ## 载荷相对偏移（注意 DNP3 的多字节整数是**小端**）
+#
+# 变异规则拿到的是 `ProtocolFrame.payload`（不含 Ether / IP / TCP 封装），
+# 一帧 DNP3 的开头是固定的 10 字节链路头::
+#
+#     05 64 | len | ctrl | dst(2) | src(2) | 链路CRC(2) | 块头 | 应用控制 | 功能码 | …
+#     0   1   2     3      4   5     6   7      8   9      10     11        12
+#
+#   · `length`  → 第 2 字节的链路长度字段（整帧定长全靠它，改一个字节
+#     tshark 就不再解应用层）；
+#   · `code`    → 第 12 字节的应用功能码（单块帧的位置；多块帧本仓不产出，
+#     见 `layouts.py` 的分块约束）；
+#   · `address` → 第 4-5 字节的目的链路地址（16 位小端）；
+#   · `crc`     → 第 8-9 字节的链路层 CRC（16 位小端）。
+#
+# 每个字段都带同一条守卫：起始两字节必须是 05 64 —— 否则变异规则会把
+# Modbus / S7 之类的帧也当成 DNP3 来改（DNP3 的 TCP 端口可以被改写，
+# 不能靠端口判身份）。
+protocol: dnp3
+anchors:
+  frame: 0
+fields:
+  # 链路层长度字段（第 2 字节）。下界 1：0 不是合法的 user 长度。
+  length:
+    offset: 2
+    width: 1
+    endian: big
+    min_value: 1
+    guard: {offset: 0, bytes: [0x05, 0x64]}
+  # 应用层功能码（第 12 字节）。下界 1：0 是 Confirm，改不出新语义。
+  code:
+    offset: 12
+    width: 1
+    endian: big
+    min_value: 1
+    guard: {offset: 0, bytes: [0x05, 0x64]}
+  # 目的链路地址（第 4-5 字节，小端）
+  address:
+    offset: 4
+    width: 2
+    endian: little
+    min_value: 0
+    guard: {offset: 0, bytes: [0x05, 0x64]}
+  # 链路层 CRC（第 8-9 字节，小端）
+  crc:
+    offset: 8
+    width: 2
+    endian: little
+    min_value: 0
+    guard: {offset: 0, bytes: [0x05, 0x64]}

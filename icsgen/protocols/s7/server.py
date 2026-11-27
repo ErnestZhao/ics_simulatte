@@ -76,6 +76,7 @@ __all__ = [
     "WIRE_TO_SRV_AREA",
     "exchange",
     "open_iso_session",
+    "recv_response",
     "run_s7_server",
     "srv_area",
     "srv_area_value",
@@ -242,13 +243,19 @@ def open_iso_session(
     called_tsap: bytes = b"\x01\x00",
     dst_ref: int = 0x0001,
     src_ref: int = 0x0002,
+    source_address: tuple[str, int] | None = None,
 ) -> socket.socket:
     """客户端侧的 COTP 握手：连上、发 CR、收 CC，返回已握手的套接字。
 
     ⚠️ 本仓的 `iso.py` 只造 CR/CC/DT，**没有** CC 的解析器 —— 故这里手解
     CC 的头（长度字节 + PDU 类型），确认类型是 0xD0 就算握手成功。
+
+    `source_address` 是给 live 路径用的：抓下来的会话得是 manifest 里那对
+    地址，绑上场景声明的源地址才不必依赖内核自己挑出口地址。
     """
-    sock = socket.create_connection((host, port), timeout=timeout)
+    sock = socket.create_connection(
+        (host, port), timeout=timeout, source_address=source_address
+    )
     sock.settimeout(timeout)
     cr = iso.build_cotp_cr(
         dst_ref=dst_ref,
@@ -266,6 +273,20 @@ def open_iso_session(
     return sock
 
 
+def recv_response(sock: socket.socket) -> bytes:
+    """从已握手的会话上读一帧应答，返回应答的 S7 PDU（**只收不发**）。
+
+    live 路径需要自己掌握发送时机（先把请求字节交给抓包窗口记账），故把
+    收的那一半单独露出来 —— 调 ``exchange`` 再自己 ``sendall`` 会把同一帧
+    发两遍（实测：一条会话里每问一次线上就有两问两答）。
+    """
+    payload = _recv_tpkt(sock)
+    eot, data = iso.parse_cotp_dt(payload)
+    if not eot:
+        raise ValueError("COTP DT 未到末片（EOT 位没置）")
+    return data
+
+
 def exchange(sock: socket.socket, frame: bytes) -> bytes:
     """发一帧（TPKT 整帧）并读回应答，返回应答的 S7 PDU。
 
@@ -273,8 +294,4 @@ def exchange(sock: socket.socket, frame: bytes) -> bytes:
     `ProtocolFrame.payload` 正是这个形状，故这里不再包一层。
     """
     sock.sendall(frame)
-    payload = _recv_tpkt(sock)
-    eot, data = iso.parse_cotp_dt(payload)
-    if not eot:
-        raise ValueError("COTP DT 未到末片（EOT 位没置）")
-    return data
+    return recv_response(sock)

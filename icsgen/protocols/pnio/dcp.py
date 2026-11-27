@@ -118,6 +118,16 @@ DCP_SERVICE_HELLO = 0x06
 #: DCP 服务类型
 DCP_REQUEST = 0x00
 DCP_RESPONSE = 0x01
+#: 「这个服务 / 选项我不支持」的应答。**两套独立实现 —— Scapy
+#: `pnio_dcp.DCP_SERVICE_TYPE` 与 tshark 的 `pn_dcp.service_type` 值表 ——
+#: 里都只有 0x00 / 0x01 / 0x05 三个值，都没有 0x02**（填 0x02 整个数据块都
+#: 不解，只剩 `Undecoded Data, 8 bytes`）。
+#: ⚠️ 带上规范里的 DCP Error 块（option 0xF0 / sub 0x01）时两家都没有解析
+#: 路径，只留 `Warning/Undecoded: Undecoded Data, 4 bytes`；不带块则 Info
+#: 直接命名成 `Get unsupported` 且**零 expert**（实测
+#: `.scratch/probe_dcp_err3.py`）。所以本仓设备侧的不支持应答**只置 0x05、
+#: 不带 Error 块**，错误细节走产物 metadata。
+DCP_RESPONSE_NOT_SUPPORTED = 0x05
 
 #: DCP 的二层 FrameID —— **值只在 `rt.py` 定义一份**，这里只是对外别名。
 #: WHY：FrameID 是 RT 层的概念（同一张 FrameID 名字表），DCP 层再抄一份

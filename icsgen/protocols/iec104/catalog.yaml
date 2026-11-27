@@ -1,0 +1,85 @@
+# IEC 60870-5-104 的操作目录。
+#
+# 每个条目声明操作名、所用布局、**ASDU 类型标识符（typeId）**与可用变体。
+#
+# 层次与 DNP3 类似但更薄：APCI(6 字节) ⊃ ASDU。APCI 由 `framing.py` 负责，
+# typeId 在这里声明、其余 ASDU 字节由 `layouts.py` 拼装，所以这里的
+# `func_code` 就是 typeId（IEC 60870-5-104 没有独立的功能码）。
+#
+# U 帧与 S 帧没有 ASDU，`func_code` 是发出去的那个控制字节（0x07 / 0x13 /
+# 0x43 / 0x01），仅供预览与变异白名单认身份用。
+#
+# ## typeId 的选取按本机 tshark 4.4 的解码表，不按教科书的语义
+#
+# 名字表逐字来自 `tshark -G values`（`iec60870_asdu.typeid`）。两处刻意的取舍：
+#
+#   · 读测量值用 **13**（M_ME_NC_1 短浮点）而不是语义同样成立的 9（归一化）
+#     或 11（标度化）—— 13 的 5 字节体在探针上逐字段解得干净，且与语料里的
+#     浮点测量同形；
+#   · 设定点三种都要（48 归一化 / 49 标度化 / 50 短浮点），因为 tshark 对
+#     48 会再给出归一化后的浮点读数（`Value: -3.05e-05 (-1)`），三种正好覆盖
+#     「整型原值」「整型带符号」「浮点」三条解码路径。
+#
+# ## 变体的分配
+#
+#   · `illegal_fc` 只给三个 U 帧操作：未定义的功能位组合是「格式对、语义错」，
+#     tshark 照解不判畸形（实测）；I 帧的「非法服务码」只能落在 typeId 上，
+#     而改 typeId 会连带改变 ASDU 体的解法，坏出来的帧说不清是「类型非法」
+#     还是「长度不对」，故不作 illegal_fc。
+#   · `boundary` 需要参数可顶，故不给了无参数的 APCI 操作与总查询。
+#   · `exception` 全部给（应答侧统一回 COT 47 + P/N 位 = 0x6F 的负确认）。
+#   · `malformed`（APDU 长度字段撒谎）**不在这里声明**，与 DNP3 / Modbus 同
+#     口径：适配器实现了那一支，场景显式写 `variant: malformed` 时可用，
+#     但不计入覆盖条目数。
+#
+# ## 参数值域
+#
+# 上界一律取该字段在 tshark 位表里的容量，不是日历/语义合法域 ——
+# boundary 变体的意义就是「把这个字段的所有位置 1」：
+#
+#   · `ioa` 16777215（3 字节全 1，`iec60870_asdu.ioa` 是 UINT24）；
+#   · CP56Time2a 的分量取各自的位掩码（`minute` 0x3F=63、`hour`/`day` 0x1F=31、
+#     `month` 0xF=15、`year` 0x7F=127、`millisecond` 整个 UINT16），因此
+#     boundary 那条会是一个**日历上不存在的时刻**，那正是这一档要测的东西；
+#   · `qcc` 63 = RQT 那 6 位全 1（tshark 的 `qcc.rqt` 掩码 0x3F），FRZ 两位
+#     留在 0 —— 冻结语义该由请求本身表达，不是边界；
+#   · 命令的限定符（`sco`/`dco`/`rco`）上界 255，但 tshark 只给 ON/OFF 与
+#     QU 两项命名，**bit7 的 S/E（选择/执行）位它不显示**（实测 0xFF 只有
+#     两行子项）—— 那一位是真设备区分「选择」与「执行」的唯一依据，
+#     工具帮不上忙，只能靠 `layouts.py` 的两个独立操作。
+#
+# 浮点取值（4 字节 IEEE 754 小端）在目录里以十进制数给出（`type: number`），
+# 由适配器换算成字节 —— 内核的字段宽度表没有 float32。
+#
+# 品质字节（QDS / QNS / QOS 与 VSQ 的 SQ 位）**不作为参数暴露**，理由写在
+# `layouts.py` 的模块 docstring 里。
+protocol: iec104
+transports: [tcp]
+operations:
+  # ---- APCI 层（无 ASDU）----
+  - {name: iec104.start_delivery, summary: 启动数据传输 (STARTDT act→con), layout: start_delivery, func_code: 7, variants: [normal, illegal_fc], params: {}}
+  - {name: iec104.stop_delivery, summary: 停止数据传输 (STOPDT act→con), layout: stop_delivery, func_code: 19, variants: [normal, illegal_fc], params: {}}
+  - {name: iec104.test_frame, summary: 测试帧 (TESTFR act→con), layout: test_frame, func_code: 67, variants: [normal, illegal_fc], params: {}}
+  - {name: iec104.sequence_ack, summary: 编号确认 (S 帧，不该有应答), layout: sequence_ack, func_code: 1, variants: [normal], params: {}}
+  # ---- 总查询与读（C_IC/C_CI/C_RD）----
+  - {name: iec104.general_interrogation, summary: 站总查询 (C_IC_NA_1 QOI20), layout: interrogation, func_code: 100, variants: [normal, exception], params: {qoi: {type: integer, minimum: 0, maximum: 255, default: 20}}}
+  - {name: iec104.interrogation_of_group, summary: 分组总查询 (C_IC_NA_1 QOI=组号), layout: group_interrogation, func_code: 100, variants: [normal, boundary, exception], params: {qoi: {type: integer, minimum: 1, maximum: 16, default: 1}}}
+  - {name: iec104.counter_interrogation, summary: 计数量总查询 (C_CI_NA_1 QCC), layout: counter_interrogation, func_code: 101, variants: [normal, boundary, exception], params: {qcc: {type: integer, minimum: 0, maximum: 63, default: 0}}}
+  - {name: iec104.read_binary_input, summary: 读单点信息 (C_RD_NA_1→M_SP_NA_1), layout: read_binary, func_code: 102, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 10010}}}
+  - {name: iec104.read_double_input, summary: 读双点信息 (C_RD_NA_1→M_DP_NA_1), layout: read_double, func_code: 102, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 10100}}}
+  - {name: iec104.read_measurement, summary: 读测量值 (C_RD_NA_1→M_ME_NC_1 短浮点), layout: read_measurement, func_code: 102, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 13000}}}
+  - {name: iec104.read_counter, summary: 读计数量 (C_RD_NA_1→M_IT_NA_1), layout: read_counter, func_code: 102, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 15000}}}
+  # ---- 站管理（进程级，IOA 恒 0）----
+  - {name: iec104.clock_sync, summary: 时钟同步 (C_CS_NA_1 CP56Time2a), layout: clock_sync, func_code: 103, variants: [normal, boundary, exception], params: {millisecond: {type: integer, minimum: 0, maximum: 65535, default: 8}, minute: {type: integer, minimum: 0, maximum: 63, default: 23}, hour: {type: integer, minimum: 0, maximum: 31, default: 19}, day: {type: integer, minimum: 0, maximum: 31, default: 13}, month: {type: integer, minimum: 0, maximum: 15, default: 8}, year: {type: integer, minimum: 0, maximum: 127, default: 109}}}
+  - {name: iec104.reset_process, summary: 进程复位 (C_RP_NA_1 RPI), layout: reset_process, func_code: 105, variants: [normal, boundary, exception], params: {rpi: {type: integer, minimum: 1, maximum: 255, default: 1}}}
+  # ---- 开关命令（C_SC/C_DC/C_RC）----
+  - {name: iec104.single_command_select, summary: 单命令·选择 (C_SC_NA_1 SCO 0x81), layout: single_command_select, func_code: 45, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 4500}, sco: {type: integer, minimum: 0, maximum: 255, default: 129}}}
+  - {name: iec104.single_command_execute, summary: 单命令·执行 (C_SC_NA_1 SCO 0x01), layout: single_command_execute, func_code: 45, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 4500}, sco: {type: integer, minimum: 0, maximum: 255, default: 1}}}
+  - {name: iec104.double_command, summary: 双命令 (C_DC_NA_1 DCO), layout: double_command, func_code: 46, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 4600}, dco: {type: integer, minimum: 0, maximum: 255, default: 6}}}
+  - {name: iec104.regulating_command, summary: 阶梯命令 (C_RC_NA_1 RCO), layout: regulating_command, func_code: 47, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 4700}, rco: {type: integer, minimum: 0, maximum: 255, default: 6}}}
+  # ---- 设定点与参数（C_SE_NA/NB/NC、C_BO、P_ME）----
+  - {name: iec104.setpoint_normalized, summary: 归一化设定点 (C_SE_NA_1), layout: setpoint_normalized, func_code: 48, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 5000}, value: {type: integer, minimum: 0, maximum: 65535, default: 16384}}}
+  - {name: iec104.setpoint_scaled, summary: 标度化设定点 (C_SE_NB_1 带符号), layout: setpoint_scaled, func_code: 49, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 5100}, value: {type: integer, minimum: -32768, maximum: 32767, default: 200}}}
+  - {name: iec104.setpoint_float, summary: 短浮点设定点 (C_SE_NC_1), layout: setpoint_float, func_code: 50, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 5020}, value: {type: number, minimum: -1000, maximum: 1000, default: 123.0}}}
+  - {name: iec104.bitstring_command, summary: 比特串命令 (C_BO_NA_1), layout: bitstring_command, func_code: 51, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 5200}, value: {type: integer, minimum: 0, maximum: 4294967295, default: 3735928559}}}
+  - {name: iec104.parameter_float, summary: 参数测量值·短浮点 (P_ME_NC_1), layout: parameter_float, func_code: 112, variants: [normal, boundary, exception], params: {ioa: {type: integer, minimum: 0, maximum: 16777215, default: 13500}, value: {type: number, minimum: -1000, maximum: 1000, default: 42.5}}}

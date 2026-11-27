@@ -154,6 +154,15 @@ class EnipAdapter:
             metadata["enip_status"] = status
         return ProtocolFrame(payload=frame, metadata=metadata)
 
+    def effective_params(self, op: Operation) -> dict[str, Any]:
+        """catalog 缺省值与场景参数合并后的取值（不含变体的顶上界）。
+
+        live 端点要靠这份取值判断「这次操作有没有可顶成异常应答的参数」，
+        口径与 :meth:`icsgen.protocols.s7.adapter.S7Adapter.effective_params`
+        一致 —— 变体的顶界由端点自己的触发表负责，不是这里。
+        """
+        return {**self._param_defaults(self.catalog.get(op.op)), **op.params}
+
     def inspect(self, op: str, payload: bytes, ctx: BuildContext, direction: str) -> FrameView:
         """解析一帧请求或响应，布局按操作名定位。"""
         entry = self.catalog.get(op)
@@ -164,11 +173,7 @@ class EnipAdapter:
         """解析一次操作：catalog 缺省值 + 场景参数 → 布局与取值方案。"""
         entry: OperationEntry = self.catalog.get(op.op)
         layout = get_layout(entry.layout)
-        defaults = {
-            name: spec["default"]
-            for name, spec in entry.params.items()
-            if isinstance(spec, dict) and "default" in spec
-        }
+        defaults = self._param_defaults(entry)
         maxima = {
             name: int(spec["maximum"])
             for name, spec in entry.params.items()
@@ -213,13 +218,18 @@ class EnipAdapter:
         return epath.build_path(segments)
 
     @staticmethod
-    def _param_values(entry: OperationEntry, op: Operation) -> dict[str, Any]:
-        """catalog 缺省值 + 场景参数；边界变体把路径参数与承载的服务码顶到上界。"""
-        values: dict[str, Any] = {
+    def _param_defaults(entry: OperationEntry) -> dict[str, Any]:
+        """catalog 里声明了缺省值的参数。"""
+        return {
             name: spec["default"]
             for name, spec in entry.params.items()
             if isinstance(spec, dict) and "default" in spec
         }
+
+    @classmethod
+    def _param_values(cls, entry: OperationEntry, op: Operation) -> dict[str, Any]:
+        """catalog 缺省值 + 场景参数；边界变体把路径参数与承载的服务码顶到上界。"""
+        values: dict[str, Any] = cls._param_defaults(entry)
         values.update(op.params)
         if op.variant is Variant.BOUNDARY:
             for name in _BOUNDARY_PARAMS:

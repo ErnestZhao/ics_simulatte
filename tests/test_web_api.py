@@ -148,7 +148,9 @@ def test_api_generation_lifecycle(client):
         ],
     }
     config_id = client.post("/api/configs", json=payload).json()["id"]
-    started = client.post("/api/generations", json={"config_id": config_id})
+    started = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    )
     assert started.status_code == 201
     generation_id = started.json()["generation_id"]
 
@@ -194,8 +196,13 @@ def test_api_generation_twice_returns_conflict(client):
         ],
     }
     config_id = client.post("/api/configs", json=payload).json()["id"]
-    assert client.post("/api/generations", json={"config_id": config_id}).status_code == 201
-    conflict = client.post("/api/generations", json={"config_id": config_id})
+    posted = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    )
+    assert posted.status_code == 201
+    conflict = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    )
     assert conflict.status_code == 409
 
 
@@ -234,9 +241,9 @@ def test_api_download_returns_file(client):
         ],
     }
     config_id = client.post("/api/configs", json=payload).json()["id"]
-    generation_id = client.post("/api/generations", json={"config_id": config_id}).json()[
-        "generation_id"
-    ]
+    generation_id = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    ).json()["generation_id"]
     import time
 
     deadline = time.monotonic() + 20
@@ -278,9 +285,9 @@ def test_api_archive_downloads_zip(client):
         ],
     }
     config_id = client.post("/api/configs", json=payload).json()["id"]
-    generation_id = client.post("/api/generations", json={"config_id": config_id}).json()[
-        "generation_id"
-    ]
+    generation_id = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    ).json()["generation_id"]
     import time
 
     deadline = time.monotonic() + 20
@@ -317,9 +324,9 @@ def test_archive_does_not_follow_symlinks(client, tmp_path):
         ],
     }
     config_id = client.post("/api/configs", json=payload).json()["id"]
-    generation_id = client.post("/api/generations", json={"config_id": config_id}).json()[
-        "generation_id"
-    ]
+    generation_id = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    ).json()["generation_id"]
     import time
 
     deadline = time.monotonic() + 20
@@ -366,3 +373,208 @@ def test_generation_base_rejects_unsafe_ids(tmp_path):
         with pytest.raises(HTTPException) as info:
             _generation_base(store, generation_id)
         assert info.value.status_code == 404
+
+
+def _wait_done(client, generation_id):
+    import time
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        detail = client.get(f"/api/generations/{generation_id}").json()
+        if detail["status"] != "running":
+            return detail
+        time.sleep(0.05)
+    raise AssertionError("生成超时")
+
+
+def _gen_modbus(client, dataset_name=""):
+    payload = {
+        "name": "pcap预览配置",
+        "dataset_name": dataset_name,
+        "protocol": "modbus",
+        "transport": {"kind": "tcp"},
+        "operations": [
+            {
+                "op": "modbus.read_holding_registers",
+                "variant": "normal",
+                "params": {"quantity": 3},
+                "count": 1,
+            }
+        ],
+    }
+    config_id = client.post("/api/configs", json=payload).json()["id"]
+    generation_id = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    ).json()["generation_id"]
+    _wait_done(client, generation_id)
+    return generation_id
+
+
+def test_api_pcap_sessions_and_preview(client):
+    """pcap 会话列举与逐包预览。"""
+    generation_id = _gen_modbus(client)
+    sessions = client.get(f"/api/generations/{generation_id}/pcap").json()
+    assert sessions, "应至少有一段会话 pcap"
+    session = sessions[0]["session"]
+    preview = client.get(
+        f"/api/generations/{generation_id}/pcap/{quote(session, safe='/')}"
+    ).json()
+    assert preview["session"] == session
+    # 一次 TCP 交互：握手 3 + 数据 2 + 挥手 4
+    assert preview["total"] == 9
+    assert preview["packets"][0]["summary"]
+    assert "length" in preview["packets"][0]
+
+
+def test_api_pcap_preview_rejects_traversal(client):
+    """会话路径不能越出生成目录去读别的文件。"""
+    generation_id = _gen_modbus(client)
+    response = client.get(f"/api/generations/{generation_id}/pcap/../../events.jsonl")
+    assert response.status_code == 404
+
+
+def test_api_pcap_sessions_unknown_generation(client):
+    assert client.get("/api/generations/gen_nope/pcap").status_code == 404
+
+
+def test_api_archive_filename_uses_dataset_name(client):
+    """下载归档的文件名反映数据包命名。"""
+    generation_id = _gen_modbus(client, dataset_name="stress-dataset")
+    response = client.get(f"/api/generations/{generation_id}/archive.zip")
+    assert response.status_code == 200
+    disposition = response.headers["content-disposition"]
+    assert "stress-dataset.zip" in disposition
+
+
+def test_api_save_config_rejects_unsafe_dataset_name(client):
+    """数据包命名不能含路径字符，否则不能落进账本。"""
+    payload = {
+        "name": "危险命名",
+        "dataset_name": "../../etc/passwd",
+        "protocol": "modbus",
+        "transport": {"kind": "tcp"},
+        "operations": [
+            {
+                "op": "modbus.read_holding_registers",
+                "variant": "normal",
+                "params": {"quantity": 3},
+                "count": 1,
+            }
+        ],
+    }
+    response = client.post("/api/configs", json=payload)
+    assert response.status_code == 422
+    assert "数据包命名" in response.json()["detail"]
+    assert client.get("/api/configs").json() == []
+
+
+# ================= live 流水线（/api/live 与 mode 透传）=================
+
+from icsgen.generator import DEFAULT_MODE, MODE_LIVE, MODE_SYNTHETIC  # noqa: E402
+from icsgen.live import topology as live_topology  # noqa: E402
+
+
+def _config(client, name="live接口配置", variant="normal"):
+    payload = {
+        "name": name,
+        "protocol": "modbus",
+        "transport": {"kind": "tcp"},
+        "operations": [
+            {
+                "op": "modbus.read_holding_registers",
+                "variant": variant,
+                "params": {"quantity": 3},
+                "count": 1,
+            }
+        ],
+    }
+    return client.post("/api/configs", json=payload).json()["id"]
+
+
+def test_api_live_reports_the_probe(client):
+    response = client.get("/api/live")
+    assert response.status_code == 200
+    status = response.json()
+    assert status["default_mode"] == DEFAULT_MODE
+    assert status["modes"] == [MODE_SYNTHETIC, MODE_LIVE]
+    assert status["backends"] == list(live_topology.CAPTURE_BACKENDS)
+    # available 与 reason 不能各说各话：工作台横幅按 available 定语气
+    assert status["available"] is (status["reason"] is None)
+    assert "modbus" in status["protocols"]
+
+
+def _stub_pipeline(monkeypatch, seen: dict[str, object]) -> None:
+    """把生成流水线换成桩：只记参数，不真去建命名空间。
+
+    默认已经是 live，而这份文件属于不需要权限的离线基线：想考「请求里不写
+    mode 会跟到哪个默认值」就得先把真流水线摘掉，否则整份文件都会去撞 netns。
+    """
+
+    def stub(scenario, adapter, root, name=None, on_progress=None, **options):
+        seen.update(options)
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "manifest.json").write_text(
+            '{"artifacts": [], "sessions": {}}', encoding="utf-8"
+        )
+        return root
+
+    monkeypatch.setattr("icsgen.web.service.build_dataset", stub)
+
+
+def test_api_generation_without_mode_uses_the_default(client, monkeypatch):
+    """不写 mode 的请求跟随库层默认，而那个默认就是 live。"""
+    seen: dict[str, object] = {}
+    _stub_pipeline(monkeypatch, seen)
+    config_id = _config(client, name="默认模式配置")
+    started = client.post("/api/generations", json={"config_id": config_id})
+    assert started.status_code == 201
+    assert started.json()["mode"] == DEFAULT_MODE == MODE_LIVE
+    detail = _wait_done(client, started.json()["generation_id"])
+    assert detail["mode"] == DEFAULT_MODE
+    # 桩收到的正是 live 流水线的参数：tag 用生成 id，并发的拓扑才不互捣
+    assert seen["mode"] == MODE_LIVE
+    assert seen["tag"] == started.json()["generation_id"]
+
+
+def test_api_generation_records_an_explicit_synthetic_mode(client):
+    config_id = _config(client, name="显式构造配置")
+    started = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    )
+    assert started.json()["mode"] == MODE_SYNTHETIC
+    detail = _wait_done(client, started.json()["generation_id"])
+    assert detail["mode"] == MODE_SYNTHETIC
+
+
+def test_api_generation_rejects_an_unknown_mode(client):
+    config_id = _config(client, name="坏模式配置")
+    response = client.post("/api/generations", json={"config_id": config_id, "mode": "telepathy"})
+    assert response.status_code == 422
+    assert "生成模式" in response.json()["detail"]
+    assert client.get("/api/generations").json() == []
+
+
+def test_api_blocked_live_generation_keeps_the_config_free(client, monkeypatch):
+    """前置不满足的 live 请求要 422，且不能把唯一一次生成名额占掉。"""
+    monkeypatch.setattr(live_topology, "unavailable_reason", lambda: "缺少 ip 命令")
+    config_id = _config(client, name="被拦配置")
+    response = client.post("/api/generations", json={"config_id": config_id, "mode": MODE_LIVE})
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert "跑不了 live" in detail
+    assert "缺少 ip 命令" in detail
+    assert client.get("/api/generations").json() == []
+    # 名额还在：同一份配置按构造路径照样能生成
+    started = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    )
+    assert started.status_code == 201
+    assert _wait_done(client, started.json()["generation_id"])["status"] == "succeeded"
+
+
+def test_api_artifact_summaries_carry_provenance(client):
+    """产物摘要要标出字节来源，页面才分得清构造与抓包。"""
+    generation_id = _gen_modbus(client)
+    detail = client.get(f"/api/generations/{generation_id}").json()
+    assert detail["artifacts"]
+    assert {item["provenance"] for item in detail["artifacts"]} == {MODE_SYNTHETIC}

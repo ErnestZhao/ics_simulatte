@@ -1,0 +1,143 @@
+# OPC UA Binary（IEC 62541-6，协议名 opcua）的操作目录。
+#
+# 线上是 TCP 4840 上的**变长自描述**消息：3 字节 ASCII 类型 + 'F' + UInt32
+# 长度，之后按类型分派（HEL/ACK/ERR 传输层、OPN/CLO 非对称安全层、MSG 对称
+# 服务层）。帧的字节全部由 `framing.py` 的构建函数按 kwargs 拼；本目录只声明
+# 「哪些操作、各用哪张标量布局、参数落在什么区间」。
+#
+# ## 只有 tcp
+#
+# OPC UA 的 discovery/mDNS 变体不产本仓；生产上就是 TCP 4840（TLS 之上仍跑
+# 同一套二进制消息）。catalog 的传输因此固定 [tcp]。
+#
+# ## func_code 承载服务 TypeId（ns=0）
+#
+#   · MSG / OPN / CLO 操作的 `func_code` = 该服务的 **数值 TypeId**
+#     （OpenSecureChannelRequest=446、ReadRequest=631 ……），`code_width: 4`
+#     （编码成 4 字节的 ExpandedNodeId 头）；
+#   · 传输层操作（hello / error）没有服务 TypeId，`func_code` 省略。
+#
+# ## 本仓只走 SecurityPolicy#None
+#
+# OPN 消息的非对称安全头是「PolicyUri#None + 空证书 + 空拇指print」，无签名
+# 无加密无 padding。带真实密码学的分块是协议栈的事，与流量生成无关。
+#
+# ## 变体口径
+#
+#   · **boundary** 只顶布局里的标量旋钮（缓冲区尺寸、生命周期、时间戳选择、
+#     节点号 ……）；字符串（endpoint_url / session_name）与浮点（maximum_age /
+#     value / timeout）不是布局字段，边界不碰，保持缺省 —— 见 `layouts.py`
+#     的「不进布局的参数」；
+#   · **exception** 只给「有应答的服务」（get_endpoints / read / write）：
+#     请求照常，**应答的 ServiceResult 换成非 Good 状态码**。OPC UA 没有
+#     「非法功能码」这种独立故障通道，故本仓不声明 illegal_fc；畸形帧（坏
+#     MessageSize）交给变异规则（`mutation.yaml`）。
+protocol: opcua
+transports: [tcp]
+operations:
+  # ---- 传输层 ----
+  - name: opcua.hello
+    summary: "HEL：客户端握手，声明缓冲区与端点 URL；服务端回 ACK"
+    layout: hello
+    code_width: 4
+    variants: [normal, boundary]
+    params: &hello_params
+      version: {type: integer, minimum: 0, maximum: 4294967295, default: 0}
+      receive_buffer: {type: integer, minimum: 0, maximum: 4294967295, default: 65535}
+      send_buffer: {type: integer, minimum: 0, maximum: 4294967295, default: 65535}
+      max_message: {type: integer, minimum: 0, maximum: 4294967295, default: 0}
+      max_chunk: {type: integer, minimum: 0, maximum: 4294967295, default: 0}
+      endpoint_url: {type: string, default: "opc.tcp://localhost:4840"}
+
+  - name: opcua.error
+    summary: "ERR：传输层错误（握手被拒等），带状态码与原因串；无应答"
+    layout: error
+    variants: [normal]
+    params:
+      status_code: {type: integer, minimum: 0, maximum: 4294967295, default: 2147483648}
+      reason: {type: string, default: "Bad_InternalError"}
+
+  # ---- 安全信道 ----
+  - name: opcua.open_secure_channel
+    summary: "OPN 请求：在 SecurityPolicy#None 下开安全信道；服务端回 OPN 应答带信道与令牌"
+    layout: open_secure_channel
+    func_code: 446
+    code_width: 4
+    variants: [normal, boundary]
+    params:
+      client_protocol_version: {type: integer, minimum: 0, maximum: 4294967295, default: 0}
+      request_type: {type: integer, minimum: 0, maximum: 1, default: 0}
+      security_mode: {type: integer, minimum: 0, maximum: 3, default: 1}
+      lifetime: {type: integer, minimum: 0, maximum: 4294967295, default: 3600000}
+
+  - name: opcua.close_secure_channel
+    summary: "CLO 请求：关闭安全信道。客户端主动拆链，服务端不再回帧（直接关 TCP），expect_response 写 false"
+    layout: close_secure_channel
+    func_code: 452
+    code_width: 4
+    variants: [normal]
+    params: {}
+
+  # ---- 发现与会话服务（MSG）----
+  - name: opcua.get_endpoints
+    summary: "MSG GetEndpointsRequest(428)：枚举服务端点；应答 GetEndpointsResponse(431)"
+    layout: get_endpoints
+    func_code: 428
+    code_width: 4
+    variants: [normal, exception]
+    params:
+      endpoint_url: {type: string, default: ""}
+
+  - name: opcua.create_session
+    summary: "MSG CreateSessionRequest(461)：建会话，回一个 AuthenticationToken；应答 CreateSessionResponse(464)"
+    layout: create_session
+    func_code: 461
+    code_width: 4
+    variants: [normal]
+    params:
+      max_response_message_size: {type: integer, minimum: 0, maximum: 4294967295, default: 0}
+      session_name: {type: string, default: "icsgen-session"}
+      requested_session_timeout: {type: number, minimum: 0, maximum: 1000000000, default: 600000.0}
+
+  - name: opcua.activate_session
+    summary: "MSG ActivateSessionRequest(467)：激活会话（匿名，无签名）；应答 ActivateSessionResponse(470)"
+    layout: activate_session
+    func_code: 467
+    code_width: 4
+    variants: [normal]
+    params: {}
+
+  - name: opcua.close_session
+    summary: "MSG CloseSessionRequest(473)：关会话；应答 CloseSessionResponse(476)"
+    layout: close_session
+    func_code: 473
+    code_width: 4
+    variants: [normal]
+    params:
+      delete_subscriptions: {type: integer, minimum: 0, maximum: 1, default: 0}
+
+  # ---- 数据访问服务 ----
+  - name: opcua.read
+    summary: "MSG ReadRequest(631)：读单节点 Value 属性；应答 ReadResponse(634)。exception 变体应答 Bad_NodeIdUnknown"
+    layout: read
+    func_code: 631
+    code_width: 4
+    variants: [normal, boundary, exception]
+    params: &read_params
+      timestamps_to_return: {type: integer, minimum: 0, maximum: 3, default: 0}
+      maximum_age: {type: number, minimum: 0, maximum: 1000000, default: 0.0}
+      node_namespace: {type: integer, minimum: 0, maximum: 65535, default: 0}
+      node_identifier: {type: integer, minimum: 0, maximum: 4294967295, default: 1000}
+      attribute_id: {type: integer, minimum: 0, maximum: 4294967295, default: 13}
+
+  - name: opcua.write
+    summary: "MSG WriteRequest(688)：写单节点 Value 属性（Double）；应答 WriteResponse(691)。exception 变体应答 Bad_WriteNotSupported"
+    layout: write
+    func_code: 688
+    code_width: 4
+    variants: [normal, boundary, exception]
+    params:
+      node_namespace: {type: integer, minimum: 0, maximum: 65535, default: 0}
+      node_identifier: {type: integer, minimum: 0, maximum: 4294967295, default: 1000}
+      attribute_id: {type: integer, minimum: 0, maximum: 4294967295, default: 13}
+      value: {type: number, minimum: -1000000, maximum: 1000000, default: 42.0}

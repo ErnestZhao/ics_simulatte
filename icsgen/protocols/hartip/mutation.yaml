@@ -1,0 +1,53 @@
+# HART-IP（IEC 62764-1）的变异字段白名单。
+#
+# 变异规则本身与协议无关（`icsgen/mutate/rules.py`），协议相关的是
+# 「哪个字节是哪个字段」。四个内核概念在 HART-IP 上的落点：
+#
+# ## 载荷相对偏移（全大端）
+#
+# 变异规则拿到的是 `ProtocolFrame.payload`（不含 Ether / IP / TCP/UDP 封装）。
+# HART-IP 的 TCP 载体**不套包装层**，一个 TCP 段就是一条报文，所以 TCP 与
+# UDP 的偏移完全相同::
+#
+#     version | message_type | message_id | status | transaction_id(2) | msg_length(2) | 体…
+#     0          1              2           3        4-5                 6-7            8..
+#
+#   · `length` → 头的第 6-7 字节。这里声明的是**唯一一个固定偏移**的概念，
+#     因为它是整帧里唯一在透明段之外、位置不随帧形态漂移的字段。
+#     下界 1：msg_length 写 0 意味着「连 8 字节头都装不下」，dissector 会
+#     彻底放弃这一帧；写成 ≥1 才能保持「长度在撒谎、但帧仍可读」这一
+#     纯粹的长度故障（实测：声明值小于实际字节数时 tshark 照旧按声明值
+#     解，多出来的字节不看 —— 真实设备的 Session Initiate 应答就是这么干的）。
+#     守卫有两条，缺一不可 ——
+#       ① 首字节等于 0x01：HART-IP 的实测抓包里版本恒为 1。这一条单独不够，
+#          0x01 太常见，别的协议也可能撞上；
+#       ② 第 2 字节（message_id）在 0..3 内。这条用掩码 0xFC 表达「高六位在
+#          任何取值上都为 0」，比只查版本号更能排掉偶然的字节巧合。
+#   · `crc` → **不是没有**，但偏移不固定：透明段末尾那 1 字节校验和的位置
+#     跟着前导个数、地址类型（1 或 5 字节）、扩展字节数一起漂，写不成
+#     固定偏移 —— 与 `code`（命令号）、`address`（设备地址）一起交给
+#     `mutation.py` 按帧解析。
+#
+# ⚠️ 会话层报文（建会话 / 保活 / 关会话 / Error）根本没有透明段，那三个
+# 概念对它们不适用（locate 返回 None，规则被跳过而不是硬改一个落在
+# host_type 上的假命令号）。前导与扩展字节数这两个旋钮在 catalog 里
+# 保留着，正是为了让这条纪律不是纸面上的：它们把 command / address /
+# checksum 的字节位置推来推去，逼着白名单按帧解析。
+#
+# ⚠️ 下面的 `fields` 里**只声明 length 一个**。`code` / `address` / `crc`
+# 一旦在这里出现（哪怕写成 null），:meth:`MutationWhitelist.locate` 就会
+# 直接按声明返回，把 `mutation.py` 里的按帧解析整条盖掉 —— 「声明成 null」
+# 在这里的含义是「本协议没有这个概念」，而不是「这个概念改成动态定位」。
+protocol: hartip
+anchors:
+  frame: 0
+fields:
+  # msg_length（第 6-7 字节，大端）。值 = 整帧字节数，**含**那 8 字节头。
+  length:
+    offset: 6
+    width: 2
+    endian: big
+    min_value: 1
+    guard:
+      - {offset: 0, bytes: [0x01]}
+      - {offset: 2, bytes: [0x00], mask: [0xfc]}

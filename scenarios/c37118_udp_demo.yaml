@@ -1,0 +1,125 @@
+name: c37118_udp_demo
+description: IEEE C37.118 Synchrophasor 演示场景（UDP 4713），一份 CONFIG-2 领着一串 DATA 帧，含格式位换档、边界与异常语义、HEADER 与 CONFIG-1
+# C37.118 的 UDP 载体是「一包一帧」：帧自己带 FRSIZE 与 CRC，不需要任何
+# 包装层（与 TCP 上的字节完全相同，只是换个端口）。
+#
+# ⚠️ 顺序在这份场景里是**语义**而不只是好看：DATA 帧里没有任何描述自己规模
+# 的字段（三个计数与 CFGDATFW 都只存在于 CONFIG 帧），tshark 拿到一份 CONFIG
+# 就按它去数后面每一帧 DATA 的字节。实测错配的后果是「整帧不深解、而且一条
+# expert 都不报」（见 catalog.yaml 的「形状参数不参与边界」），所以：
+#   · 任何 DATA 都必须排在某份 CONFIG 之后；
+#   · 想换 DATA 的形状（相量个数、格式位），必须先补一份同形状的 CONFIG。
+# 本场景末尾那两帧就是这个规矩的正面示范。
+#
+# ⚠️ 生成的数据集会按变体切成 legit / abnormal 两份 pcap，**CONFIG 只落在
+# legit 那份**：exception 变体的那帧 DATA 单独进 abnormal，前面没有 CONFIG，
+# 于是 tshark 只导原始 `synphasor.data`、一条 expert 都不报（实测）。那不是
+# 帧错了，是分层把上下文切开了 —— FLAGS 的位念法要在 legit 那份的 boundary
+# 帧上看。
+#
+# ⚠️ 本协议全部操作都是单向流：帧里没有事务号，`build_response` 恒返回 None，
+# 于是每条操作都写 `expect_response: false`。UDP 上更没有命令帧（七条命令在
+# catalog 里是 `transports: [tcp]`，实际部署里命令走 TCP 4712）。
+transport:
+  kind: udp
+  src_ip: 10.0.0.5
+  dst_ip: 10.0.0.9
+  dport: 4713
+operations:
+  # ---- 配置先行：3 相量 / 1 模拟量 / 1 数字状态字，直角坐标 32 位浮点相量 ----
+  # 时标与格式位都取 catalog 缺省，即 tshark 会念成「TIMEBASE=1000000 →
+  # fracsec 500000 = 500 毫秒、fnom=50 Hz、每秒 50 帧」的那一档
+  - op: c37118.config_frame_2
+    variant: normal
+    expect_response: false
+
+  # ---- 数据流：SOC 不变、fracsec 每帧 +20000（= 20 ms，50 Hz 的一拍）----
+  # 真 PMU 就是这么连续推数据的：同一秒内 50 帧，分数秒递增
+  - op: c37118.data_frame
+    variant: normal
+    expect_response: false
+  - op: c37118.data_frame
+    params: {fracsec: 520000}
+    variant: normal
+    expect_response: false
+  # 这一帧带着可读的测量值：相量 10+j5、模拟量 1000（因子 1.22e-3 → 1.22 V）、
+  # 频率偏差 10 mHz、数字状态字全 1
+  - op: c37118.data_frame
+    params: {fracsec: 540000}
+    variant: normal
+    expect_response: false
+
+  # ---- 边界：内容值顶格（相量 32767.0、频率偏差 32767、TIMEQAL 0xFF…）----
+  # ⚠️ 形状不跟着顶（`layouts.SHAPE_PARAMS`），否则这份 DATA 就与上面的
+  # CONFIG 对不上，tshark 直接不深解；FLAGS 的九位会被一起顶格，于是这一帧
+  # 同时念出 `Data Error flag set` 与 `PMU not sync flag set` 两条 **Note** 级
+  # 提示 —— 那是语义提示而不是帧结构错误，缺省形状的正常帧没有这两条
+  - op: c37118.data_frame
+    params: {fracsec: 560000}
+    variant: boundary
+    expect_response: false
+
+  # ---- 异常：FLAGS 的 status=3（PMU error, do not use values）+ sync 置位 ----
+  # 只压这两位、其余位保持正常，这样异常通道与边界通道在数据集里可分辨
+  # ⚠️ 这一帧会被分到 abnormal 那份 pcap（那里没有 CONFIG），所以它自已是
+  # 不被深解的；status=3 / sync 的语义只存在于字节里（见文件头那段）
+  - op: c37118.data_frame
+    params: {fracsec: 580000}
+    variant: exception
+    expect_response: false
+
+  # ---- 配置变更：cfgchange=1 的 DATA，紧跟着新的 CONFIG-2（cfgcnt=2）----
+  # 规范里 DATA 的 Configuration Changed 位表示「过去一分钟内改过配置」，
+  # 所以这一对的顺序是「先带标记的数据、再新配置」，与真实设备一致
+  - op: c37118.data_frame
+    params: {fracsec: 600000, cfgchange: 1}
+    variant: normal
+    expect_response: false
+  # CONFIG-2 的第二份：cfgcnt=2（配置代号）+ 60 Hz 电网（fnom=0）+ 站名换掉
+  # ⚠️ 形状保持 3/1/1 不变，否则后面那些 DATA 帧会按新形状解不出来
+  - op: c37118.config_frame_2
+    params: {cfgcnt: 2, fnom: 0, fom: 60, station_name: "Qoder PMU B", fracsec: 200000}
+    variant: normal
+    expect_response: false
+
+  # ---- HEADER 帧：体只有 STATWS / FRAMESIZE / CMDWORD 三个 16 位字 ----
+  # ⚠️ tshark 不深解 HEADER 的这三个字（只导 `synphasor.data` 原始字节），
+  # 所以这里给的值是按 C37.118 的字段表填的：CMDWORD=4 表示这份 HEADER 对应
+  # get config frame 1（本场景里就有 CONFIG-1），FRAMESIZE=1 是该 HEADER 的
+  # 数据速率档
+  - op: c37118.header_frame
+    params: {command: 4, frame_size: 1, status: 0}
+    variant: normal
+    expect_response: false
+
+  # ---- CONFIG-1：老版（2005）配置帧，与 CONFIG-2 的差别只有 DEV 名与派生名块 ----
+  # tshark 对它的深解字段与 CONFIG-2 几乎一致（少一个 fracsec_ms），
+  # 本仓照旧产一份完整的，边界变体则把 TIMEBASE / 因子 / FOM 全顶格
+  - op: c37118.config_frame_1
+    variant: normal
+    expect_response: false
+  - op: c37118.config_frame_1
+    variant: boundary
+    expect_response: false
+
+  # ---- 换形状：先 CONFIG-2 声明 1 相量 / 1 模拟量 / 1 数字，且格式位全 0 ----
+  # cfgdatfw=0 是「四个量全是 16 位整数、直角坐标」那一档，DATA 的体因此从
+  # 34 字节缩到 14 字节（帧长 30）。实测这一对 tshark 零 expert，
+  # 相量念成整数、频率偏差也念成整数
+  - op: c37118.config_frame_2
+    params:
+      {
+        cfgdatfw: 0,
+        num_phasors: 1,
+        num_analog: 1,
+        num_digital: 1,
+        timebase: 100000,
+        fracsec: 0,
+      }
+    variant: normal
+    expect_response: false
+  - op: c37118.data_frame
+    params:
+      {cfgdatfw: 0, num_phasors: 1, num_analog: 1, num_digital: 1, fracsec: 0, frequency_deviation: -25, analog_value: -20000, digital_word: 3}
+    variant: normal
+    expect_response: false

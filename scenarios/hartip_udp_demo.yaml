@@ -1,0 +1,157 @@
+name: hartip_udp_demo
+description: HART-IP 演示场景（UDP 5094），覆盖建会话、十条通用读命令、突发发布、保活与关会话，含边界与异常语义
+# HART-IP 把一条 HART 命令帧原样塞进 IP 报文：头(8) ⊃ 体 ⊃ 透明段。
+# UDP 载体是「一包一报文」，TCP 载体也只是换个端口、一字节都不多套（见
+# hartip_tcp_demo.yaml）—— 两者的载荷完全同构，这是 HART-IP 与 FINS 最大的
+# 结构差别。
+# 一次真会话的顺序是：建会话 → 若干 Pass Through → 保活 → 关会话，全用同一个
+# transaction_id 配对（实测抓包：请求与应答同号）。
+# 异常变体在透明段上只是应答的 response_code 换成非零值，在会话层则是整条
+# 应答降级成 Error 报文（HART-IP 没有「带错误码的保活应答」这种形态）。
+transport:
+  kind: udp
+  src_ip: 10.0.0.5
+  dst_ip: 10.0.0.9
+  dport: 5094
+operations:
+  # ---- 会话建立 ----
+  # 主站类型 1 = Primary Host、不活动超时 30000 ms（都来自 catalog 缺省，即真帧的
+  # 请求侧）；应答的 60000 ms 是网关自己的配置（布局应答侧缺省），
+  # 真帧就是这一对：请求 30000、应答 60000
+  - op: hartip.session_initiate
+    variant: normal
+
+  # ---- 通用读命令（请求空体，参数全在应答侧）----
+  # 命令 0 读设备类型：应答 24 字节，含设备类型、四个版本号、配置改变计数、
+  # 厂商 ID 与设备档案
+  - op: hartip.read_device_type
+    variant: normal
+  # 命令 1 读主变量：单位码 3 = % + 4 字节浮点 50.0（按 IEEE-754 位模式建模）
+  - op: hartip.read_primary_variable
+    params: {pv_units: 3, pv: 1112014848}
+    variant: normal
+  # 命令 2 读环路电流与百分比量程：4.0 mA 与 50.0 %
+  - op: hartip.read_loop_current
+    variant: normal
+  # 命令 3 读四个动态变量：主/副/第三/第四变量，应答 26 字节
+  - op: hartip.read_dynamic_variables
+    variant: normal
+  # 命令 8 读四个变量的分类码
+  - op: hartip.read_classifications
+    variant: normal
+  # 命令 9 读连续变量采集参数：应答是 4 个 8 字节槽位 + 4 字节时间戳
+  - op: hartip.read_device_variable_statistics
+    variant: normal
+  # 命令 12 读设备信息文本：24 字节 ASCII，空格填充
+  - op: hartip.read_message
+    variant: normal
+  # 命令 13 读 Tag / 描述符 / 日期：8 + 10 + 3 字节
+  - op: hartip.read_dynamic_device_variables
+    variant: normal
+  # 命令 16 读最终组件号：3 字节
+  - op: hartip.read_final_assembly_number
+    variant: normal
+  # 命令 20 读长 Tag：应答 34 字节（本仓给 32 字节的 tag + 状态两字节）
+  - op: hartip.read_long_device_tag
+    variant: normal
+
+  # ---- 配置与量程 ----
+  # 命令 14 读换能器序列号与量程上下限
+  - op: hartip.read_transducer_calibration
+    variant: normal
+  # 命令 15 读量程下限、阻尼与写保护
+  - op: hartip.read_lower_device_variables
+    variant: normal
+  # 命令 38 读配置改变计数：真帧回 2，改一次组态加一
+  - op: hartip.read_configuration_change_counter
+    variant: normal
+  # 命令 48 读设备状态：SP/O 模式、四个标准化状态字节、IO 卡与通道号
+  - op: hartip.read_device_status
+    variant: normal
+
+  # ---- 突发发布：设备单向广播，真机不给应答 ----
+  # 同一条命令 3，但 message_type 是 Publish、帧类型是 BACK、地址是 1 字节
+  # 轮询地址 —— 透明段那三个旋钮在这里第一次同时换边
+  - op: hartip.burst_publish
+    variant: normal
+    # 设备单向广播，没有请求可应答 —— 适配器的 build_response 本来就返回
+    # None，这里显式关掉只是把「一问一答」的契约写清楚
+    expect_response: false
+
+  # ---- 保活与关会话：体必须为空 ----
+  - op: hartip.keep_alive
+    variant: normal
+  - op: hartip.session_close
+    variant: normal
+
+  # ---- 边界 ----
+  # 边界：主站类型顶到 1、不活动超时顶到 600000 ms（10 分钟）
+  - op: hartip.session_initiate
+    variant: boundary
+  # 边界：设备类型、厂商 ID、设备档案同时顶满；请求侧带 5 个前导
+  - op: hartip.read_device_type
+    params: {preambles: 5}
+    variant: boundary
+  # 边界：单位码顶到 255，浮点位模式顶到 255.0（0x437F0000）
+  # ⚠️ 上界不是 0xFFFFFFFF —— 全 F 会被 tshark 念成 NaN，那是坏传感器不是边界值
+  - op: hartip.read_primary_variable
+    variant: boundary
+  - op: hartip.read_loop_current
+    variant: boundary
+  - op: hartip.read_dynamic_variables
+    variant: boundary
+  # 边界：唯一地址顶到 2^40−1，同时用 2 个扩展字节把命令号往后推两位
+  - op: hartip.read_classifications
+    params: {address: 1099511627775, expansion_count: 2}
+    variant: boundary
+  - op: hartip.read_dynamic_device_variables
+    variant: boundary
+  - op: hartip.read_device_variable_statistics
+    variant: boundary
+  - op: hartip.read_transducer_calibration
+    variant: boundary
+  - op: hartip.read_lower_device_variables
+    variant: boundary
+  # 边界：配置改变计数顶到 65535（改一次组态加一，溢出是真实故障）
+  - op: hartip.read_configuration_change_counter
+    variant: boundary
+  - op: hartip.read_device_status
+    variant: boundary
+  # 边界：轮询地址顶到 31（tshark 只念地址字节的低 5 位）
+  - op: hartip.burst_publish
+    variant: boundary
+
+  # ---- 异常 ----
+  # 异常：建会话被拒 → **应答降级成 Error 报文**（message_type 3，
+  # message_id 回指 0，体是 1 字节错误码 1 = Primary session unavailable）
+  - op: hartip.session_initiate
+    variant: exception
+  # 异常：会话已经关了还在保活 → Error 报文带 error_code 0（Session closed）
+  - op: hartip.keep_alive
+    variant: exception
+  # 异常：关会话失败 → Error 报文带 error_code 2（Service unavailable）
+  - op: hartip.session_close
+    variant: exception
+  # 异常：设备忙（响应码 1）。注意命令数据的形状与正常变体**完全一致**，
+  # tshark 照样把 22 字节数据逐个字段念出来
+  - op: hartip.read_device_type
+    variant: exception
+  # 异常：数值已过期（响应码 10 = Stale values）
+  - op: hartip.read_primary_variable
+    variant: exception
+  - op: hartip.read_loop_current
+    variant: exception
+  # 异常：选中的变量非法（响应码 2）
+  - op: hartip.read_dynamic_variables
+    variant: exception
+  - op: hartip.read_classifications
+    variant: exception
+  - op: hartip.read_device_variable_statistics
+    variant: exception
+  # 异常：查不到这条信息文本（响应码 16 = No such block/record）
+  - op: hartip.read_message
+    variant: exception
+  - op: hartip.read_long_device_tag
+    variant: exception
+  - op: hartip.read_device_status
+    variant: exception

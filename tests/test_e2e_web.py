@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from fastapi.testclient import TestClient
 
-from icsgen.generator import build_dataset
+from icsgen.generator import MODE_SYNTHETIC, build_dataset
 from icsgen.protocols.modbus.adapter import load_modbus_adapter
 from icsgen.spec.model import Operation, Scenario, Variant
 from icsgen.web.app import create_app
@@ -50,9 +50,9 @@ def test_web_output_matches_cli_output_byte_for_byte(tmp_path):
     }
     client = TestClient(create_app(tmp_path / "web"))
     config_id = client.post("/api/configs", json=payload).json()["id"]
-    generation_id = client.post("/api/generations", json={"config_id": config_id}).json()[
-        "generation_id"
-    ]
+    generation_id = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    ).json()["generation_id"]
     _wait(client, generation_id)
 
     scenario = Scenario(
@@ -69,7 +69,7 @@ def test_web_output_matches_cli_output_byte_for_byte(tmp_path):
         ),
     )
     cli_root = build_dataset(
-        scenario, load_modbus_adapter(), tmp_path / "cli", name="一致性"
+        scenario, load_modbus_adapter(), tmp_path / "cli", name="一致性", mode=MODE_SYNTHETIC
     )
     web_root = tmp_path / "web" / "generations" / generation_id
 
@@ -121,9 +121,9 @@ def test_config_and_generation_records_are_immutable(tmp_path):
         ],
     }
     config_id = client.post("/api/configs", json=payload).json()["id"]
-    generation_id = client.post("/api/generations", json={"config_id": config_id}).json()[
-        "generation_id"
-    ]
+    generation_id = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    ).json()["generation_id"]
     _wait(client, generation_id)
 
     for method in ("delete", "put", "patch"):
@@ -149,11 +149,15 @@ def test_generation_cannot_run_twice(tmp_path):
         ],
     }
     config_id = client.post("/api/configs", json=payload).json()["id"]
-    first = client.post("/api/generations", json={"config_id": config_id})
+    first = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    )
     assert first.status_code == 201
     _wait(client, first.json()["generation_id"])
 
-    second = client.post("/api/generations", json={"config_id": config_id})
+    second = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    )
     assert second.status_code == 409
 
 
@@ -174,9 +178,9 @@ def test_generation_outputs_are_downloadable(tmp_path):
         ],
     }
     config_id = client.post("/api/configs", json=payload).json()["id"]
-    generation_id = client.post("/api/generations", json={"config_id": config_id}).json()[
-        "generation_id"
-    ]
+    generation_id = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    ).json()["generation_id"]
     detail = _wait(client, generation_id)
     artifact = detail["artifacts"][0]
 
@@ -223,9 +227,9 @@ def test_generation_artifact_count_matches_sum_of_counts(tmp_path):
         ],
     }
     config_id = client.post("/api/configs", json=payload).json()["id"]
-    generation_id = client.post("/api/generations", json={"config_id": config_id}).json()[
-        "generation_id"
-    ]
+    generation_id = client.post(
+        "/api/generations", json={"config_id": config_id, "mode": MODE_SYNTHETIC}
+    ).json()["generation_id"]
     detail = _wait(client, generation_id)
     assert detail["status"] == "succeeded"
     assert len(detail["artifacts"]) == 5

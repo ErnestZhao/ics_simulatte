@@ -21,7 +21,7 @@ from scapy.all import IP, TCP, Raw, wrpcap
 from typer.testing import CliRunner
 
 from icsgen.cli import app
-from icsgen.generator import build_dataset
+from icsgen.generator import MODE_SYNTHETIC, build_dataset
 from icsgen.mutate.engine import mutate_frames
 from icsgen.protocols.base import BuildContext
 from icsgen.protocols.registry import get_catalog, get_protocol, get_whitelist
@@ -437,7 +437,7 @@ def test_the_demo_scenario_loads(catalog):
 def test_the_dataset_manifest_lists_the_s7_protocol(tmp_path, catalog):
     scenario = load_scenario(SCENARIO_PATH, catalog)
     root = tmp_path / "ds"
-    build_dataset(scenario, load_s7_adapter(), root, name=scenario.name)
+    build_dataset(scenario, load_s7_adapter(), root, name=scenario.name, mode=MODE_SYNTHETIC)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["protocols"] == ["s7"]
     assert manifest["counts"]["legit"] >= 4
@@ -452,7 +452,17 @@ def test_cli_generates_and_mutates_an_s7_dataset(tmp_path):
     runner = CliRunner()
     out = tmp_path / "ds"
     result = runner.invoke(
-        app, ["generate", str(SCENARIO_PATH), "-o", str(out), "--protocol", "s7"]
+        app,
+        [
+            "generate",
+            str(SCENARIO_PATH),
+            "-o",
+            str(out),
+            "--protocol",
+            "s7",
+            "--mode",
+            MODE_SYNTHETIC,
+        ],
     )
     assert result.exit_code == 0, result.output
     assert (out / "manifest.json").exists()

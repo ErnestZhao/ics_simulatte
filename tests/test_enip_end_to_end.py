@@ -12,7 +12,7 @@ from scapy.contrib.enipTCP import ENIPTCP
 from typer.testing import CliRunner
 
 from icsgen.cli import app
-from icsgen.generator import build_dataset
+from icsgen.generator import MODE_SYNTHETIC, build_dataset
 from icsgen.mutate.engine import mutate_frames
 from icsgen.protocols.enip import framing
 from icsgen.protocols.enip.adapter import load_enip_adapter
@@ -68,7 +68,7 @@ def dataset(tmp_path_factory, scenario):
     """生成一次数据集，供多条用例共用。"""
     root = tmp_path_factory.mktemp("enip")
     adapter = load_enip_adapter()
-    return build_dataset(scenario, adapter, root / "ds", name=scenario.name)
+    return build_dataset(scenario, adapter, root / "ds", name=scenario.name, mode=MODE_SYNTHETIC)
 
 
 def _artifact_frame(root: Path, manifest: dict, op: str) -> bytes:
@@ -224,7 +224,17 @@ def test_cli_generates_and_mutates_an_enip_dataset(tmp_path):
     runner = CliRunner()
     out = tmp_path / "ds"
     result = runner.invoke(
-        app, ["generate", str(SCENARIO_PATH), "-o", str(out), "--protocol", "enip"]
+        app,
+        [
+            "generate",
+            str(SCENARIO_PATH),
+            "-o",
+            str(out),
+            "--protocol",
+            "enip",
+            "--mode",
+            MODE_SYNTHETIC,
+        ],
     )
     assert result.exit_code == 0, result.output
     assert (out / "manifest.json").exists()

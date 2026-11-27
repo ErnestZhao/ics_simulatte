@@ -215,6 +215,67 @@ OPNUM_READ_IMPLICIT = 5
 PTYPE_REQUEST = 0
 PTYPE_RESPONSE = 2
 
+#: NDR 响应的 `status` 四字节取值（tshark 把这一个 u32 拆成四个字段看，
+#: 数值表随协议文档发布，`-G values` 可直接查）：
+#: - `pn_io.error_code`（最高字节）：0x00 = OK、0x81 = PNIO、0xcf = RTA error；
+#: - `pn_io.error_decode`：0x80 = PNIORW、0x81 = PNIO；
+#: - `pn_io.error_code1`：0xb0-0xb8 = access 族、Connect 的 Faulty ARBlockReq
+#:   = 1、Release 的 Faulty ReleaseBlock = 0x28、Control 的
+#:   Faulty ControlBlockConnect = 0x14；
+#: - `pn_io.error_code2`：按服务而变的细节号（Connect 块表里 4 =
+#:   Error in Parameter ARType）。
+#:
+#: ⚠️ **四字节次序是探针实测出来的，不是推的**（`.scratch/probe_rpc_err2.py`）：
+#: 只有按 `error_code | error_decode | error_code1 | error_code2` 大端拼成一个
+#: u32，tshark 才会把错误完整命名成 `Error: "PNIO", "PNIORW",
+#: "access: invalid index"`；摆错位置（例如 0x8001B000）就只剩三个未命名的
+#: `(0x80) (0x1) (0xb0)`。另外 0xcf（RTA error）会让 tshark 出 Expert Info，
+#: 本仓不用它。
+STATUS_OK = 0x00000000
+
+
+def ndr_status(error_code: int, error_decode: int, code1: int, code2: int) -> int:
+    """按 tshark 的四字段次序拼 NDR status —— 上面的注释就是拼法本身。
+
+    单独放一个函数是因为这四字节的次序极易写反，写反不报错、只是 tshark
+    解不出名字；调用处用它能把「哪个字节是哪一维」写在参数名上。
+    """
+    value = 0
+    for part in (error_code, error_decode, code1, code2):
+        if not 0 <= int(part) <= 0xFF:
+            raise ValueError(f"NDR status 的每一字节都要在 0-255，收到 {part}")
+        value = (value << 8) | int(part)
+    return value
+
+
+#: `PNIORW` 访问类错误：记录索引、槽位、状态冲突、拒绝访问
+STATUS_ACCESS_INVALID_INDEX = ndr_status(0x81, 0x80, 0xB0, 0x00)
+STATUS_ACCESS_INVALID_SLOT = ndr_status(0x81, 0x80, 0xB2, 0x00)
+STATUS_ACCESS_STATE_CONFLICT = ndr_status(0x81, 0x80, 0xB5, 0x00)
+STATUS_ACCESS_DENIED = ndr_status(0x81, 0x80, 0xB6, 0x00)
+#: `PNIO` 服务类错误：按出错的那个块来报（同一张 error_code2 表按服务分族）
+STATUS_CONNECT_FAULTY_AR = ndr_status(0x81, 0x81, 0x01, 0x04)
+STATUS_RELEASE_FAULTY_AR = ndr_status(0x81, 0x81, 0x28, 0x00)
+STATUS_CONTROL_FAULTY_BLOCK = ndr_status(0x81, 0x81, 0x14, 0x00)
+#: 未知 opnum：规范上没有专门的「接口/操作不存在」组合，用 Read 族的
+#: `access: invalid index` 表达「这条记录/这个操作我这儿不存在」
+STATUS_SERVICE_UNSUPPORTED = STATUS_ACCESS_INVALID_INDEX
+
+#: 上面那几个组合在 tshark `pn_io.Info` 里的原文（实测
+#: `.scratch/probe_rpc_err2.py`，零 expert 的那几条）。只用来把产物里的
+#: 数字翻成人能读的句子，不参与编帧。
+STATUS_NAMES = {
+    STATUS_OK: "OK",
+    STATUS_ACCESS_INVALID_INDEX: 'Error: "PNIO", "PNIORW", "access: invalid index"',
+    STATUS_ACCESS_INVALID_SLOT: 'Error: "PNIO", "PNIORW", "access: invalid slot/subslot"',
+    STATUS_ACCESS_STATE_CONFLICT: 'Error: "PNIO", "PNIORW", "access: state conflict"',
+    STATUS_ACCESS_DENIED: 'Error: "PNIO", "PNIORW", "access denied"',
+    STATUS_CONNECT_FAULTY_AR: 'Error: "PNIO", "PNIO", "Connect: Faulty ARBlockReq",'
+    ' "Error in Parameter ARType"',
+    STATUS_RELEASE_FAULTY_AR: 'Error: "PNIO", "PNIO", "Release: Faulty ReleaseBlock"',
+    STATUS_CONTROL_FAULTY_BLOCK: 'Error: "PNIO", "PNIO", "IODControl: Faulty ControlBlockConnect"',
+}
+
 #: opnum → tshark 的 Info 文本（**tshark 实测**，Scapy 里没有这张表）
 OPNUM_NAMES = {
     OPNUM_CONNECT: "Connect request, ARBlockReq",
@@ -508,6 +569,7 @@ def build_dce_rpc_stub(
     record_data: bytes = b"",
     sequence_number: int = 1,
     drep: str = "big",
+    status: int = STATUS_OK,
 ) -> bytes:
     """PROFINET IO 的 RPC 帧：DCE/RPC v4 connectionless 头 + NDR 参数封装 + 体。
 
@@ -553,6 +615,13 @@ def build_dce_rpc_stub(
     这是 Scapy 与 tshark 的一致口径：`IODWriteReq` 的 `recordDataLength` 描述的是
     块**之外**的记录数据（`bind_layers(IODWriteReq, FParametersBlock, …)`），
     而非块内字节。
+
+    `status` 只用于**响应**：NDR 参数封装的第一个 4 字节在请求里是
+    `args_max`、在响应里是 `status`（tshark 拆成 ErrorCode / ErrorDecode /
+    ErrorCode1 / ErrorCode2 四个单字节字段）。缺省 0 = 无错，所以既有黄金
+    快照的字节不变；服务端出错时传上面那几张表里的组合（见
+    :data:`STATUS_ACCESS_INVALID_INDEX` 等），**错误码由服务端定**，不是
+    客户端能伪装的字节。
     """
     _check_u8("ptype", ptype)
     if ptype not in (PTYPE_REQUEST, PTYPE_RESPONSE):
@@ -562,6 +631,7 @@ def build_dce_rpc_stub(
         )
     _check_u16("opnum", opnum)
     _check_u32("序列号", sequence_number)
+    _check_u32("NDR 状态", status)
     if drep not in ("big", "little"):
         raise ValueError(f"drep 非法：{drep!r}（只接受 'big' 或 'little'）")
 
@@ -587,7 +657,7 @@ def build_dce_rpc_stub(
     if ptype == PTYPE_REQUEST:
         ndr = struct.pack(f"{end}IIIII", args_len, args_len, count, 0, count)
     else:
-        ndr = struct.pack(f"{end}IIIII", 0, args_len, count, 0, count)
+        ndr = struct.pack(f"{end}IIIII", status, args_len, count, 0, count)
     stub = ndr + body + record_data
 
     # fragment_length = stub 长度（NDR 封装 + 块序列）—— 见模块 docstring 的口径登记

@@ -37,7 +37,7 @@ from scapy.all import Ether, IP, UDP, Raw, wrpcap
 from typer.testing import CliRunner
 
 from icsgen.cli import app
-from icsgen.generator import build_dataset
+from icsgen.generator import MODE_SYNTHETIC, build_dataset
 from icsgen.mutate.engine import mutate_frames
 from icsgen.protocols.base import BuildContext
 from icsgen.protocols.pnio.adapter import load_pnio_adapter
@@ -398,7 +398,7 @@ def test_the_udp_demo_scenario_loads(catalog):
 def test_the_dataset_manifest_lists_the_pnio_protocol(scenario_path, catalog):
     scenario = load_scenario(scenario_path, catalog)
     root = scenario_path.parent / "_tmp_ds"
-    build_dataset(scenario, load_pnio_adapter(), root, name=scenario.name)
+    build_dataset(scenario, load_pnio_adapter(), root, name=scenario.name, mode=MODE_SYNTHETIC)
     try:
         manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["protocols"] == ["pnio"]
@@ -416,7 +416,17 @@ def test_cli_generates_and_mutates_a_pnio_dataset(tmp_path):
     for scenario_path in (L2_SCENARIO_PATH, UDP_SCENARIO_PATH):
         out = tmp_path / f"ds_{scenario_path.stem}"
         result = runner.invoke(
-            app, ["generate", str(scenario_path), "-o", str(out), "--protocol", "pnio"]
+            app,
+            [
+                "generate",
+                str(scenario_path),
+                "-o",
+                str(out),
+                "--protocol",
+                "pnio",
+                "--mode",
+                MODE_SYNTHETIC,
+            ],
         )
         assert result.exit_code == 0, result.output
         assert (out / "manifest.json").exists()

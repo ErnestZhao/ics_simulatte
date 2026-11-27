@@ -5,6 +5,33 @@
 <h1>工作台</h1>
 
 <section class="panel">
+  <h2>生成流水线</h2>
+  {% if live.available %}
+  <p class="note">
+    live 可用：已实现真实对端的协议为
+    {{ live.protocols | join('、') if live.protocols else '（无）' }}。
+    抓包后端：tcpdump{{ '（本机可用）' if live.tcpdump else '（本机没有 tcpdump，只能用 sniffer）' }}。
+  </p>
+  {% else %}
+  <p class="error note">live 不可用：{{ live.reason }}。构造流水线（synthetic）不受影响。</p>
+  {% endif %}
+  <p class="hint">当前默认流水线：<strong>{{ live.default_mode }}</strong>。</p>
+  <ul class="hint">
+    <li><strong>live</strong> —— 服务端真起对端、在设备命名空间里抓包：ISN、临时端口、pure ACK 与包间时序都是真的；前置不满足会直接报错，不会退回构造字节。</li>
+    <li><strong>synthetic</strong> —— 由本仓 codec 直接构造字节：零前置（不要 root / tcpdump / 协议栈）、出包快，但 pcap 里没有真实时序；畸形（malformed）帧与变异产物永远走这条路。</li>
+  </ul>
+  <label class="field">
+    <span>本次生成的流水线</span>
+    <select id="mode">
+      <option value="">跟随默认（{{ live.default_mode }}）</option>
+      {% for mode in live.modes %}
+      <option value="{{ mode }}"{% if mode == 'live' and not live.available %} disabled{% endif %}>{{ mode }}{% if mode == live.default_mode %}（默认）{% endif %}</option>
+      {% endfor %}
+    </select>
+  </label>
+</section>
+
+<section class="panel">
   <h2>协议与传输</h2>
   <label class="field">
     <span>协议</span>
@@ -39,6 +66,11 @@
     <span>配置名称</span>
     <input id="config-name" type="text" placeholder="例如：读保持寄存器压测">
   </label>
+  <label class="field">
+    <span>数据包命名</span>
+    <input id="dataset-name" type="text" placeholder="生成的数据集/下载包名，留空则用配置名称">
+  </label>
+  <p class="hint">数据包命名只能含中英文、数字、下划线、点、空格与连字符；它将用作数据集名与下载归档的文件名。</p>
   <div class="actions">
     <button type="button" id="save">保存配置</button>
     <button type="button" id="generate" class="primary">保存并生成数据包</button>

@@ -7,13 +7,20 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import typer
 
+from icsgen.paths import PROJECT_ROOT
+
 from .emit.dataset import Artifact, DatasetBuilder, frame_roles, session_key
-from .generator import build_dataset
+from .generator import DEFAULT_MODE, MODE_LIVE, MODES, build_dataset
+from .live.capture import DEFAULT_WINDOW_TIMEOUT
+from .live.errors import LiveError, LiveUnavailableError
+from .live.topology import BACKEND_TCPDUMP, CAPTURE_BACKENDS
 from .mutate.engine import mutate_frames
 from .protocols.registry import get_adapter, get_catalog, get_whitelist
 from .spec.catalog import Catalog
@@ -96,13 +103,56 @@ def validate(
     typer.echo(f"校验通过: {loaded.name}，共 {len(loaded.operations)} 条操作")
 
 
+def _live_build_options(capture_backend: str, live_timeout: float) -> dict[str, object]:
+    """把 live 相关的命令行参数折成 ``build_dataset`` 的 options。"""
+    if capture_backend not in CAPTURE_BACKENDS:
+        raise typer.BadParameter(
+            f"未知的抓包后端 {capture_backend!r}，可用：{list(CAPTURE_BACKENDS)}"
+        )
+    if live_timeout <= 0:
+        raise typer.BadParameter("--live-timeout 必须是正秒数")
+    return {"backend": capture_backend, "timeout": live_timeout}
+
+
 @app.command("generate")
 def generate(
     scenario: Path = typer.Argument(..., help="场景 YAML 路径"),
     output: Path = typer.Option(..., "-o", "--output", help="数据集输出目录"),
     protocol: str = typer.Option("modbus", "--protocol", help="协议名"),
+    mode: str = typer.Option(
+        DEFAULT_MODE,
+        "--mode",
+        help=f"生成流水线：{' / '.join(MODES)}；"
+        "live 会真起对端并在服务端一侧抓包（需 root 与 iproute2），"
+        "synthetic 逐帧构造（无需权限）",
+    ),
+    capture_backend: str = typer.Option(
+        BACKEND_TCPDUMP,
+        "--capture-backend",
+        help="live 抓包后端：tcpdump 在设备命名空间里抓，sniffer 在宿主侧 veth 端抓",
+    ),
+    live_timeout: float = typer.Option(
+        DEFAULT_WINDOW_TIMEOUT,
+        "--live-timeout",
+        help="live 单次交互窗口的硬超时秒数（等第一个包与整个窗口的上限）",
+    ),
 ) -> None:
-    """按场景生成分层数据集。"""
+    """按场景生成分层数据集。
+
+    live 模式的前置条件（root / iproute2 / 抓包权限 / 该协议的 live 对端）不满时
+    直接报错退出，**不会静默退回构造字节** —— 一份假得连 provenance 都完整的
+    数据集，比一次报错难查得多。
+    """
+    if mode not in MODES:
+        raise typer.BadParameter(f"未知的生成模式 {mode!r}，可用：{list(MODES)}")
+    if mode != MODE_LIVE and (
+        capture_backend != BACKEND_TCPDUMP or live_timeout != DEFAULT_WINDOW_TIMEOUT
+    ):
+        # 这两个开关只被 live 流水线读取。默默吞掉它们的值，用户会以为
+        # 自己改了拓扑行为，而产出的字节一字未变。
+        raise typer.BadParameter(
+            "--capture-backend / --live-timeout 只对 --mode live 有意义"
+        )
     catalog = _catalog_for(protocol)
     try:
         loaded = load_scenario(scenario, catalog)
@@ -117,10 +167,27 @@ def generate(
     except (TypeError, ValueError) as exc:
         typer.echo(f"传输配置不合法: {exc}", err=True)
         raise typer.Exit(code=1)
+    options: dict[str, object] = {}
+    if mode == MODE_LIVE:
+        options = _live_build_options(capture_backend, live_timeout)
     adapter = get_adapter(protocol)
     # 构建阶段不再兜 ValueError：那里面剩下的都是框架自己的不变式
     # （帧数对不上、会话前导包重复插入之类），是 bug，不该伪装成场景错误。
-    root = build_dataset(loaded, adapter, output, name=loaded.name)
+    try:
+        root = build_dataset(
+            loaded, adapter, output, name=loaded.name, mode=mode, **options
+        )
+    except LiveUnavailableError as exc:
+        # 这类错本身已经带着下一步（装什么、换哪个模式），不再补一句
+        typer.echo(f"live 前置条件不满足: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except LiveError as exc:
+        typer.echo(f"live 生成失败: {exc}", err=True)
+        typer.echo(
+            "拓扑或抓包半途失败不会退回构造字节；只要一份能用的数据集请改用 --mode synthetic",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
     typer.echo(f"已生成数据集: {root}")
 
 
@@ -321,13 +388,27 @@ def web(
     output: Path = typer.Option(None, "--output", help="账本与生成目录的存放位置"),
 ) -> None:
     """启动 Web 交互界面。"""
+    import errno
+
     import uvicorn
 
     from .web.app import create_app, default_root
     from .web.binding import build_listeners
 
     root = output if output is not None else default_root()
-    listeners = build_listeners(host, port)
+    try:
+        listeners = build_listeners(host, port)
+    except OSError as exc:
+        # bind 失败大多是端口被占（已有另一个 icsgen web 在跑）或特权端口需
+        # root；甩 traceback 对用户没意义，换成一句能照着做的提示。
+        if exc.errno == errno.EADDRINUSE:
+            hint = f"端口 {port} 已被占用（可能已有另一个 icsgen web 在运行），换个 --port 或先停掉旧进程"
+        elif exc.errno == errno.EACCES:
+            hint = f"无权监听 {host}:{port}（<1024 是特权端口，需 root 或换个高端口）"
+        else:
+            hint = f"无法监听 {host}:{port}：{exc}"
+        typer.echo(hint, err=True)
+        raise typer.Exit(code=1) from exc
     typer.echo(f"Web 界面: http://{host}:{port}（数据目录 {root}）")
     config = uvicorn.Config(create_app(root), host=host, port=port)
     server = uvicorn.Server(config)
@@ -336,3 +417,52 @@ def web(
     finally:
         for listener in listeners:
             listener.close()
+
+
+def _run_pip(args: list[str]) -> None:
+    """在项目根目录调用当前解释器的 pip，非零退出码即终止命令。"""
+    cmd = [sys.executable, "-m", "pip", *args]
+    typer.echo(f"==> {' '.join(cmd)}")
+    result = subprocess.run(cmd, cwd=PROJECT_ROOT)
+    if result.returncode != 0:
+        typer.echo(f"pip 执行失败，退出码 {result.returncode}", err=True)
+        raise typer.Exit(code=result.returncode)
+
+
+@app.command("install")
+def install(
+    extras: str = typer.Option(
+        "dev,web,live",
+        "--extras",
+        help="逗号分隔的可选依赖组（dev / web / s7 / live）；none 表示不带 extras",
+    ),
+    reinstall: bool = typer.Option(
+        False,
+        "--reinstall",
+        help="先卸载已装的 icsgen（清掉残留 .pth）再带依赖重装，"
+        "用于解决构建隔离子进程报错（No module named 'json'）",
+    ),
+) -> None:
+    """可编辑安装 icsgen（等价于 pip install -e ".[dev,web,live]"）。"""
+    target = "." if extras.strip().lower() in {"", "none"} else f".[{extras.strip()}]"
+    if reinstall:
+        # 旧 .pth 会让 pip 构建隔离子进程在启动时损坏 sys.path（连 json 都 import
+        # 不了）；先卸载清掉它，后面的安装才能成功。
+        _run_pip(["uninstall", "-y", "icsgen"])
+    cmd = [sys.executable, "-m", "pip", "install", "-e", target]
+    typer.echo(f"==> {' '.join(cmd)}")
+    rc = subprocess.run(cmd, cwd=PROJECT_ROOT).returncode
+    if rc != 0:
+        typer.echo(f"pip 执行失败，退出码 {rc}", err=True)
+        if reinstall:
+            # --reinstall 已先卸载了 icsgen，安装再失败会让命令本身消失，
+            # 后续 `icsgen ...` 一律 command not found。这里给出绕过入口脚本
+            # 的恢复命令（直接调底层 pip），最常见的原因是某个 extras 依赖在
+            # 当前镜像源里装不上——可先用 `--extras web` 之类缩小范围定位。
+            typer.echo(
+                "icsgen 可能已被卸载、命令暂时不可用。请用底层 pip 直接恢复：\n"
+                f"    {sys.executable} -m pip install -e \"{target}\"",
+                err=True,
+            )
+        raise typer.Exit(code=rc)
+    typer.echo(f"已安装: {target}")

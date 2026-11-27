@@ -19,9 +19,23 @@ LINKTYPE_LINUX_SLL = 113
 SNAPLEN = 65535
 
 
-def write_pcap(path: Path, packets: list[bytes], *, link_type: int = LINKTYPE_ETHERNET) -> None:
-    """把若干链路字节写成 pcap 文件。"""
+def write_pcap(
+    path: Path,
+    packets: list[bytes],
+    *,
+    link_type: int = LINKTYPE_ETHERNET,
+    timestamps: list[float | None] | None = None,
+) -> None:
+    """把若干链路字节写成 pcap 文件。
+
+    timestamps 给了就按真实抓取时刻写包头（抓包数据集的时间间隔才是真的），
+    没给或某一项为 None 则写 0 —— 那是构造侧的原有行为，字节完全不变。
+    时间戳拆成秒 + 微秒，小数部分四舍五入到微秒后可能满 1e6，要进到秒位。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
+    if timestamps is not None and len(timestamps) != len(packets):
+        raise ValueError(f"时间戳个数 {len(timestamps)} 与包数 {len(packets)} 不符")
+    stamps = [None] * len(packets) if timestamps is None else list(timestamps)
     with path.open("wb") as fh:
         fh.write(
             struct.pack(
@@ -35,6 +49,17 @@ def write_pcap(path: Path, packets: list[bytes], *, link_type: int = LINKTYPE_ET
                 link_type,
             )
         )
-        for packet in packets:
-            fh.write(struct.pack("<IIII", 0, 0, len(packet), len(packet)))
+        for packet, stamp in zip(packets, stamps):
+            fh.write(struct.pack("<IIII", *_timestamp_fields(stamp), len(packet), len(packet)))
             fh.write(packet)
+
+
+def _timestamp_fields(stamp: float | None) -> tuple[int, int]:
+    """Unix 时间戳 → pcap 包头的 (ts_sec, ts_usec)。None 或负数一律归 0。"""
+    if stamp is None or stamp < 0:
+        return 0, 0
+    sec = int(stamp)
+    usec = round((stamp - sec) * 1_000_000)
+    if usec >= 1_000_000:  # 四舍五入推到下一秒，进位而不是写越界的微秒
+        sec, usec = sec + 1, usec - 1_000_000
+    return sec, usec

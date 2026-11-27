@@ -1,0 +1,46 @@
+# Omron FINS 的变异字段白名单。
+#
+# 变异规则本身与协议无关（`icsgen/mutate/rules.py`），协议相关的是
+# 「哪个字节是哪个字段」。四个内核概念在 FINS 上的落点：
+#
+# ## 载荷相对偏移（全大端）
+#
+# 变异规则拿到的是 `ProtocolFrame.payload`（不含 Ether / IP / TCP/UDP 封装）。
+# UDP 上是裸消息，TCP 上外面还有一层包装层::
+#
+#     TCP:  "FINS" | length(4) | command(4) | error(4) | 裸消息…
+#           0-3       4-7          8-11        12-15        16..
+#     消息: ICF | RSV | GCT | DNA | DA1 | DA2 | SNA | SA1 | SA2 | SID | Command(2) | 数据…
+#           0     1     2     3     4     5     6     7     8     9      10-11      12
+#
+#   · `length` → **只有 TCP 有**：包装层第 4-7 字节的长度字段。这里只声明
+#     低两字节（偏移 6、宽度 2），两个原因缺一不可 ——
+#       ① 内核 `_set_field` 的候选集是 `range(min_value, 1 << (8*width))`，
+#          宽度 4 就是 42 亿个候选，变异会当场跑死；
+#       ② 长度字段的值 = 整条报文 − 8，量级是几十到几千，高两字节恒为 0；
+#          只动低两字节正好把「撒谎的长度」这个故障保持在可读范围内
+#          （改大了 dissector 会彻底放弃，改小了报 Malformed Packet，
+#          两种都仍是纯粹的长度故障，与 `framing.py` 模块 docstring 的对拍
+#          结论一致）。
+#     守卫是头四字节必须等于 ASCII "FINS" —— UDP 上的裸消息没有这一层，
+#     这个概念对它不适用（locate 返回 None，规则被跳过而不是硬改一个
+#     落在 ICF/GCT 上的假长度）。
+#   · `crc` → 没有。FINS 的消息层与包装层都没有校验字段（可靠性靠 SID 配对
+#     与链路层重传），`crc_corrupt` 对本协议不适用，不是漏配。
+#   · `code` 与 `address` 的偏移随载体漂移（裸消息在第 10-11 / 第 4 字节，
+#     TCP 包装层里要再加 16），而且纯包装层报文（建链 / 断链 / 错误通知）
+#     根本没有消息层 —— 固定偏移 + 字节守卫装不下这种分岔，写在
+#     `mutation.py` 里按帧解析。
+protocol: fins
+anchors:
+  frame: 0
+fields:
+  # 包装层长度字段的低两字节（第 6-7 字节，大端）。下界 1：0 不是合法的
+  # 报文长度（连包装层自己都装不下）。
+  length:
+    offset: 6
+    width: 2
+    endian: big
+    min_value: 1
+    guard: {offset: 0, bytes: [0x46, 0x49, 0x4e, 0x53]}
+  crc: null

@@ -1,0 +1,226 @@
+# BACnet/IP（ASHRAE 135）的操作目录。
+#
+# 每个条目声明操作名、所用布局、**服务码**与可用变体。跑在 UDP 47808 上，
+# 只有 udp 一种传输（MS/TP 上的 BACnet 是另一套链路层，不在本目录里）。
+#
+# ## func_code 是什么
+#
+# APDU 类操作的 `func_code` 是 **BACnet 服务码**：确认服务与非确认服务
+# 各有自己的一套编号（确认 12 = readProperty，非确认 8 = who-Is），
+# 形态表 `layouts.SHAPES` 按布局名决定它写进 APDU 的哪一字节。
+# 链路管理类操作（Register-Foreign / Read-BDT / BVLC-Result）**没有 APDU**，
+# 它们的 `func_code` 记的是 **BVLC 功能码** —— 那一层的服务选择就是功能码。
+# ⚠️ 功能码的编号按 **tshark 的值表**（0x05 = Register-Foreign-Device，
+# 0x02 = Read-BDT，0x00 = BVLC-Result），不是现行 ASHRAE 135 的 Table 20-1 ——
+# 真帧里的单播是 `810a`、广播是 `810b`，写成规范的 0x00/0x01 会被 tshark
+# 解成管理报文（APDU 根本不进 dissector）。见 `framing.py` 的同名说明。
+#
+# ## 参数的两个层级
+#
+# `object_type` / `object_instance` 两个参数合成线上的 32 位对象标识符
+# （高 10 位类型、低 22 位实例），`oid` 因此不作为参数出现 —— 场景里写
+# `0x00800001` 这种数没人能读。⚠️ 对象类型号按**本仓抓包与 tshark 的
+# 类型表**（device=8、file=10、analog-output=1、analog-value=2、
+# binary-value=5），不是现行 ASHRAE 135 的编号（device=20）—— 与真帧
+# 逐字节对拍时以抓包为准，见 `layouts.py` 的同名说明。
+#
+# 边界变体只顶**实例号**与标量参数，不顶类型号：类型顶到 1023 会得到一个
+# tshark 认不出名目的对象类型，边界样本反而解不出字段，与正常样本没有可比性。
+#
+# ## 异常变体回什么
+#
+# 确认服务的异常变体回 **Error PDU**，(错误类, 错误码) 按操作给在形态表里：
+# 读不存在的属性是 property / unknown-property（真帧的 readProperty 错误就是
+# property 类的 `91 02 91 2a`），越权写是 security / write-access-denied，
+# DCC 与重新初始化的口令不对是 services / password-failure（真帧 `91 05 91 1a`）。
+# ⚠️ **非确认服务没有异常变体** —— 没有 Invoke ID 就没有可以拒绝的请求，
+# Error / Reject PDU 只对确认服务有意义，硬造出来是一条 tshark
+# 报「未知 PDU 标志」的自造帧。
+# 链路管理报文没有 APDU，异常变体是一条 **BVLC-Result 带 NAK 结果码**：
+# 注册被拒 = `0x0030`、读表被拒 = `0x0020`，两个码都出自真帧
+# （`bacnet_test.pcap` 第 22、26 帧）。Register-Foreign 的正常应答本来就是
+# BVLC-Result（`BACnet-BBMD-on-same-subnet.pcap`：`81050006 ea60` → `81000006 0000`），
+# 异常只是把结果码改成非 0；而 Read-BDT 的应答（0x03）载荷是一条 BDT 表项、
+# 没有结果码字段可写，异常形式整个换成 BVLC-Result（形态表的 `reject_service`）。
+# 没有应答的 BVLC-Result 则直接把自己那一条的结果码写成非 0。
+#
+# ## 变长载荷被挡在门外
+#
+# 带口令的服务（DeviceCommunicationControl 的 password、ReinitializeDevice 的
+# password、I-Have 的 objectName）都是 CHARACTER STRING —— 长度可变，
+# 「标签里的长度」与「实际字节数」会变成两处事实。本仓的布局一律定长，
+# 这些字段只做成套接的常量缺省值（I-Have 的对象名就是布局里的 `PUMP-1`），
+# 不作为场景参数。
+protocol: bacnet
+transports: [udp]
+operations:
+  # ---- 读属性（确认服务 12 / 14）----
+  - name: bacnet.read_property
+    summary: 读对象属性 (readProperty，应答带 REAL)
+    layout: read_property
+    func_code: 12
+    variants: [normal, boundary, exception]
+    params:
+      object_type: {type: integer, minimum: 0, maximum: 1023, default: 2}
+      object_instance: {type: integer, minimum: 0, maximum: 4194303, default: 1}
+      property_id: {type: integer, minimum: 0, maximum: 255, default: 85}
+      value: {type: number, minimum: -1000, maximum: 1000, default: 50.0}
+
+  - name: bacnet.read_property_array
+    summary: 读对象属性的数组元素 (readProperty + propertyArrayIndex)
+    layout: read_property_array
+    func_code: 12
+    variants: [normal, boundary, exception]
+    params:
+      object_type: {type: integer, minimum: 0, maximum: 1023, default: 8}
+      object_instance: {type: integer, minimum: 0, maximum: 4194303, default: 108}
+      property_id: {type: integer, minimum: 0, maximum: 255, default: 76}
+      array_index: {type: integer, minimum: 0, maximum: 255, default: 1}
+      element_type: {type: integer, minimum: 0, maximum: 1023, default: 0}
+      element_instance: {type: integer, minimum: 0, maximum: 4194303, default: 1}
+
+  - name: bacnet.read_property_multiple
+    summary: 一次读多个属性 (readPropertyMultiple，三个属性的列表)
+    layout: read_property_multiple
+    func_code: 14
+    variants: [normal, boundary, exception]
+    params:
+      object_type: {type: integer, minimum: 0, maximum: 1023, default: 1}
+      object_instance: {type: integer, minimum: 0, maximum: 4194303, default: 101}
+      # 三个属性号与应答的三个值槽一一对应（75 对象标识符回 oid、85 present-value
+      # 与 22 cov-increment 回 REAL）—— 为什么不用 77 objectName 见
+      # `layouts.PROPERTY_*` 那段的 ⚠️
+      property_1: {type: integer, minimum: 0, maximum: 255, default: 75}
+      property_2: {type: integer, minimum: 0, maximum: 255, default: 85}
+      property_3: {type: integer, minimum: 0, maximum: 255, default: 22}
+
+  # ---- 写属性（确认服务 15，应答是简单应答）----
+  - name: bacnet.write_property_real
+    summary: 写模拟量设定点 (writeProperty，REAL + 优先权)
+    layout: write_property_real
+    func_code: 15
+    variants: [normal, boundary, exception]
+    params:
+      object_type: {type: integer, minimum: 0, maximum: 1023, default: 1}
+      object_instance: {type: integer, minimum: 0, maximum: 4194303, default: 101}
+      property_id: {type: integer, minimum: 0, maximum: 255, default: 85}
+      value: {type: number, minimum: -1000, maximum: 1000, default: 50.0}
+      priority: {type: integer, minimum: 0, maximum: 16, default: 10}
+
+  - name: bacnet.write_property_state
+    summary: 写开关量状态 (writeProperty，ENUMERATED + 优先权)
+    layout: write_property_state
+    func_code: 15
+    variants: [normal, boundary, exception]
+    params:
+      object_type: {type: integer, minimum: 0, maximum: 1023, default: 5}
+      object_instance: {type: integer, minimum: 0, maximum: 4194303, default: 1}
+      property_id: {type: integer, minimum: 0, maximum: 255, default: 85}
+      state: {type: integer, minimum: 0, maximum: 2, default: 1}
+      priority: {type: integer, minimum: 0, maximum: 16, default: 10}
+
+  # ---- 设备管理（确认服务 17 / 20，应答是简单应答）----
+  - name: bacnet.device_communication_control
+    summary: 关停设备的通信 (DeviceCommunicationControl)
+    layout: device_communication_control
+    func_code: 17
+    variants: [normal, boundary, exception]
+    params:
+      duration: {type: integer, minimum: 0, maximum: 255, default: 60}
+      control_type: {type: integer, minimum: 0, maximum: 2, default: 0}
+
+  - name: bacnet.reinitialize_device
+    summary: 重新初始化设备 (ReinitializeDevice)
+    layout: reinitialize_device
+    func_code: 20
+    variants: [normal, boundary, exception]
+    params:
+      state: {type: integer, minimum: 0, maximum: 4, default: 0}
+
+  # ---- 非确认服务（发现与通告：无 Invoke ID，不配对应答）----
+  - name: bacnet.who_is
+    summary: 查设备在不在 (who-Is，应答是 I-Am)
+    layout: who_is
+    func_code: 8
+    variants: [normal, boundary]
+    params:
+      low_limit: {type: integer, minimum: 0, maximum: 4194303, default: 108}
+      high_limit: {type: integer, minimum: 0, maximum: 4194303, default: 108}
+      device_type: {type: integer, minimum: 0, maximum: 1023, default: 8}
+      device_instance: {type: integer, minimum: 0, maximum: 4194303, default: 108}
+
+  - name: bacnet.i_am
+    summary: 设备自报家门 (I-Am)
+    layout: i_am
+    func_code: 0
+    variants: [normal, boundary]
+    params:
+      object_type: {type: integer, minimum: 0, maximum: 1023, default: 8}
+      object_instance: {type: integer, minimum: 0, maximum: 4194303, default: 108}
+      max_apdu_length: {type: integer, minimum: 0, maximum: 65535, default: 480}
+      segmentation: {type: integer, minimum: 0, maximum: 3, default: 0}
+      vendor: {type: integer, minimum: 0, maximum: 65535, default: 260}
+
+  - name: bacnet.who_has
+    summary: 问哪个设备持有某对象 (who-Has)
+    layout: who_has
+    func_code: 7
+    variants: [normal, boundary]
+    params:
+      object_type: {type: integer, minimum: 0, maximum: 1023, default: 8}
+      object_instance: {type: integer, minimum: 0, maximum: 4194303, default: 108}
+
+  - name: bacnet.i_have
+    summary: 设备认领一个对象 (I-Have，对象名是定长常量)
+    layout: i_have
+    func_code: 1
+    variants: [normal, boundary]
+    params:
+      device_type: {type: integer, minimum: 0, maximum: 1023, default: 8}
+      device_instance: {type: integer, minimum: 0, maximum: 4194303, default: 4194303}
+      object_type: {type: integer, minimum: 0, maximum: 1023, default: 5}
+      object_instance: {type: integer, minimum: 0, maximum: 4194303, default: 1}
+
+  # ---- 链路管理（BVLC，无 APDU）----
+  - name: bacnet.register_foreign_node
+    summary: 到 BBMD 注册外部设备 (Register-Foreign-NPDU，应答是 BVLC-Result 带结果码)
+    layout: register_foreign_node
+    func_code: 5
+    variants: [normal, boundary, exception]
+    params:
+      ttl: {type: integer, minimum: 0, maximum: 65535, default: 60000}
+
+  - name: bacnet.read_broadcast_distribution_table
+    summary: 读广播分发表 (Read-BDT，应答是一条 BDT 表项，拒绝走 BVLC-Result)
+    layout: read_broadcast_distribution_table
+    func_code: 2
+    variants: [normal, boundary, exception]
+    params:
+      bdt_port: {type: integer, minimum: 0, maximum: 65535, default: 47808}
+
+  - name: bacnet.bvlc_result
+    summary: 链路层结果通告 (BVLC-Result，只有 2 字节结果码)
+    layout: bvlc_result
+    func_code: 0
+    variants: [normal, exception]
+    params:
+      result: {type: integer, minimum: 0, maximum: 65535, default: 0}
+
+  # ---- 广播分发形式（路由 NPDU 里装一个 who-Is，无应答）----
+  - name: bacnet.distribute_broadcast_to_network
+    summary: 分发广播到远端网络 (Distribute-Broadcast，BVLC 0x09 + DNET=0xFFFF)
+    layout: distribute_broadcast_to_network
+    func_code: 8
+    variants: [normal, boundary]
+    params:
+      low_limit: {type: integer, minimum: 0, maximum: 4194303, default: 108}
+      high_limit: {type: integer, minimum: 0, maximum: 4194303, default: 108}
+
+  - name: bacnet.forwarded_npdu
+    summary: BBMD 转发别的子网的广播 (Forwarded-NPDU，带原始广播地址与 DNET)
+    layout: forwarded_npdu
+    func_code: 8
+    variants: [normal, boundary]
+    params:
+      low_limit: {type: integer, minimum: 0, maximum: 4194303, default: 108}
+      high_limit: {type: integer, minimum: 0, maximum: 4194303, default: 108}

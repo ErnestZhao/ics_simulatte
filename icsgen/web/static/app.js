@@ -22,6 +22,8 @@
     const opFilter = document.getElementById("op-filter");
     const selectedBox = document.getElementById("selected");
     const nameInput = document.getElementById("config-name");
+    const datasetNameInput = document.getElementById("dataset-name");
+    const modeSelect = document.getElementById("mode");
     const message = document.getElementById("message");
 
     let operations = [];
@@ -232,6 +234,7 @@
       }
       return {
         name: nameInput.value.trim() || "未命名配置",
+        dataset_name: datasetNameInput ? datasetNameInput.value.trim() : "",
         protocol: protocolSelect.value,
         transport: { kind: transportSelect.value },
         operations: operations
@@ -261,7 +264,12 @@
       const response = await fetch("/api/generations", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ config_id: config.id })
+        // mode 属于这一次生成，不属于配置记录（配置落盘后不可改）；
+        // 空串表示跟随服务端默认流水线
+        body: JSON.stringify({
+          config_id: config.id,
+          mode: modeSelect ? modeSelect.value : ""
+        })
       });
       const data = await response.json();
       if (!response.ok) {
@@ -283,6 +291,11 @@
 
     if (root.dataset.status === "running") {
       poll();
+    }
+
+    const pcapBox = document.getElementById("pcap-sessions");
+    if (pcapBox) {
+      loadPcapSessions(id, pcapBox);
     }
 
     async function poll() {
@@ -348,6 +361,80 @@
       }
       box.append(heading, hex, table);
       return box;
+    }
+
+    async function loadPcapSessions(generationId, box) {
+      const response = await fetch("/api/generations/" + generationId + "/pcap");
+      if (!response.ok) {
+        box.textContent = "没有可预览的 pcap 会话。";
+        return;
+      }
+      const sessions = await response.json();
+      box.innerHTML = "";
+      if (!sessions.length) {
+        box.textContent = "没有可预览的 pcap 会话。";
+        return;
+      }
+      for (const session of sessions) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "pcap-chip";
+        chip.textContent = session.session + "（" + session.packet_count + " 包）";
+        chip.addEventListener("click", function () {
+          box.querySelectorAll(".pcap-chip").forEach(function (node) {
+            node.classList.remove("active");
+          });
+          chip.classList.add("active");
+          showPcap(generationId, session.session);
+        });
+        box.append(chip);
+      }
+    }
+
+    async function showPcap(generationId, session) {
+      const view = document.getElementById("pcap-view");
+      if (!view) {
+        return;
+      }
+      view.innerHTML = '<p class="note">加载中…</p>';
+      const response = await fetch(
+        "/api/generations/" + generationId + "/pcap/" + encodeURI(session)
+      );
+      if (!response.ok) {
+        view.innerHTML = '<p class="error">预览失败。</p>';
+        return;
+      }
+      const data = await response.json();
+      view.innerHTML = "";
+      const caption = document.createElement("p");
+      caption.className = "note";
+      caption.textContent =
+        "会话 " + data.session + "：共 " + data.total + " 包"
+        + (data.shown < data.total ? "（仅显示前 " + data.shown + " 包）" : "");
+      const table = document.createElement("table");
+      table.className = "pcap-table";
+      const head = document.createElement("tr");
+      for (const name of ["#", "长度", "摘要", "前 64 字节 hex"]) {
+        const th = document.createElement("th");
+        th.textContent = name;
+        head.append(th);
+      }
+      table.append(head);
+      for (const packet of data.packets) {
+        const row = document.createElement("tr");
+        for (const value of [
+          packet.index,
+          packet.length,
+          packet.summary,
+          packet.hex + (packet.truncated ? " …" : ""),
+        ]) {
+          const cell = document.createElement("td");
+          cell.textContent = value;
+          row.append(cell);
+        }
+        table.append(row);
+      }
+      view.append(caption, table);
     }
   }
 })();

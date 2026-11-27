@@ -133,6 +133,15 @@ class PnioAdapter:
         }
         return ProtocolFrame(payload=payload, metadata=metadata)
 
+    def effective_params(self, op: Operation) -> dict[str, Any]:
+        """catalog 缺省值与场景参数合并后的取值（不含 boundary 变体的顶上界）。
+
+        live 端点要靠这份取值判断「这次操作有没有可顶成异常应答的参数」，
+        口径与 :meth:`icsgen.protocols.s7.adapter.S7Adapter.effective_params`
+        一致 —— 变体的顶界由端点自己的触发表负责，不是这里。
+        """
+        return {**self._param_defaults(self.catalog.get(op.op)), **op.params}
+
     def inspect(self, op: str, payload: bytes, ctx: BuildContext, direction: str) -> FrameView:
         """解析一帧请求或响应，按操作名定位布局。"""
         entry = self.catalog.get(op)
@@ -327,13 +336,18 @@ class PnioAdapter:
     # -------------------------------------------------------------- 取值
 
     @staticmethod
-    def _param_values(entry: OperationEntry, op: Operation) -> dict[str, Any]:
-        """catalog 缺省 + 场景参数；边界变体把所有带 maximum 的参数顶到上界。"""
-        values: dict[str, Any] = {
+    def _param_defaults(entry: OperationEntry) -> dict[str, Any]:
+        """catalog 声明的缺省值（不带场景参数、也不顶变体上界）。"""
+        return {
             name: spec["default"]
             for name, spec in entry.params.items()
             if isinstance(spec, dict) and "default" in spec
         }
+
+    @staticmethod
+    def _param_values(entry: OperationEntry, op: Operation) -> dict[str, Any]:
+        """catalog 缺省 + 场景参数；边界变体把所有带 maximum 的参数顶到上界。"""
+        values: dict[str, Any] = PnioAdapter._param_defaults(entry)
         values.update(op.params)
         if op.variant is Variant.BOUNDARY:
             for name, spec in entry.params.items():

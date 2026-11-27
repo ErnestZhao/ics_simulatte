@@ -1,0 +1,101 @@
+name: dnp3_demo
+description: DNP3 演示场景，覆盖类轮询、点位读取、选择/执行开关命令、写模拟量设定点与重启管理，含边界与异常语义
+transport:
+  kind: tcp
+  src_ip: 192.168.1.10
+  dst_ip: 192.168.1.20
+  dport: 20000
+operations:
+  # ---- 正常 ----
+  # 类轮询（g60）：主站按等级要数据，class 0 是全数据、1/2 是事件
+  - op: dnp3.read_class0
+    params: {class_variation: 1}
+    variant: normal
+  - op: dnp3.read_class1
+    params: {class_variation: 2}
+    variant: normal
+  - op: dnp3.read_class2
+    params: {class_variation: 3}
+    variant: normal
+  # 点位读取（qfi 0x01 + 起止指标）：读一段二进制输入 / 输出状态
+  - op: dnp3.read_binary_input
+    params: {start: 1, stop: 8}
+    variant: normal
+  - op: dnp3.read_binary_output
+    params: {start: 1, stop: 4}
+    variant: normal
+  # 模拟量与累计量：模拟量输入应答是 32 位浮点（g30v5），输出状态是 32 位
+  # 整数（g40v1），累计量是整数（g22v1）—— 变体号决定 tshark 读成哪种
+  - op: dnp3.read_analog_input
+    params: {start: 1, stop: 4}
+    variant: normal
+  - op: dnp3.read_analog_output
+    params: {start: 1, stop: 4}
+    variant: normal
+  - op: dnp3.read_counter
+    params: {start: 1, stop: 4}
+    variant: normal
+  # 开关命令的正规姿势：先 Select 再 Operate（g11v1 = 无时延的输出控制码）
+  - op: dnp3.select_binary_output
+    params: {index: 1, op_type: 3}
+    variant: normal
+  - op: dnp3.operate_binary_output
+    params: {index: 1, op_type: 3}
+    variant: normal
+  # 直接操作：跳过 Select，一步到位（真网里多为受控设备的调试路径）
+  - op: dnp3.direct_operate_binary_output
+    params: {index: 2, op_type: 2}
+    variant: normal
+  # 写设定点（g43v5）：1 字节控制码 + 32 位浮点，17.0 是过程量的常见工程值
+  - op: dnp3.write_analog_output
+    params: {index: 1, value: 17.0, code: 0}
+    variant: normal
+  # 管理与上报：冷/热重启、主站确认从站的非请求响应
+  - op: dnp3.cold_restart
+    variant: normal
+  - op: dnp3.warm_restart
+    variant: normal
+  - op: dnp3.unsolicited_confirm
+    variant: normal
+
+  # ---- 边界 ----
+  # 边界：等级号顶到 class 3（g60v4）
+  - op: dnp3.read_class1
+    params: {class_variation: 2}
+    variant: boundary
+  # 边界：起止指标顶到 16 位上界（65535）—— 一个不存在的点位区间
+  - op: dnp3.read_binary_input
+    params: {start: 1, stop: 8}
+    variant: boundary
+  - op: dnp3.read_analog_input
+    params: {start: 1, stop: 4}
+    variant: boundary
+  # 边界：指标与控制码顶到 8 位上界
+  - op: dnp3.select_binary_output
+    params: {index: 1, op_type: 3}
+    variant: boundary
+  # 边界：设定点顶到量程上界（浮点按 IEEE 754 小端写入）
+  - op: dnp3.write_analog_output
+    params: {index: 1, value: 17.0, code: 0}
+    variant: boundary
+
+  # ---- 异常 ----
+  # 异常：应答只回 IIN 并置 bit1（请求对象未知），tshark 报 IIN Abnormality
+  - op: dnp3.read_class0
+    params: {class_variation: 1}
+    variant: exception
+  - op: dnp3.read_binary_input
+    params: {start: 1, stop: 8}
+    variant: exception
+  - op: dnp3.read_analog_output
+    params: {start: 1, stop: 4}
+    variant: exception
+  - op: dnp3.write_analog_output
+    params: {index: 1, value: 17.0, code: 0}
+    variant: exception
+  # 重启类：正常应答的 IIN1 带设备重启指示（0x80），异常时换成错误位
+  - op: dnp3.cold_restart
+    variant: exception
+  # 非请求上报的确认：异常变体回的是带 IIN 错误位的 UNS 应答
+  - op: dnp3.unsolicited_confirm
+    variant: exception

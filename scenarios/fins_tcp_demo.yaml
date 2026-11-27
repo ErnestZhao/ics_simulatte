@@ -1,0 +1,97 @@
+name: fins_tcp_demo
+description: Omron FINS/TCP 演示场景（TCP 9600），覆盖包装层的建链 / 断链 / 错误通知与裸消息的内存区读写、状态与时钟管理，含边界与异常语义
+# FINS/TCP 与 FINS/UDP 的命令数据完全同构，区别只在外面那层包装层：
+# `"FINS" + length(4) + command(4) + error(4) [+ client(4)] [+ server(4)]`，
+# 其中 length = 整条报文 − 8（magic 与长度字段本身不算）。前三个操作
+# （建链 / 断链 / 错误通知）**只有包装层**、没有消息层，因此它们只在 TCP 上
+# 存在；其余操作在 TCP 上就是裸消息外面套一层 Frame Send（命令 2）。
+transport:
+  kind: tcp
+  src_ip: 192.168.1.10
+  dst_ip: 192.168.1.20
+  dport: 9600
+operations:
+  # ---- 建链 ----
+  # 节点地址数据发送（包装层命令 0）：客户端此时还没有节点号，请求里的
+  # client 写 0，应答换成命令 1 并带上分配好的 client(0xFB) + server(0xC8)
+  - op: fins.tcp_connect
+    variant: normal
+  # 建链失败：包装层错误码 0x20（连接全被占用）
+  - op: fins.tcp_connect
+    variant: exception
+
+  # ---- 正常：裸消息套 Frame Send ----
+  # 内存区读出 / 写入（0x0101 / 0x0102）：与 UDP 场景同一份命令数据，
+  # 只是外面多了一层包装层
+  - op: fins.read_memory
+    params: {area: 130, word: 0, bit: 0, count: 4}
+    variant: normal
+  - op: fins.write_memory
+    params: {area: 130, word: 100, bit: 0, count: 2}
+    variant: normal
+  # 强制置位（0x2301）：规格码 0x0001 = Force-set (ON)
+  - op: fins.forced_set
+    params: {count: 1}
+    variant: normal
+  # 参数区读出（0x0201）：参数码 0x8010 = PC Setup
+  - op: fins.param_read
+    params: {code: 32784, word: 0, count: 2}
+    variant: normal
+  # 控制器数据读出（0x0501）：应答是定长 94 字节，真帧里回的机种串
+  # 就是 CS1G-CPU44H（与 layouts 的缺省值同源）
+  - op: fins.controller_data_read
+    params: {sub_code: 0}
+    variant: normal
+  # 控制器状态读出（0x0601）：请求是空命令数据，应答 28 字节
+  - op: fins.status_read
+    variant: normal
+  # 时钟读出 / 写入（0x0701 / 0x0702）
+  - op: fins.clock_read
+    variant: normal
+  - op: fins.clock_write
+    params: {year: 26, month: 11, date: 18, hour: 12, minute: 30, second: 0, day: 3}
+    variant: normal
+
+  # ---- 边界 ----
+  # 边界：词数顶满 —— 应答的数据尾缀按 2×词数 膨胀，包装层的 length 跟着变
+  - op: fins.read_memory
+    params: {area: 130, word: 0}
+    variant: boundary
+  - op: fins.write_memory
+    params: {area: 130, word: 100}
+    variant: boundary
+  # 边界：子命码顶到 255 —— 应答仍是定长 94 字节（机种 + 版本 + 系统用 + Area Data）
+  - op: fins.controller_data_read
+    variant: boundary
+  # 边界：七个时间字段顶到各自的量程上界
+  - op: fins.clock_write
+    variant: boundary
+
+  # ---- 异常 ----
+  # 异常：内存区访问回 0x1101（区域码非法 / DM 区不可用）
+  - op: fins.read_memory
+    params: {area: 130, word: 0, count: 4}
+    variant: exception
+  # 异常：控制器状态读出回 0x0303（控制器错误导致无法正常应答）
+  - op: fins.status_read
+    variant: exception
+  # 异常：时钟回 0x2303（没有时钟）
+  - op: fins.clock_read
+    variant: exception
+  - op: fins.clock_write
+    variant: exception
+
+  # ---- 错误通知与断链 ----
+  # 帧发送错误通知（包装层命令 3）：真机上由服务器单向发出，没有应答形态，
+  # 所以 expect_response 关掉
+  - op: fins.tcp_error_notify
+    variant: normal
+    expect_response: false
+  - op: fins.tcp_error_notify
+    variant: exception
+    expect_response: false
+  # 连接确认（包装层命令 6）：断链，带 client + server 节点号
+  - op: fins.tcp_release
+    variant: normal
+  - op: fins.tcp_release
+    variant: exception
