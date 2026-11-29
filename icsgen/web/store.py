@@ -125,6 +125,10 @@ class WebStore:
                     "id": generation_id,
                     "config_id": event.get("config_id"),
                     "config_name": event.get("config_name"),
+                    "dataset_name": event.get("dataset_name"),
+                    # 生成流水线（live / synthetic）：模式开通之前的老账本里
+                    # 没这个键，就是 None（未记录），不猜它当初由哪条路产出
+                    "mode": event.get("mode"),
                     "output_dir": event.get("output_dir"),
                     "status": "running",
                     "created_at": event.get("created_at"),

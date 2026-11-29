@@ -89,16 +89,26 @@ class ModbusAdapter:
         layout = get_layout(entry.layout)
         return inspect_frame(layout, payload, ctx, direction)
 
-    def _plan(self, op: Operation) -> tuple[Layout, VariantPlan]:
-        """解析一次操作：catalog 缺省值 + 场景参数 → 布局与取值方案。"""
+    def effective_params(self, op: Operation) -> dict[str, Any]:
+        """catalog 缺省值与场景参数合并后的取值。
+
+        live 端点要用外部协议栈的 API 表达同一次操作，用的就是这份取值。
+        让它自己再拼一遍缺省值，就会出现「build 用一套、端点用另一套」。
+        """
         entry: OperationEntry = self.catalog.get(op.op)
-        layout = get_layout(entry.layout)
-        # 场景没给的参数用 catalog 声明的缺省值补齐
         defaults = {
             name: spec["default"]
             for name, spec in entry.params.items()
             if isinstance(spec, dict) and "default" in spec
         }
+        return {**defaults, **op.params}
+
+    def _plan(self, op: Operation) -> tuple[Layout, VariantPlan]:
+        """解析一次操作：catalog 缺省值 + 场景参数 → 布局与取值方案。"""
+        entry: OperationEntry = self.catalog.get(op.op)
+        layout = get_layout(entry.layout)
+        # 场景没给的参数已由 effective_params 用 catalog 缺省值补齐
+        params = self.effective_params(op)
         # 边界变体的上界：标量参数取 maximum，数组参数取元素上界
         maxima = {
             name: int(spec["maximum"])
@@ -129,7 +139,7 @@ class ModbusAdapter:
             layout=layout,
             op_name=op.op,
             func_code=func_code,
-            params={**defaults, **op.params},
+            params=params,
             variant=op.variant,
             maxima=maxima,
             max_counts=max_counts,

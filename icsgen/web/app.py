@@ -26,7 +26,10 @@ from .service import (
     artifact_detail,
     generation_detail,
     list_operations,
+    list_pcap_sessions,
     list_protocols,
+    live_status,
+    preview_pcap,
     save_config,
 )
 from .store import WebStore
@@ -109,10 +112,15 @@ def create_app(root: Path | None = None) -> FastAPI:
     def api_generations() -> list[dict[str, Any]]:
         return store.list_generations()
 
+    @app.get("/api/live")
+    def api_live() -> dict[str, Any]:
+        """live 流水线的前置探测结果（页面与排障都用它）。"""
+        return live_status()
+
     @app.post("/api/generations", status_code=201)
     def api_start_generation(payload: GenerationPayload) -> dict[str, Any]:
         try:
-            return service.start(payload.config_id)
+            return service.start(payload.config_id, payload.mode)
         except WebError as exc:
             raise _fail(exc) from exc
 
@@ -127,6 +135,22 @@ def create_app(root: Path | None = None) -> FastAPI:
     def api_artifact(generation_id: str, artifact_id: str) -> dict[str, Any]:
         try:
             return artifact_detail(store, generation_id, artifact_id)
+        except WebError as exc:
+            raise _fail(exc) from exc
+
+    @app.get("/api/generations/{generation_id}/pcap")
+    def api_pcap_sessions(generation_id: str) -> list[dict[str, Any]]:
+        try:
+            return list_pcap_sessions(store, generation_id)
+        except WebError as exc:
+            raise _fail(exc) from exc
+
+    @app.get("/api/generations/{generation_id}/pcap/{session:path}")
+    def api_pcap_preview(generation_id: str, session: str) -> dict[str, Any]:
+        # 先按形态拦住越界的生成 id（与下载/归档路由一致），再交给服务层。
+        _generation_base(store, generation_id)
+        try:
+            return preview_pcap(store, generation_id, session)
         except WebError as exc:
             raise _fail(exc) from exc
 
@@ -153,13 +177,21 @@ def create_app(root: Path | None = None) -> FastAPI:
                 if path.is_symlink() or not path.is_file():
                     continue
                 bundle.write(path, Path(generation_id) / path.relative_to(base))
-        return FileResponse(archive, filename=f"{generation_id}.zip")
+        # 磁盘上按生成 id 落盘（供符号链接用例与幂等），下载名用数据包命名。
+        record = next(
+            (item for item in store.list_generations() if item["id"] == generation_id),
+            None,
+        )
+        download_name = f"{(record or {}).get('dataset_name') or generation_id}.zip"
+        return FileResponse(archive, filename=download_name)
 
     # ---- 页面 ----
     @app.get("/")
     def page_index(request: Request):
         return templates.TemplateResponse(
-            request, "index.html", {"protocols": list_protocols()}
+            request,
+            "index.html",
+            {"protocols": list_protocols(), "live": live_status()},
         )
 
     @app.get("/records")

@@ -224,3 +224,12 @@ datasets/
 
 # 归档仓库的本地克隆（独立 git 仓库，不属于本项目源码）
 ics_simulatte/
+
+# Superpowers SDD 工作区（ledger / brief / review package 等草稿）
+.superpowers/
+
+# Claude Code 的本地配置（settings.local.json 是本机权限，不属于源码）
+.claude/
+
+# 过程性产物工作区（探针脚本 / 抓包 / 日志，结论固化进 tests/ 后即弃）
+.scratch/

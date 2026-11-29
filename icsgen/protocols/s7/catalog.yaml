@@ -1,0 +1,76 @@
+# S7comm 的操作目录。
+#
+# 每个条目声明操作名、所用布局、功能码与可用变体。
+#
+# 两种功能码空间由 `code_width` 区分：
+#   · Job 层（rosctr 0x01）—— `code_width: 1`，`func_code` 是 S7 的功能码
+#     （snap7 的 `S7Function`）；
+#   · USERDATA 层（rosctr 0x07）—— `code_width: 2`，`func_code` 是
+#     **组号 << 8 | 子功能号**（snap7 的 `S7UserDataGroup` /
+#     `S7UserDataSubfunction`）。两个字节都要用，一个字节装不下。
+#
+# 带参数的操作类型有三个变体（normal / boundary / exception），无参数的
+# 只有两个（normal / exception）—— 20×3 + 4×2 = 68 条覆盖条目。
+#
+# ⚠️ **规格勘误（§5 第 14 行）**：`s7.read_var_userdata` 原写的组 0x01
+# （Programmer）在 snap7 的 `S7UserDataSubfunction`（`s7protocol.py` 第
+# 56-74 行）里**没有任何子功能号** —— 那一组造不出合法参数块。本仓
+# 已把它替换成组 0x04（SZL）/ 子功能 0x01（Read SZL），功能码 0x0401。
+#
+# ⚠️ **规格勘误（§5 第 16 行）**：`s7.system_state` 原写的组 0x04 / 子功能
+# 0x02（System State）在 snap7 侧**没有请求构造器**（`S7UserDataSubfunction.
+# SYSTEM_STATE = 0x02` 定义了却没人用它），且 tshark 4.4.14 会把子功能 0x02
+# 解成 "Message service" 而判 Malformed（实测）。本仓已改用**组 0x04 /
+# 子功能 0x01 + SZL ID 0x0424** —— 依据是 snap7 的 `get_cpu_state` 实际走
+# 的是 `read_szl(0x0424, 0)`，即组 0x04 / 子功能 0x01。
+# ⚠️ 改完之后 `read_szl` 与 `system_state` **共享功能码 0x0401**，两者靠
+# **SZL ID**（0x0011 与 0x0424）区分 —— 这与 `read_szl` / `read_multi_szl`
+# 共享 0x0401 的既有模式一致。**操作数不变（仍是 24 个）。**
+#
+# 参数的缺省值都有协议依据（逐条注明在 summary 与本文件里）：
+#   · `area` 缺省 0x84（DB 区）、`db` 缺省 1、`address` 缺省 0、
+#     `count` 缺省 4、`transport_size` 缺省 0x02（BYTE）—— 与 snap7 客户端
+#     的用户 API 口径一致；
+#   · `address` 是**字节地址**（人类可读）；线上地址由适配器按
+#     transport_size 换算（字节类 ×8、BIT 取位序号、定时器/计数器取元素
+#     序号，见 `item.py` 的模块 docstring）；
+#   · `db` **只对 area 为 0x84（DB）/ 0x85（背景 DB）非零**，其余区域一律 0
+#     （snap7 客户端也是这么清零的）；
+#   · `count` 的上界取 8 —— BIT 的字节长度口径（snap7 服务端恒 1 字节）
+#     只在 count ≤ 8 时成立，再大就得按 ceil(count/8) 算，与本仓的口径脱节；
+#   · `pi_block_count` 是 PI 服务参数块里的**常量** FD00H（不是计数）——
+#     它的值域是一个点，边界变体也不许把它顶到别处去。
+protocol: s7
+transports: [tcp]
+operations:
+  # ---- Job 层：读/写变量（4 个）----
+  - {name: s7.read_var, summary: "读变量（Job，功能码 0x04）—— address 是字节地址；db 只在 area 为 0x84/0x85 时非零，其余区域一律 0", layout: s7_read_var, func_code: 4, code_width: 1, variants: [normal, boundary, exception], params: {area: {type: integer, minimum: 1, maximum: 135, default: 132}, db: {type: integer, minimum: 0, maximum: 65535, default: 1}, address: {type: integer, minimum: 0, maximum: 2097151, default: 0}, count: {type: integer, minimum: 1, maximum: 8, default: 4}, transport_size: {type: integer, minimum: 1, maximum: 32, default: 2}}}
+  - {name: s7.write_var, summary: "写变量（Job，功能码 0x05）—— address 是字节地址；db 只在 area 为 0x84/0x85 时非零，其余区域一律 0", layout: s7_write_var, func_code: 5, code_width: 1, variants: [normal, boundary, exception], params: {area: {type: integer, minimum: 1, maximum: 135, default: 132}, db: {type: integer, minimum: 0, maximum: 65535, default: 1}, address: {type: integer, minimum: 0, maximum: 2097151, default: 0}, count: {type: integer, minimum: 1, maximum: 8, default: 4}, transport_size: {type: integer, minimum: 1, maximum: 32, default: 2}, data: {type: array, items: {type: integer, minimum: 0, maximum: 255}, minItems: 1, maxItems: 8, default: [1, 2, 3, 4]}}}
+  - {name: s7.read_var_multi, summary: "读多个变量（Job，功能码 0x04）—— item_count 是请求项个数；address 是字节地址；db 只在 area 为 0x84/0x85 时非零，其余区域一律 0", layout: s7_read_var, func_code: 4, code_width: 1, variants: [normal, boundary, exception], params: {area: {type: integer, minimum: 1, maximum: 135, default: 132}, db: {type: integer, minimum: 0, maximum: 65535, default: 1}, address: {type: integer, minimum: 0, maximum: 2097151, default: 0}, count: {type: integer, minimum: 1, maximum: 8, default: 4}, transport_size: {type: integer, minimum: 1, maximum: 32, default: 2}, item_count: {type: integer, minimum: 1, maximum: 8, default: 2}}}
+  - {name: s7.write_var_multi, summary: "写多个变量（Job，功能码 0x05）—— item_count 是请求项个数；address 是字节地址；db 只在 area 为 0x84/0x85 时非零，其余区域一律 0", layout: s7_write_var, func_code: 5, code_width: 1, variants: [normal, boundary, exception], params: {area: {type: integer, minimum: 1, maximum: 135, default: 132}, db: {type: integer, minimum: 0, maximum: 65535, default: 1}, address: {type: integer, minimum: 0, maximum: 2097151, default: 0}, count: {type: integer, minimum: 1, maximum: 8, default: 4}, transport_size: {type: integer, minimum: 1, maximum: 32, default: 2}, item_count: {type: integer, minimum: 1, maximum: 8, default: 2}, data: {type: array, items: {type: integer, minimum: 0, maximum: 255}, minItems: 1, maxItems: 8, default: [1, 2, 3, 4]}}}
+  # ---- Job 层：块传送（6 个）----
+  - {name: s7.request_download, summary: "请求下载块（Job，功能码 0x1A）—— 块地址是 `_0`+块类型+5 位块号+`P`；块类型缺省 0x41（DB 块，snap7 的块类型码），块号缺省 1", layout: s7_request_download, func_code: 26, code_width: 1, variants: [normal, boundary, exception], params: {block_type: {type: integer, minimum: 0, maximum: 255, default: 65}, block_number: {type: integer, minimum: 0, maximum: 99999, default: 1}}}
+  - {name: s7.download_block, summary: "下载块（Job，功能码 0x1B）—— 块地址是 `_0`+块类型+5 位块号+`P`；块类型缺省 0x41（DB 块），块号缺省 1", layout: s7_download_block, func_code: 27, code_width: 1, variants: [normal, boundary, exception], params: {block_type: {type: integer, minimum: 0, maximum: 255, default: 65}, block_number: {type: integer, minimum: 0, maximum: 99999, default: 1}}}
+  - {name: s7.download_ended, summary: "下载结束（Job，功能码 0x1C）—— 块地址是 `_0`+块类型+5 位块号+`P`；块类型缺省 0x41（DB 块），块号缺省 1", layout: s7_download_ended, func_code: 28, code_width: 1, variants: [normal, boundary, exception], params: {block_type: {type: integer, minimum: 0, maximum: 255, default: 65}, block_number: {type: integer, minimum: 0, maximum: 99999, default: 1}}}
+  - {name: s7.start_upload, summary: "开始上传（Job，功能码 0x1D）—— 块地址是 `_0`+块类型+5 位块号+`A`；块类型缺省 0x41（DB 块），块号缺省 1", layout: s7_start_upload, func_code: 29, code_width: 1, variants: [normal, boundary, exception], params: {block_type: {type: integer, minimum: 0, maximum: 255, default: 65}, block_number: {type: integer, minimum: 0, maximum: 99999, default: 1}}}
+  - {name: s7.upload, summary: "上传块内容（Job，功能码 0x1E）—— upload_id 是开始上传应答给出的上传 ID（snap7 服务端给 1）", layout: s7_upload, func_code: 30, code_width: 1, variants: [normal, boundary, exception], params: {upload_id: {type: integer, minimum: 0, maximum: 255, default: 1}}}
+  - {name: s7.end_upload, summary: "结束上传（Job，功能码 0x1F）—— upload_id 是开始上传应答给出的上传 ID（snap7 服务端给 1）", layout: s7_end_upload, func_code: 31, code_width: 1, variants: [normal, boundary, exception], params: {upload_id: {type: integer, minimum: 0, maximum: 255, default: 1}}}
+  # ---- Job 层：PI 服务与建立通信（3 个）----
+  - {name: s7.plc_control, summary: "PLC 控制 PI 服务（Job，功能码 0x28）—— 参数块第 8-9 字节是固定常量 FD00H（snap7 的热启动/冷启动/压缩/拷贝四个参数块里它都一字不差是 `fd 00`；跟在其后的字节才是启动类型：热启动 0x00、冷启动 0x02）。本仓全大端，故字段值写成 0xFD00，编码出来正好是 `fd 00`。这是常量，不要改。⚠️ **登记在案的例外**：PI 服务的参数块在 snap7 里有 16/18/20/22 四种长度（取决于服务类型与程序块名），本仓只产**热启动**形态（20 字节）；该操作没有可变的参数维度（唯一那个参数是常量），因此它的**边界变体与正常变体产出相同的帧** —— 这是已知且登记在案的例外，不是生成器缺陷", layout: s7_plc_control, func_code: 40, code_width: 1, variants: [normal, boundary, exception], params: {pi_block_count: {type: integer, minimum: 64768, maximum: 64768, default: 64768}}}
+  - {name: s7.plc_stop, summary: "PLC 停止（Job，功能码 0x29）—— PI 服务 `P_PROGRAM`", layout: s7_plc_stop, func_code: 41, code_width: 1, variants: [normal, exception], params: {}}
+  - {name: s7.setup_communication, summary: "建立通信（Job，功能码 0xF0）—— 协商双方的 AMQ 与 PDU 长度（缺省取 snap7 的 1/1/480）", layout: s7_setup_communication, func_code: 240, code_width: 1, variants: [normal, boundary, exception], params: {max_amq_caller: {type: integer, minimum: 0, maximum: 65535, default: 1}, max_amq_callee: {type: integer, minimum: 0, maximum: 65535, default: 1}, pdu_length: {type: integer, minimum: 0, maximum: 65535, default: 480}}}
+  # ---- USERDATA 层（11 个）----
+  # 组 0x01（Programmer）与 0x02（Cyclic Data）**没有子功能号** —— snap7 的
+  # `S7UserDataSubfunction` 只给了 0x03/0x04/0x05/0x07 四组，本仓不支持那两组
+  # （`s7.py` 的 `USERDATA_UNSUPPORTED_GROUPS`）。
+  - {name: s7.read_var_userdata, summary: "USERDATA 组 0x04（SZL）/ 子功能 0x01（Read SZL）—— 规格 §5 原写的组 0x01（Programmer）在 snap7 的 S7UserDataSubfunction（s7protocol.py 第 56-74 行）里没有任何子功能号，造不出合法参数块，故替换为 SZL 组；SZL ID 缺省 0x0011（模块顺序号/固件版本）", layout: s7_userdata_szl, func_code: 1025, code_width: 2, variants: [normal, boundary, exception], params: {szl_id: {type: integer, minimum: 0, maximum: 65535, default: 17}, szl_index: {type: integer, minimum: 0, maximum: 65535, default: 0}}}
+  - {name: s7.read_szl, summary: "USERDATA 组 0x04（SZL）/ 子功能 0x01（Read SZL）—— 读系统状态列表；SZL ID 缺省 0x0011（模块顺序号/固件版本，snap7 的 get_order_code 读的就是它），索引缺省 0", layout: s7_userdata_szl, func_code: 1025, code_width: 2, variants: [normal, boundary, exception], params: {szl_id: {type: integer, minimum: 0, maximum: 65535, default: 17}, szl_index: {type: integer, minimum: 0, maximum: 65535, default: 0}}}
+  - {name: s7.system_state, summary: "USERDATA 组 0x04（SZL）/ 子功能 0x01（Read SZL）—— 读系统状态；SZL ID 缺省 0x0424（CPU 运行状态），索引缺省 0。⚠️ 规格勘误：§5 第 16 行原写的子功能 0x02（System State）在 snap7 侧**没有请求构造器**（`S7UserDataSubfunction.SYSTEM_STATE` 定义了却无请求构造器使用），且 tshark 4.4.14 会把子功能 0x02 解成 Message service 而判 Malformed；故改用组 0x04 / 子功能 0x01 + SZL ID 0x0424，依据是 snap7 的 `get_cpu_state` 实际走 `read_szl(0x0424, 0)`。本操作与 `s7.read_szl` 共享功能码 0x0401，靠 SZL ID 区分", layout: s7_userdata_system_state, func_code: 1025, code_width: 2, variants: [normal, boundary, exception], params: {szl_id: {type: integer, minimum: 0, maximum: 65535, default: 1060}, szl_index: {type: integer, minimum: 0, maximum: 65535, default: 0}}}
+  - {name: s7.list_blocks, summary: "USERDATA 组 0x03（Block Info）/ 子功能 0x01（List All）—— 列出全部块", layout: s7_userdata_list_blocks, func_code: 769, code_width: 2, variants: [normal, exception], params: {}}
+  - {name: s7.list_blocks_of_type, summary: "USERDATA 组 0x03（Block Info）/ 子功能 0x02（List Blocks Of Type）—— 按块类型列出块；块类型缺省 0x41（DB 块）", layout: s7_userdata_list_blocks_of_type, func_code: 770, code_width: 2, variants: [normal, boundary, exception], params: {block_type: {type: integer, minimum: 0, maximum: 255, default: 65}}}
+  - {name: s7.block_info, summary: "USERDATA 组 0x03（Block Info）/ 子功能 0x03（Block Info）—— 读单个块的信息；块类型缺省 0x41（DB 块），块号缺省 1（线上是 5 位 ASCII 块号）", layout: s7_userdata_block_info, func_code: 771, code_width: 2, variants: [normal, boundary, exception], params: {block_type: {type: integer, minimum: 0, maximum: 255, default: 65}, block_number: {type: integer, minimum: 0, maximum: 99999, default: 1}}}
+  - {name: s7.set_password, summary: "USERDATA 组 0x05（Security）/ 子功能 0x01（Set Session Password）—— 设置会话口令（口令缺省 \"a\"，8 字节编码由适配器按 snap7 的 encode_password 做）", layout: s7_userdata_set_password, func_code: 1281, code_width: 2, variants: [normal, boundary, exception], params: {password: {type: integer, minimum: 32, maximum: 126, default: 97}}}
+  - {name: s7.clear_password, summary: "USERDATA 组 0x05（Security）/ 子功能 0x02（Clear Session Password）—— 清除会话口令", layout: s7_userdata_clear_password, func_code: 1282, code_width: 2, variants: [normal, exception], params: {}}
+  - {name: s7.get_clock, summary: "USERDATA 组 0x07（Clock）/ 子功能 0x01（Get Clock）—— 读 PLC 时钟", layout: s7_userdata_get_clock, func_code: 1793, code_width: 2, variants: [normal, exception], params: {}}
+  - {name: s7.set_clock, summary: "USERDATA 组 0x07（Clock）/ 子功能 0x02（Set Clock）—— 设置 PLC 时钟（参数是十进制分量，年份缺省 90 = 1990，S7 的两位年 90..99 即 1990..1999；10 字节 BCD 时刻由适配器拼）", layout: s7_userdata_set_clock, func_code: 1794, code_width: 2, variants: [normal, boundary, exception], params: {year: {type: integer, minimum: 0, maximum: 99, default: 90}, month: {type: integer, minimum: 1, maximum: 12, default: 1}, day: {type: integer, minimum: 1, maximum: 31, default: 1}, hour: {type: integer, minimum: 0, maximum: 23, default: 0}, minute: {type: integer, minimum: 0, maximum: 59, default: 0}, second: {type: integer, minimum: 0, maximum: 59, default: 0}}}
+  - {name: s7.read_multi_szl, summary: "USERDATA 组 0x04（SZL）/ 子功能 0x01（Read SZL）—— 一个请求只带一个 SZL ID（snap7 的读 SZL 请求结构），多 SZL 由多个请求组成；SZL ID 缺省 0x0011（模块顺序号/固件版本）", layout: s7_userdata_szl, func_code: 1025, code_width: 2, variants: [normal, boundary, exception], params: {szl_id: {type: integer, minimum: 0, maximum: 65535, default: 17}, szl_index: {type: integer, minimum: 0, maximum: 65535, default: 0}}}

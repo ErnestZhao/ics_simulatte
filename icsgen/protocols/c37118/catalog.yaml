@@ -1,0 +1,306 @@
+# IEEE C37.118（Synchrophasor，协议名 c37118）的操作目录。
+#
+# 线上层次是 **公共头(6) ⊃ 时间标签(8) ⊃ 体（按帧型分派）⊃ CRC(2)**：公共头
+# 与时间标签在 `framing.py`，体在 `layouts.py`，本目录只声明「哪些操作、
+# 各用哪张体布局、参数落在什么区间」。
+#
+# ## func_code 在本协议里承载两种编号
+#
+#   · 帧型操作（DATA / HEADER / CONFIG-1 / CONFIG-2）：`func_code` 是
+#     **帧型**（`synphasor.frtype`，0/1/2/3），它是 `sync` 第二字节的高四位，
+#     宽度 1 字节（`code_width: 1`）；
+#   · 命令操作：`func_code` 是 **16 位命令字**（`synphasor.command`，
+#     1/2/3/4/5/6/8），`code_width: 2`。命令字由适配器写进体里，本目录不再
+#     单独开一个 `command` 参数 —— 同一个数在两个地方声明是两份事实源，
+#     场景改参数改不掉它，不如只留 `func_code` 一处。
+#
+# ## 为什么没有 CONFIG-3
+#
+# 帧型 5（Configuration Frame 2011）在 tshark 4.4 上只导出 15 个字段、
+# **载荷不深解**（实测五种布局猜想全部失败：派生名块、CMDWORD、时标
+# 分辨率……它一个都不切）。产一份「第三方读不出来」的帧没有对拍价值，
+# 所以本仓只产 CONFIG-1 / CONFIG-2，`get_config_frame_3`（命令 0x0006）是
+# 唯一提到 2011 配置帧的操作 —— 它是一条命令，不是那份配置帧本身。
+#
+# ## 为什么所有操作都是单向的
+#
+# C37.118 是发布流：PMU 把 DATA / CONFIG / HEADER 帧**推**给数据中心，
+# 数据中心把命令推回去，两侧都没有「请求—应答」的配对字段（帧里没有
+# 事务号，靠 idcode + 时标关联）。适配器的 `build_response` 因此恒返回
+# None，场景里每条操作都写 `expect_response: false`。「主站发 get_config_
+# frame_2、PMU 回一份 CONFIG-2」在数据集里表现成**相邻的两条操作**，而不
+# 是一条操作的 request/response —— 命令的应答是另一帧型的帧，那是另一个
+# 操作（这条口径同样写在 `inspect.py` 的 `direction` 说明里）。
+#
+# ## 形状参数不参与边界（本目录最重要的一条纪律）
+#
+# `cfgdatfw` 与三个计数（`num_phasors` / `num_analog` / `num_digital`）、
+# 命令帧的 `extended_bytes` 一起装在 `layouts.SHAPE_PARAMS` 里，适配器构造
+# `maxima` 时把它们剔掉 —— 于是 boundary 只顶**内容值**（相量读数、转换
+# 因子、时标……），不顶**形状**。
+#
+# ⚠️ 理由不是「帧会太大」，而是 **DATA 帧的规模由同会话那份 CONFIG 决定**：
+# 让 DATA 的 boundary 顶到 16 个相量而 CONFIG 仍声明 3 个，两边就对不上了。
+#
+# ✅ 实测后果（tshark 4.4.14，逐例跑过「DATA 比 CONFIG 大（5/2/2 对 3/1/1）」
+# 与「DATA 比 CONFIG 小（1/0/0 对 3/1/1）」两种错配）：tshark 发现体长度与
+# CONFIG 算出的规模不符时**整帧不深解** —— `synphasor.phasor` /
+# `analog_value` / `digital_status_word` 一个都不导，只留原始 `synphasor.data`；
+# 而且**不报任何 expert**（既没 Bad checksum 也没 Malformed）。
+#
+# 所以后果不是「念错」而是「念不了」：一次边界变体就能让整份数据集里看不
+# 到任何测量值，边界想顶的那些数值全部白搭 —— 这是协议知识而不是内核策略。
+#
+# ## 参数区间与缺省值的来由
+#
+#   · 缺省形状 3 相量 / 1 模拟量 / 1 数字状态字 + `cfgdatfw: 2`（相量 32 位
+#     浮点、其余 16 位整数、直角坐标）。✅ 实测语料里的三档格式字是
+#     0x0007（`1PMU_UDP`：极坐标 + 相量与模拟量浮点）、0x0006
+#     （`1PMU_TCP`）与 0x000F（`C37118/` 那五份）。本仓缺省不照抄任何一份，
+#     取 0x0002 的理由是**可解释性**：直角坐标下 `phasor_real` 与
+#     `phasor_imag` 两个参数各自对应一对字节，极坐标时同一对字节被念成
+#     「幅值 ∠ 相角」，两个参数就说不清了；三个计数的上界（16 / 8 / 4）
+#     是「还能一眼看完」的规模，不是协议上限；
+#   · 相量 / 模拟量 / 频率的数值参数按**工程序数**给，区间 ±32768..32767 ——
+#     16 位格式下它就是 raw 整数，32 位格式下适配器按 `struct.pack(">f")`
+#     转成 IEEE-754 位模式（内核 `FIELD_SIZES` 没有浮点类型，与 HART-IP
+#     的浮点同处理）。顶到 32767 时浮点格式念 32767.0，仍然是个可解释的
+#     边界值，不会像 0xFFFFFFFF 那样念成 `NaN`；
+#   · `conversion_factor` 缺省 1220（=1.22e-3，实测 `1PMU_UDP` 的三个相量
+#     因子逐字就是 0x000004c4；`1PMU_TCP` 用的则是 0x00000001），上界
+#     0xFFFFFFFF 是字段本身的宽度；`digital_mask` 一并对称；
+#   · `fnom` 0=60Hz / 1=50Hz，⚠️ tshark 只读 bit0，高位一概不看（✅ 实测
+#     `synphasor.conf.fnom`：0x0001→True、0x0003→True、0x0000→False、
+#     0x0100→False，四例都不报 expert；本仓因此把区间钉在 0..1而不是 0..65535，
+#     免得产出自带一堆 tshark 看不见的位）；
+#   · `cfgcnt` 上界 60（规范里 1..60 是「多少秒后恢复默认配置」，0 表示
+#     这份配置一直有效），`fom` 是每秒帧数（50/60 最常见）；
+#     ✅ 实测 boundary 顶格的两条念法：`cfgcnt` 顶到 60 仍念
+#     `Configuration change count: 60`（不报错，60 就是它的上界）；`fom` 顶到
+#     0xFFFF 时 bit15=1 把字段切到「每 y 秒一帧」模式，树里念
+#     `Rate of transmission: 1 frame per 1 second(s)`，而
+#     `-e synphasor.rate_of_transmission` 按有符号给 -1 —— 同一字段的两种读法，
+#     不是帧错了；
+#   · ⚠️ **CONFIG 体尾三个字段（FNOM / CFGCNT / NOMDATA）本仓都是 uint16**：
+#     规范正文里前两个各 1 字节，但 tshark 4.4 与本仓全部语料都按两个 16 位字 +
+#     16 位速率读 —— ✅ 实测语料 `1PMU_UDP` 那份 CONFIG-2 的体尾 6 字节是
+#     `000100010032`（fnom=1 / cfgcnt=1 / fom=50，大端），与本仓
+#     `config_frame_2` normal 的体尾**逐字节相同**。照规范正文把它们写成 1 字节
+#     会让整帧少 2 字节、tshark 从 CFGDATFW 往后的读数全串位；
+#   · `station_name` 是本仓第一个字符串参数：定长 16 字节、**空格填充**，
+#     超长由 `layouts.station_name_bytes` 截断（2011 版的变长派生名不产）。
+#     ⚠️ 两层各管一头：场景参数先过 jsonschema 的 `maxLength: 16`（✅ 实测 26
+#     字符的站名在 `load_scenario` 就被拒），所以截断只在**直接调适配器**时
+#     生效（实测：`0123456789ABCDEFGHIJKLMNOPQRST` 进帧后 tshark 念成
+#     `Station #1: "0123456789ABCDEF"`，不报 expert）；
+#   · `soc` 缺省 1217606479 = 2008-08-01 16:01:19 UTC（`1PMU_TCP` 那份语料是
+#     2008-08-01 下午的抓包，本仓取同一天的一个整秒），钉成常量而不是取
+#     当前时间 —— 同一场景两次生成必须逐字节相同；
+#   · `fracsec` 缺省 500000（TIMEBASE=1000000 时 tshark 念 500.000 毫秒，
+#     与语料 `1PMU_UDP` 的 TIMEBASE 逐字相同）；
+#   · `timeqal` 是**整字节直给**而不是四个位参数：位表在
+#     `framing.build_time_quality` 与 `inspect.py` 里都有，再造一份参数就是
+#     第三份事实源；缺省 0（时钟锁定、无闰秒）—— ✅ 实测九份语料里它只有
+#     0x00 与 0x0f 两个取值，四个闰秒位从未被置过（本仓曾钉过 0x20，错）；
+#   · `version` 只给 1 与 2（tshark 的两张值表）。⚠️ 实测两个版本号下所有
+#     读数完全一致 —— 2011 追加的时标扩展字段这个 dissector 不认，本仓
+#     因此恒按 8 字节时间标签产帧。
+#
+# ## DATA 的 FLAGS：九个位参数，不是一个字
+#
+# `data_frame` 的九个 flags 参数（`status` / `sync` / `sorting` / `trigger` /
+# `cfgchange` / `data_modified` / `pmu_tq` / `t_unlock` / `trigger_reason`）
+# 由适配器经 `layouts.build_data_flags` 拼成那个 uint16，**不开 `flags`
+# 参数**：开了就有「参数给 0xC000、位参数给 status=0」这种自相矛盾的场景。
+# 区间取各位的真实值域（`status` 0..3、`pmu_tq` 0..7、`t_unlock` 0..3、
+# `trigger_reason` 0..15），上界即 tshark 值表里最后一个有名字的码。
+#
+# ## 变体口径
+#
+#   · `data_frame` 给三个：boundary 顶内容值，**exception 把 FLAGS 的
+#     `status` 置 3（PMU error, do not use values）并置 `sync`=1** ——
+#     实测这两个位是 C37.118 唯一的「数据不可信」通道，tshark 给出
+#     `Data Error flag set` 与 `PMU not sync flag set` 两条 expert；
+#   · 帧型操作里 HEADER / CONFIG 没有出错位，只给 normal / boundary；
+#   · 命令操作给 normal / **illegal_fc**：非法命令码在 C37.118 里的形态是
+#     「保留码」，适配器把命令字改写成 `adapter.RESERVED_COMMAND_CODE =
+#     0x0007`（实测写保留码 tshark 只念 `Command: reserved codes (0x0007)`，
+#     不报 expert —— 它没有「未知命令」这个概念，这正是保留码的含义）。
+#
+# ⚠️ 命令操作不给 boundary：除了 `extended_frame` 的 `extended_bytes`
+# （形状参数）以外它们没有任何可顶的标量，给一个「与 normal 逐字节相同」
+# 的 boundary 只会让覆盖条目数虚高。
+#
+# 畸形帧不来自本目录：坏 frsize / 坏 CRC 由变异规则负责
+# （`mutation.yaml`，四个概念全部静态声明，本目录**没有** `mutation.py`，
+# registry 因此不传 whitelist_loader —— 与 dnp3 同、与 hartip/fins 不同）。
+
+protocol: c37118
+transports: [tcp, udp]
+operations:
+  # ---- 发布帧（PMU → 数据中心）----
+  - name: c37118.data_frame
+    summary: "DATA 帧：测量值本体（相量块 + 频率 + 频率变化率 + 模拟量块 + 数字状态字），规模取自同会话那份 CONFIG，帧内不自描述"
+    layout: data
+    func_code: 0
+    code_width: 1
+    variants: [normal, boundary, exception]
+    params:
+      # 帧级旋钮（公共头与时间标签），五个操作集合共用同一份区间与缺省值 ——
+      # YAML 锚点在这里不是省事，是**防止十二个条目各写一份漂移的缺省值**
+      idcode: &knob_idcode {type: integer, minimum: 0, maximum: 65535, default: 241}
+      soc: &knob_soc {type: integer, minimum: 0, maximum: 4294967295, default: 1217606479}
+      fracsec: &knob_fracsec {type: integer, minimum: 0, maximum: 16777215, default: 500000}
+      timeqal: &knob_timeqal {type: integer, minimum: 0, maximum: 255, default: 0}
+      version: &knob_version {type: integer, minimum: 1, maximum: 2, default: 1}
+      # 形状（boundary 不顶，见文件头「形状参数不参与边界」）
+      cfgdatfw: {type: integer, minimum: 0, maximum: 15, default: 2}
+      num_phasors: {type: integer, minimum: 1, maximum: 16, default: 3}
+      num_analog: {type: integer, minimum: 0, maximum: 8, default: 1}
+      num_digital: {type: integer, minimum: 0, maximum: 4, default: 1}
+      # 内容
+      phasor_real: {type: integer, minimum: -32768, maximum: 32767, default: 10}
+      phasor_imag: {type: integer, minimum: -32768, maximum: 32767, default: 5}
+      analog_value: {type: integer, minimum: -32768, maximum: 32767, default: 1000}
+      digital_word: {type: integer, minimum: 0, maximum: 65535, default: 65535}
+      frequency_deviation: {type: integer, minimum: -32768, maximum: 32767, default: 10}
+      frequency_change_rate: {type: integer, minimum: -32768, maximum: 32767, default: 0}
+      # FLAGS 的九个位（适配器拼成 uint16，帧里没有 flags 这个参数名）
+      status: {type: integer, minimum: 0, maximum: 3, default: 0}
+      sync: {type: integer, minimum: 0, maximum: 1, default: 0}
+      sorting: {type: integer, minimum: 0, maximum: 1, default: 0}
+      trigger: {type: integer, minimum: 0, maximum: 1, default: 0}
+      cfgchange: {type: integer, minimum: 0, maximum: 1, default: 0}
+      data_modified: {type: integer, minimum: 0, maximum: 1, default: 0}
+      pmu_tq: {type: integer, minimum: 0, maximum: 7, default: 0}
+      t_unlock: {type: integer, minimum: 0, maximum: 3, default: 0}
+      trigger_reason: {type: integer, minimum: 0, maximum: 15, default: 0}
+
+  - name: c37118.header_frame
+    summary: "HEADER 帧：STS + SIZE + CMD 三个 16 位字。⚠️ tshark 4.4 一个都不深解（整段落进 synphasor.data），本仓照规范产、预览按自己的字段名展示"
+    layout: header
+    func_code: 1
+    code_width: 1
+    variants: [normal, boundary]
+    params:
+      idcode: *knob_idcode
+      soc: *knob_soc
+      fracsec: *knob_fracsec
+      timeqal: *knob_timeqal
+      version: *knob_version
+      status: {type: integer, minimum: 0, maximum: 65535, default: 0}
+      frame_size: {type: integer, minimum: 0, maximum: 65535, default: 1}
+      command: {type: integer, minimum: 0, maximum: 65535, default: 4}
+
+  - name: c37118.config_frame_1
+    summary: "CONFIG-1 帧（2005 版配置）：TIMEBASE + 站名 + 通道名 + 转换因子 + 额定频率 + 传输率，自描述，后面的 DATA 帧按它给的规模解"
+    layout: config_1
+    func_code: 2
+    code_width: 1
+    variants: [normal, boundary]
+    params: &config_params
+      idcode: *knob_idcode
+      soc: *knob_soc
+      fracsec: *knob_fracsec
+      timeqal: *knob_timeqal
+      version: *knob_version
+      cfgdatfw: {type: integer, minimum: 0, maximum: 15, default: 2}
+      num_phasors: {type: integer, minimum: 1, maximum: 16, default: 3}
+      num_analog: {type: integer, minimum: 0, maximum: 8, default: 1}
+      num_digital: {type: integer, minimum: 0, maximum: 4, default: 1}
+      timebase: {type: integer, minimum: 1, maximum: 16777215, default: 1000000}
+      station_name: {type: string, maxLength: 16, default: "Qoder PMU"}
+      idcode_data_source: {type: integer, minimum: 0, maximum: 65535, default: 241}
+      conversion_factor: {type: integer, minimum: 0, maximum: 4294967295, default: 1220}
+      digital_mask: {type: integer, minimum: 0, maximum: 4294967295, default: 0}
+      fnom: {type: integer, minimum: 0, maximum: 1, default: 1}
+      cfgcnt: {type: integer, minimum: 0, maximum: 60, default: 1}
+      fom: {type: integer, minimum: 1, maximum: 65535, default: 50}
+
+  - name: c37118.config_frame_2
+    summary: "CONFIG-2 帧（2011 版配置）：结构与 CONFIG-1 逐字节相同，实测 tshark 只多导出一个 fracsec_ms（2011 的派生名块与 CMDWORD 它都不切）"
+    layout: config_2
+    func_code: 3
+    code_width: 1
+    variants: [normal, boundary]
+    params: *config_params
+
+  # ---- 命令帧（数据中心 → PMU，命令字在体里，帧型恒为 4）----
+  - name: c37118.data_transmission_off
+    summary: "命令 0x0001 data transmission off：让 PMU 停止发布 DATA 帧"
+    layout: command
+    func_code: 1
+    code_width: 2
+    variants: [normal, illegal_fc]
+    transports: [tcp]
+    params: &command_params
+      idcode: *knob_idcode
+      soc: *knob_soc
+      fracsec: *knob_fracsec
+      timeqal: *knob_timeqal
+      version: *knob_version
+      extended_bytes: {type: integer, minimum: 0, maximum: 16, default: 0}
+
+  - name: c37118.data_transmission_on
+    summary: "命令 0x0002 data transmission on：让 PMU 恢复发布 DATA 帧"
+    layout: command
+    func_code: 2
+    code_width: 2
+    variants: [normal, illegal_fc]
+    transports: [tcp]
+    params: *command_params
+
+  - name: c37118.get_header_frame
+    summary: "命令 0x0003 send HDR frame：要一份 HEADER 帧"
+    layout: command
+    func_code: 3
+    code_width: 2
+    variants: [normal, illegal_fc]
+    transports: [tcp]
+    params: *command_params
+
+  - name: c37118.get_config_frame_1
+    summary: "命令 0x0004 send CFG-1 frame：要一份 2005 版配置帧"
+    layout: command
+    func_code: 4
+    code_width: 2
+    variants: [normal, illegal_fc]
+    transports: [tcp]
+    params: *command_params
+
+  - name: c37118.get_config_frame_2
+    summary: "命令 0x0005 send CFG-2 frame：要一份 2011 版配置帧（PMU 实际回的仍是本仓那张 CONFIG-2 表）"
+    layout: command
+    func_code: 5
+    code_width: 2
+    variants: [normal, illegal_fc]
+    transports: [tcp]
+    params: *command_params
+
+  - name: c37118.get_config_frame_3
+    summary: "命令 0x0006 send CFG-3 frame：要一份扩展配置帧。⚠️ 本仓不产帧型 5（tshark 不深解它的载荷），这条命令只是它的触发入口"
+    layout: command
+    func_code: 6
+    code_width: 2
+    variants: [normal, illegal_fc]
+    transports: [tcp]
+    params: *command_params
+
+  - name: c37118.extended_frame
+    summary: "命令 0x0008 extended frame：命令字之后带 4 字节 CMDWORD（自定义位域 + 用户数据），tshark 念成 Extended frame data"
+    layout: command
+    func_code: 8
+    code_width: 2
+    variants: [normal, illegal_fc]
+    transports: [tcp]
+    params:
+      idcode: *knob_idcode
+      soc: *knob_soc
+      fracsec: *knob_fracsec
+      timeqal: *knob_timeqal
+      version: *knob_version
+      # ⚠️ 只有这一个操作把尾缀打开：CMDWORD 是 0x0008 的专属字段，别的
+      # 命令帧多写四字节 tshark 只会把它们归进 synphasor.data。布局缺省是
+      # 0（`layouts.PARAM_DEFAULTS`），这里的 4 是一次**有意的按操作覆盖**，
+      # tests/test_c37118_catalog.py 把它登记成唯一的例外。
+      extended_bytes: {type: integer, minimum: 0, maximum: 16, default: 4}

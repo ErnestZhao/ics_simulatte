@@ -9,6 +9,9 @@ frames=[单帧] 形式即可，语义与多帧一致。
 
 帧序列的约定是「请求在前、应答在后」：成对规则产生的新帧一律追加在
 末尾，这样请求帧与应答帧的位置不会漂移，产物才能与源产物一一对应。
+
+规则本身与协议无关：改长度字段、改功能码这类动作对任何协议都一样，
+协议相关的是「哪个字节是哪个字段」—— 那由协议声明的字段白名单给出。
 """
 
 from __future__ import annotations
@@ -17,11 +20,15 @@ import random
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
+from ..codec.mutation import MutationWhitelist
+
 #: 规则作用于会话的首帧
-FrameRule = Callable[[bytes, random.Random], bytes | None]
+FrameRule = Callable[[bytes, random.Random, "MutationWhitelist | None"], bytes | None]
 
 #: 规则作用于整段会话，返回变异后的帧序列
-SessionRule = Callable[[Sequence[bytes], random.Random], Sequence[bytes] | None]
+SessionRule = Callable[
+    [Sequence[bytes], random.Random, "MutationWhitelist | None"], Sequence[bytes] | None
+]
 
 
 @dataclass(frozen=True)
@@ -43,7 +50,9 @@ def _different_value(current: int, rng: random.Random, candidates: Sequence[int]
     return rng.choice([value for value in candidates if value != current])
 
 
-def _bit_flip(data: bytes, rng: random.Random) -> bytes | None:
+def _bit_flip(
+    data: bytes, rng: random.Random, _whitelist: MutationWhitelist | None
+) -> bytes | None:
     if not data:
         return None
     buf = bytearray(data)
@@ -53,7 +62,9 @@ def _bit_flip(data: bytes, rng: random.Random) -> bytes | None:
     return bytes(buf)
 
 
-def _byte_flip(data: bytes, rng: random.Random) -> bytes | None:
+def _byte_flip(
+    data: bytes, rng: random.Random, _whitelist: MutationWhitelist | None
+) -> bytes | None:
     if not data:
         return None
     buf = bytearray(data)
@@ -61,7 +72,9 @@ def _byte_flip(data: bytes, rng: random.Random) -> bytes | None:
     return bytes(buf)
 
 
-def _byte_set(data: bytes, rng: random.Random) -> bytes | None:
+def _byte_set(
+    data: bytes, rng: random.Random, _whitelist: MutationWhitelist | None
+) -> bytes | None:
     if not data:
         return None
     buf = bytearray(data)
@@ -70,49 +83,88 @@ def _byte_set(data: bytes, rng: random.Random) -> bytes | None:
     return bytes(buf)
 
 
-def _truncate(data: bytes, rng: random.Random) -> bytes | None:
+def _truncate(
+    data: bytes, rng: random.Random, _whitelist: MutationWhitelist | None
+) -> bytes | None:
     if len(data) < 2:
         return None
     return data[: rng.randrange(1, len(data))]
 
 
-def _extend_garbage(data: bytes, rng: random.Random) -> bytes | None:
+def _extend_garbage(
+    data: bytes, rng: random.Random, _whitelist: MutationWhitelist | None
+) -> bytes | None:
     extra = bytes(rng.randrange(256) for _ in range(rng.randrange(1, 16)))
     return data + extra
 
 
-def _length_field_corrupt(data: bytes, rng: random.Random) -> bytes | None:
-    """篡改 Modbus MBAP 头的长度字段（第 4-5 字节）。"""
-    if len(data) < 6:
+def _set_field(
+    data: bytes,
+    rng: random.Random,
+    whitelist: MutationWhitelist | None,
+    concept: str,
+    width: int | None = None,
+) -> bytes | None:
+    """把白名单里某个概念的字段改成另一个值。
+
+    概念在当前协议上不存在、或字段在帧里放不下时返回 None（规则不适用）。
+    width 只改字段的前若干字节 —— 功能码类字段只动低位那一个字节。
+
+    候选集是 ``range(min_value, limit)`` —— ``min_value`` 是取值下界，
+    **含**下界（``min_value`` 本身就是合法候选）。
+    """
+    if whitelist is None:
         return None
+    located = whitelist.locate(concept, data)
+    if located is None:
+        return None
+    offset, field_width, endian = located
+    target_width = field_width if width is None else min(width, field_width)
+    if offset < 0 or offset + field_width > len(data):
+        return None
+    limit = 1 << (8 * target_width)
+    # 写回的是前 target_width 个字节 —— 候选必须真的改掉这几个字节，
+    # 否则「变异」与原帧无异，引擎会当作「没有变化」丢弃。字段宽度等于写入
+    # 宽度时，这与「排除原值」等价。
+    original = data[offset : offset + target_width]
+    # 下界**含**min_value 本身 —— 白名单里的 min_value 是「允许取到的最小值」。
+    candidates = [
+        value
+        for value in range(whitelist.min_value(concept), limit)
+        if value.to_bytes(target_width, endian) != original
+    ]
+    if not candidates:
+        return None
+    new_value = rng.choice(candidates)
     buf = bytearray(data)
-    current = int.from_bytes(buf[4:6], "big")
-    value = _different_value(current, rng, range(0x10000))
-    buf[4:6] = value.to_bytes(2, "big")
+    buf[offset : offset + target_width] = new_value.to_bytes(target_width, endian)
     return bytes(buf)
 
 
-def _func_code_corrupt(data: bytes, rng: random.Random) -> bytes | None:
-    """篡改功能码字节。"""
-    if not data:
-        return None
-    buf = bytearray(data)
-    buf[0] = _different_value(buf[0], rng, range(1, 256))
-    return bytes(buf)
+def _length_field_corrupt(
+    data: bytes, rng: random.Random, whitelist: MutationWhitelist | None
+) -> bytes | None:
+    """篡改长度字段（位置由协议白名单声明）。"""
+    return _set_field(data, rng, whitelist, "length")
 
 
-def _address_corrupt(data: bytes, rng: random.Random) -> bytes | None:
-    """篡改地址字段（第 2-3 字节）。"""
-    if len(data) < 4:
-        return None
-    buf = bytearray(data)
-    current = int.from_bytes(buf[2:4], "big")
-    value = _different_value(current, rng, range(0x10000))
-    buf[2:4] = value.to_bytes(2, "big")
-    return bytes(buf)
+def _func_code_corrupt(
+    data: bytes, rng: random.Random, whitelist: MutationWhitelist | None
+) -> bytes | None:
+    """篡改服务码字节（位置由协议白名单声明）。"""
+    return _set_field(data, rng, whitelist, "code", width=1)
 
 
-def _value_extreme(data: bytes, rng: random.Random) -> bytes | None:
+def _address_corrupt(
+    data: bytes, rng: random.Random, whitelist: MutationWhitelist | None
+) -> bytes | None:
+    """篡改地址字段（位置由协议白名单声明）。"""
+    return _set_field(data, rng, whitelist, "address")
+
+
+def _value_extreme(
+    data: bytes, rng: random.Random, _whitelist: MutationWhitelist | None
+) -> bytes | None:
     """把某字节置为极值。"""
     if not data:
         return None
@@ -122,12 +174,20 @@ def _value_extreme(data: bytes, rng: random.Random) -> bytes | None:
     return bytes(buf)
 
 
-def _crc_corrupt(data: bytes, rng: random.Random) -> bytes | None:
-    """破坏尾部 CRC 字节。"""
-    if len(data) < 3:
+def _crc_corrupt(
+    data: bytes, rng: random.Random, whitelist: MutationWhitelist | None
+) -> bytes | None:
+    """破坏帧尾校验字段的最后一个字节（位置由协议白名单声明）。"""
+    if whitelist is None:
+        return None
+    located = whitelist.locate("crc", data)
+    if located is None:
+        return None
+    offset, width, _endian = located
+    if offset < 1 or offset + width > len(data):
         return None
     buf = bytearray(data)
-    buf[-1] ^= 0xFF
+    buf[offset + width - 1] ^= 0xFF
     return bytes(buf)
 
 
@@ -138,10 +198,14 @@ def _single_frame(rule: FrameRule) -> SessionRule:
     对合法请求的正常应答。
     """
 
-    def apply(frames: Sequence[bytes], rng: random.Random) -> Sequence[bytes] | None:
+    def apply(
+        frames: Sequence[bytes],
+        rng: random.Random,
+        whitelist: MutationWhitelist | None,
+    ) -> Sequence[bytes] | None:
         if not frames:
             return None
-        mutated = rule(frames[0], rng)
+        mutated = rule(frames[0], rng, whitelist)
         if mutated is None:
             return None
         return [mutated, *frames[1:]]
@@ -149,7 +213,9 @@ def _single_frame(rule: FrameRule) -> SessionRule:
     return apply
 
 
-def _duplicate_replay(frames: Sequence[bytes], rng: random.Random) -> Sequence[bytes] | None:
+def _duplicate_replay(
+    frames: Sequence[bytes], rng: random.Random, _whitelist: MutationWhitelist | None
+) -> Sequence[bytes] | None:
     """重放：在会话末尾把首帧原样再发一次。
 
     客户端拿到应答后重放同一请求，是重放攻击的典型形态。首帧追加到末尾
@@ -162,7 +228,9 @@ def _duplicate_replay(frames: Sequence[bytes], rng: random.Random) -> Sequence[b
     return [*frames, frames[0]]
 
 
-def _interleave_frames(frames: Sequence[bytes], rng: random.Random) -> Sequence[bytes] | None:
+def _interleave_frames(
+    frames: Sequence[bytes], rng: random.Random, _whitelist: MutationWhitelist | None
+) -> Sequence[bytes] | None:
     """交错：前两帧的字节轮流出现，合并成一帧。
 
     交错破坏了两帧的边界，合并后的帧不再能拆回请求与应答，其余帧原样

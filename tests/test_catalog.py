@@ -3,7 +3,7 @@
 import pytest
 import yaml
 
-from icsgen.spec.catalog import Catalog, load_catalog
+from icsgen.spec.catalog import Catalog, OperationEntry, load_catalog
 from icsgen.spec.loader import (
     ScenarioError,
     ScenarioOperationModel,
@@ -222,6 +222,123 @@ def test_validate_operations_returns_operations(tmp_path):
     assert len(operations) == 1
     assert operations[0].params == {"quantity": 3}
     assert operations[0].tier is Tier.LEGIT
+
+
+def test_load_catalog_reads_per_operation_transports(tmp_path):
+    """catalog.yaml 里可以逐操作声明传输 —— PROFINET 的每个操作只在一种传输上。"""
+    content = {
+        "protocol": "demo",
+        "transports": ["l2", "udp"],
+        "operations": [
+            {"name": "demo.l2_op", "layout": "x", "variants": ["normal"], "transports": ["l2"]},
+            {"name": "demo.any_op", "layout": "x", "variants": ["normal"]},
+        ],
+    }
+    path = _write(tmp_path, "catalog.yaml", content)
+    catalog = load_catalog(path)
+    assert catalog.get("demo.l2_op").transports == ["l2"]
+    assert catalog.get("demo.any_op").transports is None
+    # l2_op 只算 1 条；any_op 按全局两个传输算 2 条
+    assert catalog.coverage_count() == 3
+
+
+def test_coverage_count_uses_each_operation_s_own_transports():
+    """操作声明了自己的传输时，按它算 —— 否则 84 会被乘成 168。"""
+    catalog = Catalog(
+        protocol="pnio",
+        transports=("l2", "udp"),
+        operations={
+            "a": OperationEntry(name="a", layout="x", variants=["normal"], transports=["l2"]),
+            "b": OperationEntry(name="b", layout="x", variants=["normal"]),
+        },
+    )
+    # a 声明 l2（1 条）；b 没声明，按目录的两个传输算（2 条）
+    assert catalog.coverage_count() == 3
+
+
+def test_coverage_count_counts_each_declared_transport():
+    """一个 op 声明两个传输时按 2 条算。"""
+    catalog = Catalog(
+        protocol="demo",
+        transports=("l2", "udp"),
+        operations={
+            "a": OperationEntry(name="a", layout="x", variants=["normal"], transports=["l2", "udp"]),
+        },
+    )
+    assert catalog.coverage_count() == 2
+
+
+def test_load_catalog_rejects_transport_outside_catalog(tmp_path):
+    """op 声明的传输必须是目录全局传输的子集。
+
+    传输名写错时覆盖条目数不会失真（只看 len），错误会一路留到生成阶段
+    才炸 —— 那时堆栈指向生成器而不是 catalog。
+    """
+    content = {
+        "protocol": "demo",
+        "transports": ["l2", "udp"],
+        "operations": [
+            {"name": "demo.typo_op", "layout": "x", "variants": ["normal"], "transports": ["upd"]},
+        ],
+    }
+    path = _write(tmp_path, "catalog.yaml", content)
+    with pytest.raises(ValueError) as excinfo:
+        load_catalog(path)
+    message = str(excinfo.value)
+    assert "demo.typo_op" in message
+    assert "upd" in message
+
+
+def test_load_catalog_rejects_empty_transports(tmp_path):
+    """空列表不等于「未声明」—— 它会让覆盖条目数静默少算。
+
+    「忘写」这条路已经被 YAML 里裸写 `transports:`（解析成 None）覆盖，
+    所以空列表只能是错误。
+    """
+    content = {
+        "protocol": "demo",
+        "transports": ["l2", "udp"],
+        "operations": [
+            {"name": "demo.empty_op", "layout": "x", "variants": ["normal"], "transports": []},
+        ],
+    }
+    path = _write(tmp_path, "catalog.yaml", content)
+    with pytest.raises(ValueError) as excinfo:
+        load_catalog(path)
+    assert "demo.empty_op" in str(excinfo.value)
+
+
+def test_load_catalog_rejects_duplicate_transports(tmp_path):
+    """重复的传输会重复计数，把覆盖条目数静默抬高。"""
+    content = {
+        "protocol": "demo",
+        "transports": ["l2", "udp"],
+        "operations": [
+            {"name": "demo.dup_op", "layout": "x", "variants": ["normal"], "transports": ["l2", "l2"]},
+        ],
+    }
+    path = _write(tmp_path, "catalog.yaml", content)
+    with pytest.raises(ValueError) as excinfo:
+        load_catalog(path)
+    assert "demo.dup_op" in str(excinfo.value)
+
+
+def test_load_catalog_accepts_bare_transports_key(tmp_path):
+    """YAML 里裸写 `transports:`（冒号后无值）是「未声明」，不是错误。"""
+    p = tmp_path / "catalog.yaml"
+    p.write_text(
+        "protocol: demo\n"
+        "transports: [l2, udp]\n"
+        "operations:\n"
+        "  - name: demo.bare_op\n"
+        "    layout: x\n"
+        "    variants: [normal]\n"
+        "    transports:\n",
+        encoding="utf-8",
+    )
+    catalog = load_catalog(p)
+    assert catalog.get("demo.bare_op").transports is None
+    assert catalog.coverage_count() == 2
 
 
 def test_validate_operations_context_appears_in_message(tmp_path):

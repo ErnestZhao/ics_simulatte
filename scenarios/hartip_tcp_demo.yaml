@@ -1,0 +1,84 @@
+name: hartip_tcp_demo
+description: HART-IP 演示场景（TCP 5094），覆盖三条写命令与两类 Error 报文，含边界与异常语义
+# HART-IP 的 TCP 与 UDP 载体**同构到一字节都不差**：没有 FINS 那种包装层，也没有
+# 长度前缀 —— 一个 TCP 段就是一个完整报文，自定界靠头里第 6-7 字节的 msg_length
+# （它数的是**整帧长度含头**，不是净荷）。所以这个场景只是把 UDP 场景没放下的
+# 两类操作（写命令、Error 报文）挪到 TCP 上跑，载荷与 UDP 上一模一样。
+# 开头建会话、结尾关会话，是为了让这条流读起来像一次真会话：透明段的命令必须先
+# 有会话才能转发（真帧里第一个报文就是 Session Initiate Request）。
+# ⚠️ 两类 Error 报文（session_initiate_error / pass_through_error）是设备自己发出的
+# 错误通知，前面没有等待应答的请求，故 expect_response 关掉 —— 适配器的
+# build_response 对它们本就返回 None。
+transport:
+  kind: tcp
+  src_ip: 10.0.0.5
+  dst_ip: 10.0.0.9
+  dport: 5094
+operations:
+  # ---- 建会话：透明段命令的前置条件 ----
+  # 请求带网关要求的 30000 ms，应答回自己的 60000 ms（真帧那一对）
+  - op: hartip.session_initiate
+    variant: normal
+
+  # ---- 写命令：请求与应答同形，参数在请求侧 ----
+  # 命令 6 写轮询地址：请求 2 字节（轮询地址 + 环路电流模式），应答原样回显
+  - op: hartip.write_poll_address
+    params: {poll_address: 12, loop_current_mode: 4}
+    variant: normal
+  # 命令 7 设环路电流 / 突发模式：请求只有 1 字节模式码，
+  # tshark 不解这条请求（给一个 Payload），应答才按命令 6 那张表解出 2 字节
+  - op: hartip.set_burst_mode
+    params: {loop_current_mode: 1}
+    variant: normal
+  # 命令 19 写最终组件号：请求与应答都是 3 字节 ASCII，与命令 16 共用一张表
+  - op: hartip.write_final_assembly_number
+    variant: normal
+
+  # ---- Error 报文：设备主动通知，无人应答 ----
+  # 建会话失败：message_type 3 + message_id 回指 0，体是 1 字节会话错误码
+  - op: hartip.session_initiate_error
+    params: {error_code: 1}
+    variant: normal
+    expect_response: false
+  # 命令转发失败：与上面同一编码家族，只是 message_id 回指 3
+  - op: hartip.pass_through_error
+    params: {error_code: 1}
+    variant: normal
+    expect_response: false
+
+  # ---- 边界 ----
+  # 边界：轮询地址顶到 15、环路电流模式顶到 7（I 类 / 本安型的组合上限）
+  - op: hartip.write_poll_address
+    variant: boundary
+  # 边界：模式码顶到 7
+  - op: hartip.set_burst_mode
+    variant: boundary
+  # 边界：会话错误码顶到 2（Service unavailable）
+  - op: hartip.session_initiate_error
+    variant: boundary
+    expect_response: false
+  - op: hartip.pass_through_error
+    variant: boundary
+    expect_response: false
+
+  # ---- 异常 ----
+  # 异常：写命令被拒 → 响应码 3（Write protection enabled），
+  # 命令数据的形状与正常变体完全一致，tshark 照样逐字段念出来
+  - op: hartip.write_poll_address
+    variant: exception
+  - op: hartip.set_burst_mode
+    variant: exception
+  - op: hartip.write_final_assembly_number
+    variant: exception
+  # 异常：Error 报文自己出错 —— 会话层的异常变体不降级（它本身就是错误通知），
+  # 只是错误码换成另一个值
+  - op: hartip.session_initiate_error
+    variant: exception
+    expect_response: false
+  - op: hartip.pass_through_error
+    variant: exception
+    expect_response: false
+
+  # ---- 关会话：收尾，体必须为空 ----
+  - op: hartip.session_close
+    variant: normal

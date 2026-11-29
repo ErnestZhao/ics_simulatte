@@ -49,7 +49,8 @@ def encapsulate(
 ) -> bytes:
     """把协议帧封装为链路字节。
 
-    kind 为 serial 时直接返回原始字节（串口链路无 IP/TCP 封装）。
+    kind 为 serial 时直接返回原始字节（串口链路无 IP/TCP 封装）；
+    kind 为 l2 时只封装 Ethernet II 头（可选带 Dot1Q 标签），不带 IP/TCP/UDP。
     """
     if transport.kind == "serial":
         return payload
@@ -57,6 +58,17 @@ def encapsulate(
     ether = Ether(src=transport.mac_src, dst=transport.mac_dst)
     ip = IP(src=transport.src_ip, dst=transport.dst_ip)
     sport = transport.sport if transport.sport is not None else DEFAULT_SOURCE_PORT
+
+    if transport.kind == "l2":
+        # 二层帧：只有 Ethernet II 头 —— PROFINET 的 RT/DCP/PTCP 直接跑在
+        # 以太网上，不带 IP/TCP/UDP 封装。
+        ether = Ether(src=transport.mac_src, dst=transport.mac_dst, type=transport.ether_type)
+        if transport.vlan_id is not None:
+            ether = Ether(src=transport.mac_src, dst=transport.mac_dst, type=0x8100)
+            # 内层 EtherType 必须显式带上：载荷是裸字节时 scapy 不会 bind
+            # Dot1Q.type，漏了会让 PROFINET 层（0x8892）彻底失去可解码性。
+            ether = ether / Dot1Q(vlan=transport.vlan_id, type=transport.ether_type)
+        return bytes(ether / payload)
 
     if transport.kind == "tcp":
         layer = TCP(sport=sport, dport=transport.dport, seq=seq, ack=ack, flags=flags)

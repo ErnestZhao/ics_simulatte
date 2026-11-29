@@ -1,0 +1,62 @@
+# ENIP / CIP 的操作目录。
+#
+# 每个条目声明操作名、所用布局、服务码与可用变体。服务码的宽度由
+# code_width 给出：封装层命令是 2 字节（ENIP 命令），CIP 服务是 1 字节。
+#
+# 带参数的操作类型有三个变体（normal / boundary / exception），无参数的
+# 只有两个（normal / exception）—— 16×3 + 32×2 = 112 条覆盖条目。
+protocol: enip
+transports: [tcp]
+operations:
+  # ---- ENIP 封装层命令（6 个）----
+  - {name: enip.list_services, summary: 列出协议支持的服务, layout: enip_list_services, func_code: 4, code_width: 2, variants: [normal, exception], params: {}}
+  - {name: enip.list_identity, summary: 列出设备身份, layout: enip_list_identity, func_code: 99, code_width: 2, variants: [normal, exception], params: {}}
+  - {name: enip.list_interfaces, summary: 列出接口, layout: enip_list_interfaces, func_code: 100, code_width: 2, variants: [normal, exception], params: {}}
+  - {name: enip.register_session, summary: 注册会话, layout: enip_register_session, func_code: 101, code_width: 2, variants: [normal, exception], params: {}}
+  - {name: enip.unregister_session, summary: 注销会话, layout: enip_unregister_session, func_code: 102, code_width: 2, variants: [normal, exception], params: {}}
+  - {name: enip.send_rr_data, summary: 发送请求-响应数据（承载 CIP 消息）, layout: enip_send_rr_data, func_code: 111, code_width: 2, variants: [normal, boundary, exception], params: {cip_service: {type: integer, minimum: 1, maximum: 127, default: 14}, class_id: {type: integer, minimum: 0, maximum: 255, default: 1}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  # ---- CIP 通用服务（23 个）----
+  - {name: enip.get_attributes_all, summary: 读全部属性, layout: cip_no_data, func_code: 1, variants: [normal, exception], params: {}}
+  - {name: enip.set_attributes_all, summary: 写全部属性, layout: cip_no_data, func_code: 2, variants: [normal, exception], params: {}}
+  - {name: enip.get_attribute_single, summary: 读单个属性, layout: cip_read_attribute, func_code: 14, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}, attribute_id: {type: integer, minimum: 0, maximum: 65535, default: 7}}}
+  - {name: enip.set_attribute_single, summary: 写单个属性, layout: cip_write_attribute, func_code: 16, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}, attribute_id: {type: integer, minimum: 0, maximum: 65535, default: 7}, value: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  - {name: enip.reset, summary: 复位, layout: cip_no_data, func_code: 5, variants: [normal, exception], params: {}}
+  - {name: enip.start, summary: 启动, layout: cip_no_data, func_code: 6, variants: [normal, exception], params: {}}
+  - {name: enip.stop, summary: 停止, layout: cip_no_data, func_code: 7, variants: [normal, exception], params: {}}
+  - {name: enip.create, summary: 创建对象, layout: cip_no_data, func_code: 8, variants: [normal, exception], params: {}}
+  - {name: enip.delete, summary: 删除对象, layout: cip_no_data, func_code: 9, variants: [normal, exception], params: {}}
+  - {name: enip.multiple_service_request, summary: 多服务请求, layout: cip_no_data, func_code: 10, variants: [normal, exception], params: {}}
+  - {name: enip.apply_attributes, summary: 应用属性, layout: cip_no_data, func_code: 13, variants: [normal, exception], params: {}}
+  - {name: enip.get_attribute_single_set, summary: 读一组单项属性, layout: cip_get_attribute_list, func_code: 32, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  - {name: enip.set_attribute_single_set, summary: 写一组单项属性, layout: cip_set_attribute_list, func_code: 33, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  - {name: enip.get_attribute_single_all, summary: 读全部单项属性, layout: cip_get_attribute_list, func_code: 34, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  - {name: enip.set_attribute_single_all, summary: 写全部单项属性, layout: cip_set_attribute_list, func_code: 35, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  - {name: enip.enter_set_attribute_mode, summary: 进入属性设置模式, layout: cip_no_data, func_code: 36, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  - {name: enip.exit_set_attribute_mode, summary: 退出属性设置模式, layout: cip_no_data, func_code: 37, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  - {name: enip.start_application, summary: 启动应用, layout: cip_no_data, func_code: 38, variants: [normal, exception], params: {}}
+  - {name: enip.start_session, summary: 启动会话, layout: cip_no_data, func_code: 39, variants: [normal, exception], params: {}}
+  - {name: enip.start_session_all, summary: 启动全部会话, layout: cip_no_data, func_code: 40, variants: [normal, exception], params: {}}
+  - {name: enip.get_instance_attribute_list, summary: 读实例属性列表, layout: cip_get_attribute_list, func_code: 41, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  - {name: enip.set_instance_attribute_list, summary: 写实例属性列表, layout: cip_set_attribute_list, func_code: 42, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  - {name: enip.get_instance_attribute_list_all, summary: 读实例全部属性列表, layout: cip_get_attribute_list, func_code: 43, variants: [normal, boundary, exception], params: {class_id: {type: integer, minimum: 0, maximum: 255, default: 2}, instance_id: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  # ---- CIP 标签服务（4 个）----
+  - {name: enip.read_tag, summary: 读标签, layout: cip_tag_read, func_code: 76, variants: [normal, boundary, exception], params: {tag_type: {type: integer, minimum: 0, maximum: 65535, default: 13}, tag_id: {type: integer, minimum: 0, maximum: 4294967295, default: 1}}}
+  - {name: enip.write_tag, summary: 写标签, layout: cip_tag_write, func_code: 77, variants: [normal, boundary, exception], params: {tag_type: {type: integer, minimum: 0, maximum: 65535, default: 13}, tag_id: {type: integer, minimum: 0, maximum: 4294967295, default: 1}, tag_value: {type: integer, minimum: 0, maximum: 65535, default: 1}}}
+  - {name: enip.read_modify_write_tag, summary: 读改写标签, layout: cip_tag_rmw, func_code: 78, variants: [normal, boundary, exception], params: {tag_type: {type: integer, minimum: 0, maximum: 65535, default: 13}, tag_id: {type: integer, minimum: 0, maximum: 4294967295, default: 1}, mask: {type: integer, minimum: 0, maximum: 4294967295, default: 4294967295}, or_mask: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, and_mask: {type: integer, minimum: 0, maximum: 4294967295, default: 0}}}
+  - {name: enip.write_tag_structured, summary: 写标签（结构化，ODVA 0x4F）, layout: cip_tag_rmw, func_code: 79, variants: [normal, exception], params: {}}
+  # ---- CIP 连接管理器服务（15 个）----
+  - {name: enip.forward_open, summary: 建立连接, layout: cip_forward_open, func_code: 84, variants: [normal, boundary, exception], params: {priority_tick: {type: integer, minimum: 0, maximum: 255, default: 10}, timeout_ticks: {type: integer, minimum: 0, maximum: 255, default: 5}, oep_conn_id: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, t2o_conn_id: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, connection_serial: {type: integer, minimum: 0, maximum: 65535, default: 0}, vendor_id: {type: integer, minimum: 0, maximum: 65535, default: 1}, originator_serial: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, timeout_multiplier: {type: integer, minimum: 0, maximum: 255, default: 1}, oep_rpi: {type: integer, minimum: 0, maximum: 4294967295, default: 49152}}}
+  - {name: enip.forward_close, summary: 关闭连接（合成码 0x60 = CM_Forward_Close_Synthetic）, layout: cip_cm_no_data, func_code: 96, variants: [normal, exception], params: {}}
+  - {name: enip.unconnected_send, summary: 非连接发送, layout: cip_unconnected_send, func_code: 82, variants: [normal, exception], params: {}}
+  - {name: enip.unconnected_send_rru, summary: 非连接发送（RRU）, layout: cip_cm_no_data, func_code: 97, variants: [normal, exception], params: {}}
+  - {name: enip.set_config_parameter, summary: 写配置参数, layout: cip_cm_no_data, func_code: 98, variants: [normal, exception], params: {}}
+  - {name: enip.get_config_parameter, summary: 读配置参数, layout: cip_cm_no_data, func_code: 99, variants: [normal, exception], params: {}}
+  - {name: enip.cim_list_identity, summary: CIM 列出设备身份, layout: cip_cm_no_data, func_code: 100, variants: [normal, exception], params: {}}
+  - {name: enip.cim_list_services, summary: CIM 列出协议服务, layout: cip_cm_no_data, func_code: 101, variants: [normal, exception], params: {}}
+  - {name: enip.cim_list_interfaces, summary: CIM 列出接口, layout: cip_cm_no_data, func_code: 102, variants: [normal, exception], params: {}}
+  - {name: enip.cim_register_session, summary: CIM 注册会话, layout: cip_cm_no_data, func_code: 103, variants: [normal, exception], params: {}}
+  - {name: enip.cim_unregister_session, summary: CIM 注销会话, layout: cip_cm_no_data, func_code: 104, variants: [normal, exception], params: {}}
+  - {name: enip.cim_list_identity_all, summary: CIM 列出全部设备身份, layout: cip_cm_no_data, func_code: 105, variants: [normal, exception], params: {}}
+  - {name: enip.cim_list_interfaces_all, summary: CIM 列出全部接口, layout: cip_cm_no_data, func_code: 106, variants: [normal, exception], params: {}}
+  - {name: enip.close_forward_open, summary: 关闭已建立的连接, layout: cip_cm_no_data, func_code: 107, variants: [normal, exception], params: {}}
+  - {name: enip.unconnected_send_common, summary: 非连接发送（通用版本）, layout: cip_unconnected_send, func_code: 108, variants: [normal, exception], params: {}}

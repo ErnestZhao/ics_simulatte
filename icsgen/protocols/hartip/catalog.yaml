@@ -1,0 +1,115 @@
+# HART-IP（IEC 62764-1 / HART 7 over IP）的操作目录。
+#
+# HART-IP 把一条 HART 命令帧原样塞进 IP 报文：**头(8) ⊃ 体 ⊃ 透明段**。
+# 头与透明段的骨架由 `framing.py` 负责，命令数据（透明段里 command 与
+# word_count 之后那段）由 `layouts.py` 逐字段拼装。
+#
+# ## func_code 在本协议里承载两种编号
+#
+#   · Pass Through 操作（`message_id = 3`）：`func_code` 是 **HART 命令号**
+#     （0 / 1 / 2 / 3 / 6 / 7 / 8 / 9 / 12 / 13 / 14 / 15 / 16 / 19 / 20 /
+#     38 / 48），1 字节（`code_width: 1`）；
+#   · 会话层与错误操作：没有命令号可给，`func_code` 是 **message_id**
+#     （0 Session Initiate、1 Session Close、2 Keep Alive、3 Pass Through），
+#     它决定 tshark 把这条报文念成 "Session Initiate Error" 还是
+#     "Pass Through Error"。
+#
+# ## TCP 与 UDP 只差端口，不差一个字节
+#
+# 这是 HART-IP 与 FINS 最大的结构差别：FINS/TCP 要套一层 `"FINS" + length`
+# 包装层，HART-IP 的 TCP 载体（RFC/规范里的缺省端口 5094）**不套任何东西** ——
+# 一个 TCP 段就是一条 HART-IP 报文。所以本目录 23 个操作两种传输全给，
+# 载荷完全同构，差别只在 `ctx.transport` 决定的目的端口。
+#
+# ## 为什么这些命令、这些长度
+#
+# 命令集合与 word_count 全部来自两份抓包的逐字段对拍：
+# datasets/pcap-samples/hart/hart_ip.pcap（一次完整的 HART-IP 会话：
+# 建会话 → 9 条 Pass Through → 保活 → 关会话）与
+# datasets/pcap-samples/wireshark-tests/hartip_coverage.pcap（dissector 的
+# 覆盖样本，同一命令往往给出 5\ 8\ 11 好几种 word_count）。判据是**该长度
+# 能否被完整分解**：覆盖抓包短的那些长度 tshark 一律退化成一个 `Payload`
+# 字段，只有被逐个字段念出来的那个长度才是本仓该产的。字段宽度本身是问
+# tshark 问出来的（填 0x30 起递增的标记字节，看它每个字段读到什么值），
+# 记在 `layouts.py` 的模块 docstring 里。
+#
+# ⚠️ Wireshark 4.4 **不带** HART 命令名的值表（`tshark -G values` 里
+# `hart_ip.*` 只有 message_type / message_id / master_type / error_code /
+# frame_type / physical_layer / address_type 七张表）。所以操作名里的命令
+# 语义按 HART 规范命名，而**字节形状一律以 tshark 的分解为准** —— 两者
+# 冲突时（例如命令 13 的描述符规范写 12 字节、dissector 只切 10 字节）
+# 取后者，并在 `layouts.py` 里逐处标注。
+#
+# ## 参数区间与缺省值的来由
+#
+#   · `address` 缺省 0x264E0000D2 —— 真帧里那台 Rosemount 的唯一地址
+#     （厂商前缀 0x264E + 设备 ID 0x0000D2）；`address_type: 0`（轮询地址，
+#     1 字节）时这个数装不进去 —— tshark 的 `hart_ip.pt.short_addr` 只念低
+#     5 位，故轮询形态下只接受 ≤ 31 的值（burst_publish 就把上界写成 31），
+#     否则回落到 `ctx.unit_id`，落在 0/0xFF 这类「未指定」值上就给 0x01
+#     （覆盖抓包里的轮询地址），与 DNP3 的 unit_id 回落约定同口径；
+#   · `preambles` / `expansion_count` 是透明段的两处可选填充，缺省 0 ——
+#     真帧在 IP 载波上不需要前导。它们的存在是为了让 command / address /
+#     checksum 的**字节位置随帧形态漂移**，从而逼着变异白名单按帧解析
+#     （见 `mutation.py`），而不是抄一个固定偏移；
+#   · 4 字节 HART 浮点（`pv` / `sv` / `tv` / `qv` / 各类 limit / range /
+#     damping）按 **IEEE-754 单精度的位模式**建模成整数，上界取 255.0 的
+#     位模式 0x437F0000 而不是 0xFFFFFFFF —— 内核没有浮点类型，而全 F 会
+#     被 tshark 念成 `NaN`，那是一个坏传感器，不是一个可解释的边界值；
+#   · `inactivity_close_timer` 上界 600000 毫秒（10 分钟）：真帧回过
+#     30000 与 60000，再大就没有实际意义了；
+#   · `poll_address` 上界 15、`loop_current_mode` 上界 7 —— HART 的轮询地址
+#     域是 0..15，环路电流模式是 3 位编码；
+#   · 日期三件套（`day` / `month` / `year`）取 18 / 11 / 26，与真帧的
+#     「月/日/年」排列一起写在 `layouts.py` 里。
+#
+# ## 变体口径
+#
+# 带可顶标量的操作给三个变体（normal / boundary / exception），只带字节串
+# 或压根没有参数的给 normal / exception。
+#
+# ⚠️ **HART-IP 的可顶标量绝大多数在应答侧**（读类命令的请求是空体，
+# word_count 为 0）。内核 `plan_variant` 的 boundary 只顶 `layout.request`
+# 里出现的参数，所以应答侧的顶格由适配器自己做（`adapter._response_values`）——
+# 这是本协议对内核唯一的一处补位，写在适配器而不是改内核。
+#
+# 异常变体的形态按层分三种，都保持各自的形状干净：
+#   · Pass Through → 应答的 `response_code` 取该命令最可能回的错误码
+#     （命令 6/7/19 这类写命令给「越界」，读命令给「设备不在服务状态」，
+#     见 `adapter.EXCEPTION_CODES`）；
+#   · 会话层（建会话 / 保活 / 关会话）→ **应答降级成 Error 报文**
+#     （message_type 3，体是 1 字节 error_code），这是 HART-IP 表达
+#     「这个会话请求做不了」的唯一通道；
+#   · 错误报文自身 → 换用 message_type 15（历史编码）。tshark 与 3 同样
+#     按 Error 解，两者语义相同、编码不同，正是「同一故障的两种线上形态」。
+
+protocol: hartip
+transports: [tcp, udp]
+operations:
+  # ---- 会话层（message_id 0 / 1 / 2）与错误报文（message_type 3 / 15）----
+  - {name: hartip.session_initiate, summary: "建立会话（Session Initiate）：体是主站类型 1 字节 + 不活动超时 4 字节，缺省定时器取真帧的 30000 ms", layout: session_initiate, func_code: 0, code_width: 1, variants: [normal, boundary, exception], params: {host_type: {type: integer, minimum: 0, maximum: 1, default: 1}, inactivity_close_timer: {type: integer, minimum: 0, maximum: 600000, default: 30000}}}
+  - {name: hartip.keep_alive, summary: "保活（Keep Alive）：体恒空，带体就是 tshark 眼里的 Unexpected message body", layout: empty, func_code: 2, code_width: 1, variants: [normal, exception], params: {}}
+  - {name: hartip.session_close, summary: "关会话（Session Close）：体恒空", layout: empty, func_code: 1, code_width: 1, variants: [normal, exception], params: {}}
+  - {name: hartip.session_initiate_error, summary: "建会话失败（Error 报文，message_id 回指 0）：体是 1 字节会话错误码", layout: error_body, func_code: 0, code_width: 1, variants: [normal, boundary, exception], params: {error_code: {type: integer, minimum: 0, maximum: 2, default: 1}}}
+  - {name: hartip.pass_through_error, summary: "命令转发失败（Error 报文，message_id 回指 3）：与建会话失败同一编码家族，只是回指的报文不同", layout: error_body, func_code: 3, code_width: 1, variants: [normal, boundary, exception], params: {error_code: {type: integer, minimum: 0, maximum: 2, default: 1}}}
+  # ---- 通用命令（0 / 1 / 2 / 3）：现场最常见的四条轮询 ----
+  - {name: hartip.read_device_type, summary: "命令 0 读设备类型：应答 24 字节（扩展码、设备类型、四个版本号、设备 ID 3 字节、配置改变计数 2 字节、厂商 ID、设备档案）", layout: read_device_type, func_code: 0, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, expansion_code: {type: integer, minimum: 0, maximum: 255, default: 254}, device_type: {type: integer, minimum: 0, maximum: 65535, default: 9806}, universal_revision: {type: integer, minimum: 0, maximum: 255, default: 7}, manufacturer_id: {type: integer, minimum: 0, maximum: 65535, default: 38}, device_profile: {type: integer, minimum: 0, maximum: 255, default: 132}}}
+  - {name: hartip.read_primary_variable, summary: "命令 1 读主变量：应答 7 字节（单位 1 + 浮点值 4）", layout: read_primary_variable, func_code: 1, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, pv_units: {type: integer, minimum: 0, maximum: 255, default: 3}, pv: {type: integer, minimum: 0, maximum: 1132396544, default: 1112014848}}}
+  - {name: hartip.read_loop_current, summary: "命令 2 读环路电流与百分比量程：应答 10 字节，两个浮点", layout: read_loop_current, func_code: 2, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, pv_loop_current: {type: integer, minimum: 0, maximum: 1132396544, default: 1082130432}, pv_percent_range: {type: integer, minimum: 0, maximum: 1132396544, default: 1112014848}}}
+  - {name: hartip.read_dynamic_variables, summary: "命令 3 读四个动态变量：应答 26 字节（电流 + 四组单位/值）", layout: read_dynamic_variables, func_code: 3, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, pv_units: {type: integer, minimum: 0, maximum: 255, default: 3}, pv: {type: integer, minimum: 0, maximum: 1132396544, default: 1112014848}, sv: {type: integer, minimum: 0, maximum: 1132396544, default: 1112014848}, tv: {type: integer, minimum: 0, maximum: 1132396544, default: 1092616192}, qv: {type: integer, minimum: 0, maximum: 1132396544, default: 1092616192}}}
+  # ---- 突发模式：同一条命令 3，但由设备单向发布，没有应答 ----
+  - {name: hartip.burst_publish, summary: "命令 3 突发发布（message_type Publish、帧类型 BACK、轮询地址）：设备单向广播动态变量，真机不给应答", layout: read_dynamic_variables, func_code: 3, code_width: 1, variants: [normal, boundary], params: {address: {type: integer, minimum: 0, maximum: 31, default: 1}, address_type: {type: integer, minimum: 0, maximum: 1, default: 0}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, pv: {type: integer, minimum: 0, maximum: 1132396544, default: 1112014848}, sv: {type: integer, minimum: 0, maximum: 1132396544, default: 1112014848}, tv: {type: integer, minimum: 0, maximum: 1132396544, default: 1092616192}, qv: {type: integer, minimum: 0, maximum: 1132396544, default: 1092616192}}}
+  # ---- 组态写入（6 / 7 / 19）：唯一一组请求带数据的命令 ----
+  - {name: hartip.write_poll_address, summary: "命令 6 写轮询地址：请求 2 字节（地址 + 环路电流模式），应答原样回显这 2 字节", layout: write_poll_address, func_code: 6, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, poll_address: {type: integer, minimum: 0, maximum: 15, default: 1}, loop_current_mode: {type: integer, minimum: 0, maximum: 7, default: 4}}}
+  - {name: hartip.set_burst_mode, summary: "命令 7 设环路电流 / 突发模式：请求 1 字节模式码（tshark 不解这条请求，给 Payload），应答按命令 6 那张表解出 2 字节", layout: set_burst_mode, func_code: 7, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, loop_current_mode: {type: integer, minimum: 0, maximum: 7, default: 4}}}
+  - {name: hartip.read_classifications, summary: "命令 8 读四个变量的分类码：应答 6 字节", layout: read_classifications, func_code: 8, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, pv_classification: {type: integer, minimum: 0, maximum: 255, default: 10}, sv_classification: {type: integer, minimum: 0, maximum: 255, default: 10}, tv_classification: {type: integer, minimum: 0, maximum: 255, default: 10}, qv_classification: {type: integer, minimum: 0, maximum: 255, default: 10}}}
+  - {name: hartip.read_device_variable_statistics, summary: "命令 9 读变量统计（4 个槽位）：应答 39 字节 = 扩展状态 + 4×8 字节槽位 + 4 字节时间戳", layout: read_device_variable_statistics, func_code: 9, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, extended_device_status: {type: integer, minimum: 0, maximum: 255, default: 208}, slot0_value: {type: integer, minimum: 0, maximum: 1132396544, default: 1112014848}, slot1_value: {type: integer, minimum: 0, maximum: 1132396544, default: 1112014848}, slot2_value: {type: integer, minimum: 0, maximum: 1132396544, default: 1092616192}, slot3_value: {type: integer, minimum: 0, maximum: 1132396544, default: 1092616192}}}
+  - {name: hartip.read_message, summary: "命令 12 读设备信息文本：应答是 24 字节 ASCII，没有可顶的标量", layout: read_message, func_code: 12, code_width: 1, variants: [normal, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}}}
+  - {name: hartip.read_dynamic_device_variables, summary: "命令 13 读 Tag / 描述符 / 日期：应答 23 字节（Tag 8 + 描述符 10 + 日月年各 1）", layout: read_dynamic_device_variables, func_code: 13, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, day: {type: integer, minimum: 1, maximum: 31, default: 18}, month: {type: integer, minimum: 1, maximum: 12, default: 11}, year: {type: integer, minimum: 0, maximum: 99, default: 26}}}
+  - {name: hartip.read_transducer_calibration, summary: "命令 14 读换能器量程：应答 18 字节（序列号 3 + 单位 1 + 上/下限与最小量程各 4）", layout: read_transducer_calibration, func_code: 14, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, transducer_units: {type: integer, minimum: 0, maximum: 255, default: 3}, upper_transducer_limit: {type: integer, minimum: 0, maximum: 1132396544, default: 1132396544}, lower_transducer_limit: {type: integer, minimum: 0, maximum: 1132396544, default: 0}, minimum_span: {type: integer, minimum: 0, maximum: 1132396544, default: 1092616192}}}
+  - {name: hartip.read_lower_device_variables, summary: "命令 15 读量程下限与阻尼：应答 20 字节（报警选择/传递函数/单位各 1 + 上/下限与阻尼各 4 + 写保护等 3）", layout: read_lower_device_variables, func_code: 15, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, pv_alarm_selection: {type: integer, minimum: 0, maximum: 255, default: 0}, pv_transfer_function: {type: integer, minimum: 0, maximum: 255, default: 0}, range_units: {type: integer, minimum: 0, maximum: 255, default: 3}, pv_upper_range_value: {type: integer, minimum: 0, maximum: 1132396544, default: 1132396544}, pv_lower_range_value: {type: integer, minimum: 0, maximum: 1132396544, default: 0}, pv_damping_value: {type: integer, minimum: 0, maximum: 1132396544, default: 1065353216}, write_protect_code: {type: integer, minimum: 0, maximum: 255, default: 0}}}
+  - {name: hartip.read_final_assembly_number, summary: "命令 16 读最终组件号：应答 5 字节（3 字节组件号），tshark 只认这一种长度", layout: read_final_assembly_number, func_code: 16, code_width: 1, variants: [normal, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}}}
+  - {name: hartip.write_final_assembly_number, summary: "命令 19 写最终组件号：请求与应答同形（各 3 字节），tshark 用与命令 16 同一张表解", layout: write_final_assembly_number, func_code: 19, code_width: 1, variants: [normal, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}}}
+  - {name: hartip.read_long_device_tag, summary: "命令 20 读 32 字节长 Tag：真帧的请求是空体、应答回显 32 字节 Tag，本仓照此形状产", layout: read_long_device_tag, func_code: 20, code_width: 1, variants: [normal, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}}}
+  - {name: hartip.read_configuration_change_counter, summary: "命令 38 读配置改变计数器：应答 4 字节（计数器 2 字节）", layout: read_configuration_change_counter, func_code: 38, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, configuration_change_counter: {type: integer, minimum: 0, maximum: 65535, default: 2}}}
+  - {name: hartip.read_device_status, summary: "命令 48 读设备状态：应答 15 字节（厂商专用状态 6 + 扩展状态 + 工作模式 + 五个标准化状态字节）", layout: read_device_status, func_code: 48, code_width: 1, variants: [normal, boundary, exception], params: {address: {type: integer, minimum: 0, maximum: 1099511627775, default: 164517380306}, address_type: {type: integer, minimum: 0, maximum: 1, default: 1}, preambles: {type: integer, minimum: 0, maximum: 20, default: 0}, expansion_count: {type: integer, minimum: 0, maximum: 3, default: 0}, extended_device_status: {type: integer, minimum: 0, maximum: 255, default: 2}, device_operating_mode: {type: integer, minimum: 0, maximum: 255, default: 0}, standardized_status_0: {type: integer, minimum: 0, maximum: 255, default: 0}}}

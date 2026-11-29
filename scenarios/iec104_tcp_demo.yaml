@@ -1,0 +1,252 @@
+name: iec104_tcp_demo
+description: IEC 60870-5-104 演示场景（TCP 2404），覆盖 APCI 三种格式、站总查询、四类读、开关命令、三类设定点与站管理，含边界、异常与非法功能位组合
+# IEC 60870-5-104 是「跑在 TCP 上的 5-101 规约」：APCI 六字节（0x68 + 长度 +
+# 四个控制字节）套一条 ASDU，控制域的低两位选出 I / S / U 三种格式。本场景把
+# 一次真实的接入过程排在一条会话里：STARTDT → 总查询 → 读四类点 → 选择/执行
+# 开关命令 → 写设定点 → 时钟同步 → TESTFR → STOPDT。
+#
+# ⚠️ **端口必须是 2404**：本机 tshark 4.4 只有基于端口的 dissector，没有
+# heuristic —— 改成 5000 之类，整段字节只被当成 TCP 载荷，`iec60870_104.*`
+# 一个字段都导不出（实测，口径见 :mod:`icsgen.protocols.iec104.framing`）。
+#
+# ⚠️ **四条操作不该有应答**，写 `expect_response: false`：S 帧自己就是确认、
+# 不被确认；三条 `illegal_fc` 是未定义的功能位组合（0x0F / 0x17 / 0x47），真
+# 设备要么丢弃要么断链，**绝不会回 con** —— 回了就等于承认那是合法请求。工具
+# 对这三种组合照解不判畸形（实测），所以它们是「格式对、语义错」的合法载体。
+#
+# ⚠️ **总查询只回激活确认**：真设备是 ActCon + 一串 COT 20/21..36 的数据帧 +
+# ActTerm 三连，本仓受控站严格一问一答（理由是 live 的配对模型，见
+# :mod:`icsgen.protocols.iec104.server` 开头那节）。于是本场景里看不到「响应
+# 站总查询」那类带数据的 ASDU —— 那需要超发，会把后续每条操作的应答错位。
+#
+# ⚠️ 生成的数据集按 tier 切成两条真连接：`boundary` 与 `normal` 在 legit、
+# `exception` 与 `illegal_fc` 在 abnormal。abnormal 那条**不带 STARTDT 前导**
+# （受控站不强制，见 server「明确不做的事」第 2 条），否则那一条会话里剩下的
+# 全是「被拒于连接状态之外」的字节，看不出协议本身怎么拒绝。
+transport:
+  kind: tcp
+  src_ip: 192.168.1.10
+  dst_ip: 192.168.1.20
+  dport: 2404
+  session: full
+operations:
+  # ---- 接入：U 帧启动数据传输，tshark 念 `uframe: STARTDT act (1)` ----
+  - op: iec104.start_delivery
+    variant: normal
+  # 站总查询（C_IC_NA_1，QOI=20 全站）：tshark 念 `Type ID: Station interrogation (100)`
+  # 与 `CauseTx: Act (6)`，应答是同一 typeId 的 ActCon(7)
+  - op: iec104.general_interrogation
+    params: {qoi: 20}
+    variant: normal
+  # 分组总查询：QOI 取 1..16 的组号（本受控站只有组 1..4 有点，应答仍只有确认）
+  - op: iec104.interrogation_of_group
+    params: {qoi: 1}
+    variant: normal
+  # 计数量总查询（C_CI_NA_1）：QCC 的低 6 位 RQT=0 要所有累计量
+  - op: iec104.counter_interrogation
+    params: {qcc: 0}
+    variant: normal
+  # 读命令（C_RD_NA_1）：请求只给 IOA、COT=Req(5)，应答换成被读数据的类型
+  # —— 单点回 M_SP_NA_1(1)、双点回 M_DP_NA_1(3)、测量回 M_ME_NC_1(13)、
+  # 计数量回 M_IT_NA_1(15)。地址都取本受控站点表里的点。
+  - op: iec104.read_binary_input
+    params: {ioa: 10011}
+    variant: normal
+  - op: iec104.read_double_input
+    params: {ioa: 10102}
+    variant: normal
+  - op: iec104.read_measurement
+    params: {ioa: 13005}
+    variant: normal
+  - op: iec104.read_counter
+    params: {ioa: 15003}
+    variant: normal
+  # 开关命令的正规姿势：先 Select（SCO 的 bit7 = 1）再 Execute（bit7 = 0），
+  # 同一 IOA。tshark 只念 `ON/OFF` 与 `QU`，那一位得靠两个独立操作表达
+  - op: iec104.single_command_select
+    params: {ioa: 4500, sco: 129}
+    variant: normal
+  - op: iec104.single_command_execute
+    params: {ioa: 4500, sco: 1}
+    variant: normal
+  - op: iec104.double_command
+    params: {ioa: 4600, dco: 6}
+    variant: normal
+  - op: iec104.regulating_command
+    params: {ioa: 4700, rco: 6}
+    variant: normal
+  # 三类设定点正好覆盖 tshark 的三条解码路径：归一化（48）会给浮点读数
+  # `Value: -3.05e-05 (-1)`、标度化（49）是带符号整数、短浮点（50）是 IEEE 754
+  - op: iec104.setpoint_normalized
+    params: {ioa: 5000, value: 16384}
+    variant: normal
+  - op: iec104.setpoint_scaled
+    params: {ioa: 5100, value: 200}
+    variant: normal
+  - op: iec104.setpoint_float
+    params: {ioa: 5020, value: 123.0}
+    variant: normal
+  # 比特串命令（C_BO_NA_1）：⚠️ 本仓按工具给的是 4 字节 BITSTRING、没有 QBS
+  # —— 体长写成教科书的 5 会被 tshark 判 `Invalid Apdulen (14 != 13)`（实测）
+  - op: iec104.bitstring_command
+    params: {ioa: 5200, value: 3735928559}
+    variant: normal
+  # 时钟同步（C_CS_NA_1）：CP56Time2a 七个字节，这里是一个真实时刻
+  - op: iec104.clock_sync
+    params: {millisecond: 8, minute: 23, hour: 19, day: 13, month: 8, year: 109}
+    variant: normal
+  # 进程复位（C_RP_NA_1）：RPI=1「无具体程序」以外的复位由受控站照单记账
+  - op: iec104.reset_process
+    params: {rpi: 1}
+    variant: normal
+  # 参数下发（P_ME_NC_1）：监视方向的类型反过来用于控制，工程上用于整定值
+  - op: iec104.parameter_float
+    params: {ioa: 13500, value: 42.5}
+    variant: normal
+  # 测试帧（TESTFR act→con）：真设备在 t3 空闲时发它保活
+  - op: iec104.test_frame
+    variant: normal
+  # S 帧：只确认收到到 N(R) 为止，自己不被确认 —— 所以没有应答
+  - op: iec104.sequence_ack
+    variant: normal
+    expect_response: false
+  # 停止数据传输：正规会话的收尾，tshark 念 `uframe: STOPDT act (4)`
+  - op: iec104.stop_delivery
+    variant: normal
+
+  # ---- 边界：把字段顶到工具位表的容量上 ----
+  # 分组号顶到 16（QOI 有定义的最后一档，本受控站的空组）
+  - op: iec104.interrogation_of_group
+    params: {qoi: 1}
+    variant: boundary
+  # QCC 顶到 63 → RQT 那 6 位全 1，工具念 `RQT: Unknown (63)`，受控站按点表拒
+  - op: iec104.counter_interrogation
+    params: {qcc: 0}
+    variant: boundary
+  # IOA 顶到 16777215（`iec60870_asdu.ioa` 是 UINT24，三位全 1）：一个不存在
+  # 的地址。合成侧照正向格式答，受控侧按点表回 0x6F 的否定确认 —— 偏差记在
+  # metadata 的 response_deviation 里
+  - op: iec104.read_binary_input
+    params: {ioa: 10011}
+    variant: boundary
+  - op: iec104.read_double_input
+    params: {ioa: 10102}
+    variant: boundary
+  - op: iec104.read_measurement
+    params: {ioa: 13005}
+    variant: boundary
+  - op: iec104.read_counter
+    params: {ioa: 15003}
+    variant: boundary
+  # CP56Time2a 顶到各分量的位掩码 → 一个日历上不存在的时刻（19 月之类），工具
+  # 照解、受控站照收（本仓不校验时间合法域）
+  - op: iec104.clock_sync
+    params: {millisecond: 8, minute: 23, hour: 19, day: 13, month: 8, year: 109}
+    variant: boundary
+  - op: iec104.reset_process
+    params: {rpi: 1}
+    variant: boundary
+  # 限定符顶到 0xFF：ON/OFF 与 QU 全 1，再加 S/E 位（工具不显示那一位）
+  - op: iec104.single_command_select
+    params: {ioa: 4500, sco: 129}
+    variant: boundary
+  - op: iec104.single_command_execute
+    params: {ioa: 4500, sco: 1}
+    variant: boundary
+  - op: iec104.double_command
+    params: {ioa: 4600, dco: 6}
+    variant: boundary
+  - op: iec104.regulating_command
+    params: {ioa: 4700, rco: 6}
+    variant: boundary
+  # 设定点顶到量程上界：归一化 0xFFFF、标度化 32767、短浮点 1000.0
+  - op: iec104.setpoint_normalized
+    params: {ioa: 5000, value: 16384}
+    variant: boundary
+  - op: iec104.setpoint_scaled
+    params: {ioa: 5100, value: 200}
+    variant: boundary
+  - op: iec104.setpoint_float
+    params: {ioa: 5020, value: 123.0}
+    variant: boundary
+  - op: iec104.bitstring_command
+    params: {ioa: 5200, value: 3735928559}
+    variant: boundary
+  - op: iec104.parameter_float
+    params: {ioa: 13500, value: 42.5}
+    variant: boundary
+
+  # ---- 异常：IEC 104 没有异常功能码，拒绝是同一 typeId 的否定确认 ----
+  # 传送原因换成「原因 | 0x40」，本仓统一用 47|P/N = 0x6F（UkIOA）。live 路径
+  # 由受控站按点表真拒（参数被顶到表外），错误应答来自设备而不是本仓
+  - op: iec104.general_interrogation
+    params: {qoi: 20}
+    variant: exception
+  - op: iec104.interrogation_of_group
+    params: {qoi: 1}
+    variant: exception
+  - op: iec104.counter_interrogation
+    params: {qcc: 0}
+    variant: exception
+  - op: iec104.read_binary_input
+    params: {ioa: 10011}
+    variant: exception
+  - op: iec104.read_double_input
+    params: {ioa: 10102}
+    variant: exception
+  - op: iec104.read_measurement
+    params: {ioa: 13005}
+    variant: exception
+  - op: iec104.read_counter
+    params: {ioa: 15003}
+    variant: exception
+  # 时钟同步没有可顶的参数（受控站不校验 CP56Time2a 的合法域）：合成侧回 0x6F
+  # 的否定确认，线上仍是一条 ActCon —— 偏差写在 exception_trigger 与
+  # response_deviation 里
+  - op: iec104.clock_sync
+    params: {millisecond: 8, minute: 23, hour: 19, day: 13, month: 8, year: 109}
+    variant: exception
+  - op: iec104.reset_process
+    params: {rpi: 1}
+    variant: exception
+  - op: iec104.single_command_select
+    params: {ioa: 4500, sco: 129}
+    variant: exception
+  - op: iec104.single_command_execute
+    params: {ioa: 4500, sco: 1}
+    variant: exception
+  - op: iec104.double_command
+    params: {ioa: 4600, dco: 6}
+    variant: exception
+  - op: iec104.regulating_command
+    params: {ioa: 4700, rco: 6}
+    variant: exception
+  - op: iec104.setpoint_normalized
+    params: {ioa: 5000, value: 16384}
+    variant: exception
+  - op: iec104.setpoint_scaled
+    params: {ioa: 5100, value: 200}
+    variant: exception
+  - op: iec104.setpoint_float
+    params: {ioa: 5020, value: 123.0}
+    variant: exception
+  - op: iec104.bitstring_command
+    params: {ioa: 5200, value: 3735928559}
+    variant: exception
+  - op: iec104.parameter_float
+    params: {ioa: 13500, value: 42.5}
+    variant: exception
+
+  # ---- 非法功能位组合：格式是 U 帧，语义没有定义 ----
+  # 三个组合各在合法 act 字节上多置一个规范没定义的位（0x0F / 0x17 / 0x47）。
+  # tshark 照解成 U 帧、一声不响（实测），受控站不回 con —— 场景因此不写
+  # expect_response 为真
+  - op: iec104.start_delivery
+    variant: illegal_fc
+    expect_response: false
+  - op: iec104.stop_delivery
+    variant: illegal_fc
+    expect_response: false
+  - op: iec104.test_frame
+    variant: illegal_fc
+    expect_response: false

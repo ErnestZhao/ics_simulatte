@@ -1,0 +1,77 @@
+# Omron FINS（Network Command Set / W446）的操作目录。
+#
+# 每个条目声明操作名、所用布局、**服务码**（两字节，`code_width: 2`）与可用变体。
+#
+# FINS 的层次与 Modbus 不同：FINS/TCP 包装层 + 消息层（12 字节头，含服务码）
+# + 命令数据。服务码在这里声明，命令数据由 `layouts.py` 的布局逐字段拼装，
+# 消息头与包装层由 `framing.py` 负责。
+#
+# ## 两种载体只差一层皮
+#
+# UDP 9600 上「一帧一包」就是裸消息；TCP 9600 上每条消息都要套一层
+# `"FINS" + length + command + error` 的包装层。本目录除最后三个纯包装层
+# 操作（建链 / 断开 / 错误通知，`transports: [tcp]`）外，其余操作两种载体
+# 都产同一份命令数据 —— 区别只由 `ctx.transport` 决定（`adapter._wrap`）。
+#
+# ⚠️ 包装层的 length = **整条报文 − 8**（magic 与长度字段本身不算）。这条
+# 是与 tshark 4.4 对拍钉下来的：写小了它报 Malformed Packet，写大了它彻底
+# 放弃 dissector，两种形态都读不出「长度被改坏」这个故障。
+#
+# ## 参数区间的来由
+#
+#   · `area` 缺省 0x82（DM 区字内容）、`word` 缺省 0、`bit` 缺省 0 ——
+#     DM 区是 CJ/CS 系列存过程数据的地方，真帧里读写的绝大多数就是它；
+#   · 词数 `count` 的上界一律取到 32 以内：FINS 单帧能带的词数远超此值，
+#     但边界变体要按 2×count 生成尾缀数据，取到 1998 会让一条请求膨胀到
+#     4KB 量级，与数据集里真帧的规模（几十字节）完全脱节；
+#   · `mode` 缺省 4（RUN）、参数码 `code` 缺省 0x8010（PC Setup）、
+#     机种 / 版本串取自真帧的 CS1G-CPU44H —— 都注明在 `layouts.py` 里；
+#   · 强制置位的规格码 0x0001 = Force-set (ON)，与 `omron.set_reset_specification`
+#     一致；每条记录 6 字节，计数与记录条数同值（tshark 按剩余长度读记录，
+#     真帧里也见过计数小于记录条数的写法，本仓取一致的那一种）。
+#
+# ## 变体口径
+#
+# 带参数的操作给三个变体（normal / boundary / exception），无参数的管理类只给
+# normal / exception —— 没有可顶的标量，boundary 会与 normal 完全重复。
+# 异常变体的差别只在应答的结束码（按服务查表，见 `adapter.EXCEPTION_CODES`），
+# 命令数据的形状与正常变体保持一致 —— tshark 只看服务码决定怎么解后面的字节。
+protocol: fins
+transports: [udp, tcp]
+operations:
+  # ---- 内存区访问（0x01xx）----
+  - {name: fins.read_memory, summary: "内存区读出（0x0101）：区域码 + 起始字 + 位 + 词数，应答回 2×词数 字节数据", layout: memory_read, func_code: 257, code_width: 2, variants: [normal, boundary, exception], params: {area: {type: integer, minimum: 0, maximum: 255, default: 130}, word: {type: integer, minimum: 0, maximum: 65535, default: 0}, bit: {type: integer, minimum: 0, maximum: 15, default: 0}, count: {type: integer, minimum: 1, maximum: 32, default: 4}}}
+  - {name: fins.write_memory, summary: "内存区写入（0x0102）：与读出同构，其后跟 2×词数 字节的数据", layout: memory_write, func_code: 258, code_width: 2, variants: [normal, boundary, exception], params: {area: {type: integer, minimum: 0, maximum: 255, default: 130}, word: {type: integer, minimum: 0, maximum: 65535, default: 100}, bit: {type: integer, minimum: 0, maximum: 15, default: 0}, count: {type: integer, minimum: 1, maximum: 32, default: 2}}}
+  - {name: fins.fill_memory, summary: "内存区填充（0x0103）：用 2 字节的填充字覆盖一段区域，共 8 字节", layout: memory_fill, func_code: 259, code_width: 2, variants: [normal, boundary, exception], params: {area: {type: integer, minimum: 0, maximum: 255, default: 130}, word: {type: integer, minimum: 0, maximum: 65535, default: 0}, bit: {type: integer, minimum: 0, maximum: 15, default: 0}, count: {type: integer, minimum: 1, maximum: 255, default: 8}, fill: {type: integer, minimum: 0, maximum: 65535, default: 0}}}
+  - {name: fins.memory_transfer, summary: "内存区传送（0x0105）：源与目的各 4 字节 + 词数，共 10 字节", layout: memory_transfer, func_code: 261, code_width: 2, variants: [normal, boundary, exception], params: {src_area: {type: integer, minimum: 0, maximum: 255, default: 130}, src_word: {type: integer, minimum: 0, maximum: 65535, default: 0}, src_bit: {type: integer, minimum: 0, maximum: 15, default: 0}, dst_area: {type: integer, minimum: 0, maximum: 255, default: 130}, dst_word: {type: integer, minimum: 0, maximum: 65535, default: 256}, dst_bit: {type: integer, minimum: 0, maximum: 15, default: 0}, count: {type: integer, minimum: 1, maximum: 32, default: 4}}}
+  # ---- 强制置位 / 复位（0x23xx）：PLC 上最「好看」的一类写操作 ----
+  - {name: fins.forced_set, summary: "强制置位 / 复位（0x2301）：计数 2 字节 + 每条 6 字节（规格 + 区域 + 字地址 + 位）", layout: forced_set, func_code: 8961, code_width: 2, variants: [normal, boundary, exception], params: {count: {type: integer, minimum: 1, maximum: 16, default: 1}}}
+  - {name: fins.forced_reset_cancel, summary: "强制置位 / 复位取消（0x2302）：无命令数据", layout: forced_cancel, func_code: 8962, code_width: 2, variants: [normal, exception], params: {}}
+  # ---- 参数区与数据链路表（0x02xx）----
+  - {name: fins.param_read, summary: "参数区读出（0x0201）：参数码 + 起始字 + 组数；应答必须回显这三项", layout: param_read, func_code: 513, code_width: 2, variants: [normal, boundary, exception], params: {code: {type: integer, minimum: 0, maximum: 65535, default: 32784}, word: {type: integer, minimum: 0, maximum: 65535, default: 0}, count: {type: integer, minimum: 1, maximum: 16, default: 2}}}
+  - {name: fins.param_write, summary: "参数区写入（0x0202）：同读出的参数区三件套，其后跟数据", layout: param_write, func_code: 514, code_width: 2, variants: [normal, boundary, exception], params: {code: {type: integer, minimum: 0, maximum: 65535, default: 32784}, word: {type: integer, minimum: 0, maximum: 65535, default: 0}, count: {type: integer, minimum: 1, maximum: 16, default: 2}}}
+  - {name: fins.data_link_table_read, summary: "数据链路表读出（0x0220）：应答是 1 字节条数 + 每条 8 字节", layout: data_link_read, func_code: 544, code_width: 2, variants: [normal, boundary, exception], params: {reserved: {type: integer, minimum: 0, maximum: 65535, default: 0}, unit: {type: integer, minimum: 0, maximum: 65535, default: 0}, first: {type: integer, minimum: 0, maximum: 65535, default: 0}, count: {type: integer, minimum: 1, maximum: 16, default: 1}}}
+  # ---- 程序区与运行模式（0x03xx / 0x04xx）----
+  - {name: fins.program_read, summary: "程序区读出（0x0306）：程序号 + 起始步(4 字节) + 步数", layout: program_read, func_code: 774, code_width: 2, variants: [normal, boundary, exception], params: {program_number: {type: integer, minimum: 0, maximum: 65535, default: 0}, begin: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, count: {type: integer, minimum: 1, maximum: 32, default: 2}}}
+  - {name: fins.program_write, summary: "程序区写入（0x0307）：应答必须回显程序号 + 起始步 + 步数，只回结束码会被判脏", layout: program_write, func_code: 775, code_width: 2, variants: [normal, boundary, exception], params: {program_number: {type: integer, minimum: 0, maximum: 65535, default: 0}, begin: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, count: {type: integer, minimum: 1, maximum: 32, default: 2}}}
+  - {name: fins.program_clear, summary: "程序区清除（0x0308）：程序号 + 清除规格，共 3 字节", layout: program_clear, func_code: 776, code_width: 2, variants: [normal, boundary, exception], params: {program_number: {type: integer, minimum: 0, maximum: 65535, default: 0}, clear_code: {type: integer, minimum: 0, maximum: 255, default: 0}}}
+  - {name: fins.run, summary: "切到 RUN 模式（0x0401）：程序号 + 模式码（4 = RUN）", layout: run, func_code: 1025, code_width: 2, variants: [normal, boundary, exception], params: {program_number: {type: integer, minimum: 0, maximum: 65535, default: 0}, mode: {type: integer, minimum: 0, maximum: 255, default: 4}}}
+  - {name: fins.stop, summary: "停止程序（0x0402）：无命令数据", layout: stop, func_code: 1026, code_width: 2, variants: [normal, exception], params: {}}
+  # ---- 控制器与网络状态（0x05xx / 0x06xx / 0x07xx）----
+  - {name: fins.controller_data_read, summary: "控制器数据读出（0x0501）：应答是定长 94 字节（机种 20 + 版本 20 + 系统用 40 + Area Data 12）", layout: controller_data, func_code: 1281, code_width: 2, variants: [normal, boundary, exception], params: {sub_code: {type: integer, minimum: 0, maximum: 255, default: 0}}}
+  - {name: fins.connection_data_read, summary: "连接数据读出（0x0502）：应答是 1 字节单元数 + 每个单元 21 字节", layout: connection_data, func_code: 1282, code_width: 2, variants: [normal, boundary, exception], params: {unit: {type: integer, minimum: 0, maximum: 126, default: 0}, count: {type: integer, minimum: 1, maximum: 32, default: 1}}}
+  - {name: fins.status_read, summary: "控制器状态读出（0x0601）：应答 28 字节（状态 / 模式 / 致命与非致命错误 / 信息号 / FALS / 错误信息）", layout: status_read, func_code: 1537, code_width: 2, variants: [normal, exception], params: {}}
+  - {name: fins.cycle_time_read, summary: "循环时间读出（0x0620）：应答是平均 / 最大 / 最小各 4 字节", layout: cycle_time, func_code: 1568, code_width: 2, variants: [normal, boundary, exception], params: {parameter: {type: integer, minimum: 0, maximum: 255, default: 0}}}
+  - {name: fins.clock_read, summary: "时钟读出（0x0701）：应答是年月日时分秒 + 星期各 1 字节", layout: clock_read, func_code: 1793, code_width: 2, variants: [normal, exception], params: {}}
+  - {name: fins.clock_write, summary: "时钟写入（0x0702）：七个字节，年份只占 1 字节（公元年后两位）", layout: clock_write, func_code: 1794, code_width: 2, variants: [normal, boundary, exception], params: {year: {type: integer, minimum: 0, maximum: 99, default: 26}, month: {type: integer, minimum: 1, maximum: 12, default: 1}, date: {type: integer, minimum: 1, maximum: 31, default: 18}, hour: {type: integer, minimum: 0, maximum: 23, default: 12}, minute: {type: integer, minimum: 0, maximum: 59, default: 0}, second: {type: integer, minimum: 0, maximum: 59, default: 0}, day: {type: integer, minimum: 1, maximum: 7, default: 1}}}
+  - {name: fins.message_read, summary: "信息读出 / 清除 / FAL·FALS 读出（0x0920）：请求是 2 字节信息选择域，应答回显选择域 + 一条 32 字节文本", layout: message_read, func_code: 2336, code_width: 2, variants: [normal, boundary, exception], params: {message_select: {type: integer, minimum: 0, maximum: 65535, default: 255}}}
+  - {name: fins.access_right_get, summary: "访问权获取（0x0C01）：程序号 2 字节，应答回单元号 + 节点号 + 网络号", layout: access_right, func_code: 3073, code_width: 2, variants: [normal, boundary, exception], params: {program_number: {type: integer, minimum: 0, maximum: 65535, default: 0}}}
+  # ---- 错误与文件（0x21xx / 0x22xx / 0x26xx）----
+  - {name: fins.error_clear, summary: "错误清除（0x2101）：FAL 编号 2 字节", layout: error_clear, func_code: 8449, code_width: 2, variants: [normal, boundary, exception], params: {fal_number: {type: integer, minimum: 0, maximum: 65535, default: 0}}}
+  - {name: fins.error_log_read, summary: "错误日志读出（0x2102）：应答是三个 2 字节计数 + 每条 10 字节的记录", layout: error_log_read, func_code: 8450, code_width: 2, variants: [normal, boundary, exception], params: {start: {type: integer, minimum: 0, maximum: 65535, default: 0}, count: {type: integer, minimum: 1, maximum: 8, default: 1}}}
+  - {name: fins.file_delete, summary: "文件删除（0x2205）：磁盘号 + 文件数 + 每个 12 字节文件名，计数必须与内容一致", layout: file_delete, func_code: 8709, code_width: 2, variants: [normal, boundary, exception], params: {disk: {type: integer, minimum: 0, maximum: 65535, default: 0}, no_files: {type: integer, minimum: 1, maximum: 8, default: 1}}}
+  - {name: fins.name_set, summary: "名称登记（0x2601）：8 字节的设备名", layout: name_set, func_code: 9729, code_width: 2, variants: [normal, exception], params: {}}
+  # ---- 纯 FINS/TCP 包装层（只在 TCP 上存在，没有消息层）----
+  - {name: fins.tcp_connect, summary: "建链：节点地址数据发送（包装层命令 0），应答是命令 1 带分配好的 client + server 节点号", layout: tcp_control, func_code: 0, code_width: 2, variants: [normal, exception], params: {}, transports: [tcp]}
+  - {name: fins.tcp_release, summary: "断链：连接确认（包装层命令 6），带 client + server 节点号", layout: tcp_control, func_code: 6, code_width: 2, variants: [normal, exception], params: {}, transports: [tcp]}
+  - {name: fins.tcp_error_notify, summary: "帧发送错误通知（包装层命令 3）：真机由服务器单向发出，带一个非零包装层错误码", layout: tcp_control, func_code: 3, code_width: 2, variants: [normal, exception], params: {}, transports: [tcp]}

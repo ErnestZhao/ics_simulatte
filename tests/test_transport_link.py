@@ -2,7 +2,7 @@
 
 import struct
 
-from scapy.all import Ether, IP, TCP, UDP
+from scapy.all import Dot1Q, Ether, IP, TCP, UDP
 
 from icsgen.transport.link import encapsulate, sll_header
 from icsgen.transport.spec import TransportSpec
@@ -94,6 +94,37 @@ def test_sll_header_leaves_protocol_unknown():
     """串口没有上层协议字段可用，协议号留 0。"""
     protocol = struct.unpack(">H", sll_header(outgoing=True)[14:16])[0]
     assert protocol == 0
+
+
+def test_an_l2_frame_gets_an_ethernet_header_and_no_ip_header():
+    """PROFINET 的 RT/DCP 是二层帧 —— 只有 Ethernet II 头，不能有 IP。"""
+    spec = TransportSpec(
+        kind="l2",
+        ether_type=0x8892,
+        mac_src="00:0e:8c:01:02:03",
+        mac_dst="00:0e:8c:04:05:06",
+    )
+    frame = encapsulate(b"\x01\x00\x03\x00", spec)
+    assert frame[:6] == bytes.fromhex("000e8c040506")
+    assert frame[6:12] == bytes.fromhex("000e8c010203")
+    assert frame[12:14] == bytes.fromhex("8892")
+    assert frame[14:] == b"\x01\x00\x03\x00"
+    # 二层帧里没有 IP/TCP/UDP 头
+    assert IP not in _parse(frame)
+    assert TCP not in _parse(frame)
+    assert UDP not in _parse(frame)
+
+
+def test_an_l2_frame_with_vlan_carries_a_dot1q_tag():
+    """二层帧带 VLAN 时，EtherType 换成 0x8100 并插一个 Dot1Q 标签。"""
+    spec = TransportSpec(kind="l2", ether_type=0x8892, vlan_id=100)
+    pkt = _parse(encapsulate(b"\x01", spec))
+    assert pkt[Ether].type == 0x8100
+    assert pkt[Dot1Q].vlan == 100
+    # Dot1Q 里必须带内层 EtherType —— 载荷是裸字节时 scapy 不会自动填，
+    # 漏了会让 PROFINET 层（0x8892）彻底失去可解码性。
+    assert pkt[Dot1Q].type == 0x8892
+    assert bytes(pkt[Dot1Q].payload) == b"\x01"
 
 
 def test_transport_spec_round_trips_through_dict():

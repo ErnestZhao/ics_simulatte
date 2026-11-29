@@ -1,0 +1,174 @@
+# EtherCAT（IEC 61158 Type 12，协议名 ethercat）的操作目录。
+#
+# 线上是 EtherType 0x88A4 的二层帧：**帧头(2) + 数据报区**。一个操作 = 一个数据报
+# （一帧一条），帧字节全部由 `framing.py` 的构建函数按 cmd + 参数拼；本目录只声明
+# 「哪些命令、各用哪张标量布局、参数落在什么区间」。
+#
+# ## 只有 l2
+#
+# EtherCAT 直接跑在以太网上，不经 IP/TCP/UDP。catalog 的传输固定 [l2]，场景里
+# 用 `ether_type: 0x88a4` 覆盖二层封装的缺省 EtherType（0x8892 是 PROFINET 的）。
+#
+# ## func_code 承载 EtherCAT 命令码（tshark `ecat.cmd`）
+#
+# 每个操作的 `func_code` = 该命令的字节值（0x00..0x0E），`code_width: 1`。命令
+# 助记符与全称见 `framing.COMMAND_NAMES` / `COMMAND_DESCRIPTIONS`（tshark 口径，
+# 与 ETG.3000 的编号整体差 1 —— 本仓钉 tshark 那张表）。
+#
+# ## 地址语义随 cmd 分派
+#
+#   · 物理 / 广播命令（APRD…BRW、ARMW、FRMW、NOP）用 `adp` + `ado`；
+#   · 逻辑命令（LRD / LWR / LRW）用 `logical_address`。
+# 两套参数每操作都列全（用不到的那套不上线），由 `framing.encode_address` 按 cmd
+# 取舍 —— 与 tshark 把同一 4 字节按 cmd 分别念成 adp/ado 或 lad 完全同向。
+#
+# ## 变体口径（EtherCAT 在本仓是单向数据报，见 adapter 模块 docstring）
+#
+#   · **normal**   —— 自洽数据报，tshark 逐字段解，零 Malformed；
+#   · **boundary** —— 把标量旋钮顶到上界（index→255、adp/ado→0xFFFF、
+#     logical_address→0xFFFFFFFF、wkc/irq→0xFFFF、roundtrip→1），仍是合法帧；
+#     `data`（变长字节串）与 `more` 不参与顶格；
+#   · **exception** —— WKC 归 0：主站发出了读/写、但没有从站把工作量计数加上去，
+#     = 该次操作没有任何设备响应。这是 EtherCAT 的语义故障通道（结构合法、
+#     tshark 不报错，但 WKC 说明「没干活」）；
+#   · **illegal_fc** —— 命令码换成未知值（≥0x0F），tshark 念 `<UNKNOWN: n>`；
+#   · **malformed** —— 数据报 Length 字段谎报的数据段长度大于实际字节，实测
+#     tshark 报 `[Malformed Packet: ECAT]`。只有三条最常见的数据访问命令
+#     （fprd / fpwr / lrw）声明这一变体。
+protocol: ethercat
+transports: [l2]
+operations:
+  # ---- 空操作 ----
+  - name: ethercat.nop
+    summary: "NOP(0x00)：空操作，占一个数据报槽位，不读不写；无应答"
+    layout: datagram
+    func_code: 0
+    code_width: 1
+    variants: [normal]
+    params: &dg_params
+      index: {type: integer, minimum: 0, maximum: 255, default: 32}
+      adp: {type: integer, minimum: 0, maximum: 65535, default: 0}
+      ado: {type: integer, minimum: 0, maximum: 65535, default: 304}
+      logical_address: {type: integer, minimum: 0, maximum: 4294967295, default: 65536}
+      irq: {type: integer, minimum: 0, maximum: 65535, default: 0}
+      wkc: {type: integer, minimum: 0, maximum: 65535, default: 1}
+      data: {type: string, default: "11223344"}
+      roundtrip: {type: integer, minimum: 0, maximum: 1, default: 0}
+      more: {type: integer, default: 0}
+
+  # ---- 自增物理寻址（Auto Increment Physical）----
+  - name: ethercat.aprd
+    summary: "APRD(0x01)：自增物理读，adp/ado 寻址从站寄存器区间"
+    layout: datagram
+    func_code: 1
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params
+
+  - name: ethercat.apwr
+    summary: "APWR(0x02)：自增物理写，把 data 写进从站寄存器区间"
+    layout: datagram
+    func_code: 2
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params
+
+  - name: ethercat.aprw
+    summary: "APRW(0x03)：自增物理读写同一区间（读回 + 写出各半数据）"
+    layout: datagram
+    func_code: 3
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params
+
+  # ---- 配置地址物理寻址（Configured Address Physical）----
+  - name: ethercat.fprd
+    summary: "FPRD(0x04)：配置地址物理读；malformed 变体演示 Length 谎报致 tshark Malformed"
+    layout: datagram
+    func_code: 4
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc, malformed]
+    params: *dg_params
+
+  - name: ethercat.fpwr
+    summary: "FPWR(0x05)：配置地址物理写；malformed 变体演示 Length 谎报致 tshark Malformed"
+    layout: datagram
+    func_code: 5
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc, malformed]
+    params: *dg_params
+
+  - name: ethercat.fprw
+    summary: "FPRW(0x06)：配置地址物理读写同一区间"
+    layout: datagram
+    func_code: 6
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params
+
+  # ---- 广播寻址（Broadcast）----
+  - name: ethercat.brd
+    summary: "BRD(0x07)：广播读，所有从站把各自寄存器读回拼进数据段"
+    layout: datagram
+    func_code: 7
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params
+
+  - name: ethercat.bwr
+    summary: "BWR(0x08)：广播写，把所有从站同一寄存器写入 data"
+    layout: datagram
+    func_code: 8
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params
+
+  - name: ethercat.brw
+    summary: "BRW(0x09)：广播读写同一区间"
+    layout: datagram
+    func_code: 9
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params
+
+  # ---- 逻辑寻址（Logical，32 位地址）----
+  - name: ethercat.lrd
+    summary: "LRD(0x0A)：逻辑读，32 位逻辑地址映到过程数据映像区"
+    layout: datagram
+    func_code: 10
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params
+
+  - name: ethercat.lwr
+    summary: "LWR(0x0B)：逻辑写，把 data 写进逻辑映像区"
+    layout: datagram
+    func_code: 11
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params
+
+  - name: ethercat.lrw
+    summary: "LRW(0x0C)：逻辑读写（循环过程数据的主力命令）；malformed 变体演示 Length 谎报"
+    layout: datagram
+    func_code: 12
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc, malformed]
+    params: *dg_params
+
+  # ---- 多写（Read Multiple Write）----
+  - name: ethercat.armw
+    summary: "ARMW(0x0D)：自增物理读并多写（读回一份、广播写回所有匹配从站）"
+    layout: datagram
+    func_code: 13
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params
+
+  - name: ethercat.frmw
+    summary: "FRMW(0x0E)：配置地址物理读并多写"
+    layout: datagram
+    func_code: 14
+    code_width: 1
+    variants: [normal, boundary, exception, illegal_fc]
+    params: *dg_params

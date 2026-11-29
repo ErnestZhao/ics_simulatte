@@ -1,0 +1,66 @@
+name: opcua_tcp_demo
+description: OPC UA Binary 演示场景，覆盖握手、安全信道、会话建立、读写与关闭，含边界与异常语义
+transport:
+  kind: tcp
+  src_ip: 192.168.1.20
+  dst_ip: 192.168.1.10
+  dport: 4840
+operations:
+  # ---- 传输层握手 ----
+  - op: opcua.hello
+    params: {version: 0, receive_buffer: 65535, send_buffer: 65535, max_message: 0, max_chunk: 0, endpoint_url: "opc.tcp://192.168.1.10:4840"}
+    variant: normal
+  - op: opcua.hello
+    params: {version: 0, receive_buffer: 65535, send_buffer: 65535}
+    variant: boundary
+  - op: opcua.error
+    params: {status_code: 2147483648, reason: "Bad_InternalError"}
+    variant: normal
+
+  # ---- 安全信道 ----
+  - op: opcua.open_secure_channel
+    params: {client_protocol_version: 0, request_type: 0, security_mode: 1, lifetime: 3600000}
+    variant: normal
+  - op: opcua.open_secure_channel
+    params: {security_mode: 1, lifetime: 3600000}
+    variant: boundary
+
+  # ---- 发现与会话 ----
+  - op: opcua.get_endpoints
+    params: {endpoint_url: "opc.tcp://192.168.1.10:4840"}
+    variant: normal
+  - op: opcua.get_endpoints
+    params: {endpoint_url: ""}
+    variant: exception
+  - op: opcua.create_session
+    params: {max_response_message_size: 0, session_name: "icsgen-session", requested_session_timeout: 600000.0}
+    variant: normal
+  - op: opcua.activate_session
+    variant: normal
+
+  # ---- 数据访问 ----
+  - op: opcua.read
+    params: {timestamps_to_return: 0, maximum_age: 0.0, node_namespace: 0, node_identifier: 1000, attribute_id: 13}
+    variant: normal
+  - op: opcua.read
+    params: {node_namespace: 0, node_identifier: 1000, attribute_id: 13}
+    variant: boundary
+  - op: opcua.read
+    params: {node_namespace: 0, node_identifier: 1000, attribute_id: 13}
+    variant: exception
+  - op: opcua.write
+    params: {node_namespace: 0, node_identifier: 1000, attribute_id: 13, value: 42.0}
+    variant: normal
+  - op: opcua.write
+    params: {node_namespace: 0, node_identifier: 1000, attribute_id: 13, value: 42.0}
+    variant: boundary
+  - op: opcua.write
+    params: {node_namespace: 0, node_identifier: 1000, attribute_id: 13, value: 42.0}
+    variant: exception
+
+  # ---- 会话与信道关闭 ----
+  - op: opcua.close_session
+    params: {delete_subscriptions: 0}
+    variant: normal
+  - op: opcua.close_secure_channel
+    variant: normal

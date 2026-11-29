@@ -1,0 +1,63 @@
+# EtherCAT（协议名 ethercat）的变异字段白名单。
+#
+# ## 固定偏移够用 —— 不需要自带 loader
+#
+# 本仓一帧 = 帧头(2) + **单个数据报**。数据报的固定头恒 10 字节，落在帧里的
+# 位置不随命令 / 数据长度漂移：
+#
+#     帧头(2) | Cmd(1) Idx(1) Addr(4) Len(2) IRQ(2) Data… WKC(2)
+#     0-1        2      3      4-7      8-9    10-11   12..
+#
+#   · `code`    → 第 2 字节的 Cmd（tshark `ecat.cmd`，宽度 1）；
+#   · `address` → 第 4-5 字节：物理命令是 ADP 低半（tshark `ecat.adp`），逻辑
+#     命令是 LAD 的低 16 位（tshark `ecat.lad`）—— 两者都在这两个字节，语义随
+#     cmd 走但**落点固定**，改它等于把目的地址改假；
+#   · `length`  → 第 8-9 字节的数据报 Length 字（tshark `ecat.subframe.length`
+#     的 bits0-10 + reserved/circulating/more 三个上位）；
+#   · `crc`     → 无。EtherCAT 数据报没有自带的逐帧校验字段（以太网 FCS 由链路
+#     层硬件 / scapy 计算，不在 `payload` 里），故 `crc` 概念不适用。
+#
+# 概念名就是内核那四个，偏移都不漂，故直接用内核的通用加载器（与 C37.118 同
+# 一路子），不需要像 OPC UA / FINS / HART-IP 那样在 `mutation.py` 里动态定位。
+#
+# ## 守卫：帧头 type nibble = 1
+#
+# 每条字段都钉「第 1 字节高 nibble 等于 0x10」—— 帧头是 2 字节小端，byte1 =
+# `type<<4 | reserved<<3 | (length>>8)&0x07`，type 恒为 1（EtherCAT command 帧）。
+# 掩码 0xF0 只查 type nibble，放过 length 高位与 reserved 位的正常变化。守卫不
+# 成立（不是 EtherCAT 命令帧）时 locate 返回 None，规则被跳过。
+# ⚠️ EtherCAT 靠 EtherType 0x88A4 识别、白名单拿不到链路层类型，这个字节守卫是
+# payload 内能给出的最强前提 —— 与其它协议「靠端口识别、守卫只钉 magic」同性质。
+#
+# ## 变异产物的实测后果（tshark 4.4.14，单帧二层）
+#
+#   · `length` → 数据报 Length 与实际可读字节不符：声明偏大时 tshark 报
+#     `[Malformed Packet: ECAT]`（与 `malformed` 变体同一现象）；声明偏小时
+#     后续字节错位、WKC 读到错误位置；
+#   · `code`   → Cmd 改成一个未知值（≥0x0F）时 tshark 念 `<UNKNOWN: n>` 且不再
+#     深解数据报语义，改成另一个合法命令码时按新命令解读；
+#   · `address`→ ADP / LAD 改变，tshark 念出的 `Slave Addr` / `Log Addr` 随之变，
+#     寻址指向别的从站 / 映像区。
+protocol: ethercat
+anchors:
+  frame: 0
+fields:
+  length:
+    offset: 8
+    width: 2
+    endian: little
+    min_value: 0
+    guard: {offset: 1, bytes: [0x10], mask: [0xF0]}
+  code:
+    offset: 2
+    width: 1
+    endian: little
+    min_value: 0
+    guard: {offset: 1, bytes: [0x10], mask: [0xF0]}
+  address:
+    offset: 4
+    width: 2
+    endian: little
+    min_value: 0
+    guard: {offset: 1, bytes: [0x10], mask: [0xF0]}
+  crc: null

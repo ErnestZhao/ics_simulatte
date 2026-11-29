@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -16,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..generator import build_dataset
+from ..generator import DEFAULT_MODE, MODE_LIVE, MODES, build_dataset
 from ..protocols.base import BuildContext
 from ..protocols.registry import (
     available_protocols,
@@ -52,6 +53,96 @@ class AlreadyGenerated(WebError):
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+#: 数据包命名的合法形态：单段安全文件名，不含路径分隔符与上跳。
+#: 名字会进 manifest 的 dataset 字段与下载归档的文件名，必须钉死形态。
+_DATASET_NAME = re.compile(r"^[\w\u4e00-\u9fff][\w\u4e00-\u9fff. -]{0,63}$")
+
+
+def resolve_dataset_name(config: dict[str, Any], generation_id: str) -> str:
+    """数据集展示名：优先 dataset_name，空则回落配置名，再回落生成 id。"""
+    named = (config.get("dataset_name") or "").strip()
+    if named:
+        return named
+    base = (config.get("name") or "").strip()
+    return base or generation_id
+
+
+def _validate_dataset_name(value: str) -> str:
+    """校验数据包命名：允许留空；非空时必须是单段安全名字。"""
+    value = (value or "").strip()
+    if not value:
+        return ""
+    if not _DATASET_NAME.match(value):
+        raise WebError(
+            "数据包命名不合法：只能含中英文、数字、下划线、点、空格与连字符，"
+            "不能以符号开头，也不能包含 / \\ 等路径字符"
+        )
+    return value
+
+
+def resolve_mode(value: str | None) -> str:
+    """请求里的生成模式：留空跟随库层默认，越界报请求错误。
+
+    默认值只从 :data:`icsgen.generator.DEFAULT_MODE` 取，不在这一层写死：写死
+    了，库层默认翻成 live 的那一刻页面就已经过时。
+    """
+    mode = (value or "").strip() or DEFAULT_MODE
+    if mode not in MODES:
+        raise WebError(f"生成模式 {mode!r} 不合法，可用：{list(MODES)}")
+    return mode
+
+
+def live_status() -> dict[str, Any]:
+    """live 流水线现在能不能跑、缺什么、哪些协议已有对端。
+
+    探测只做便宜检查（``ip`` 在不在、身份够不够、有没有 tcpdump），真建不
+    下去仍由生成时的 :class:`icsgen.live.topology.LiveTopology` 兜住 —— 这里
+    回答的是“能不能试着跑”，不是“一定跑得成”。
+
+    ``icsgen.live`` 在函数内延迟 import：页面探测才把外部协议栈拉进来，
+    只用构造路径的部署不会为它付导入开销（端点表自己会记忆，重复调用不贵）。
+    """
+    from ..live import endpoint as live_endpoint
+    from ..live import topology as live_topology
+
+    reason = live_topology.unavailable_reason()
+    return {
+        "available": reason is None,
+        "reason": reason,
+        "default_mode": DEFAULT_MODE,
+        "modes": list(MODES),
+        "backends": list(live_topology.CAPTURE_BACKENDS),
+        "tcpdump": live_topology.tcpdump_available(),
+        "protocols": live_endpoint.live_protocols(),
+    }
+
+
+def live_preflight_error(scenario: Scenario, protocol: str) -> str | None:
+    """这份配置能不能起 live；不能就给一句缘故，能就给 ``None``。
+
+    必须在**占掉生成名额之前**问：一份配置只能生成一次，一个注定跑不起来的
+    live 请求如果放到后台线程里才炸，这条配置就白废了。
+
+    全是 malformed 的场景不需要 netns 也不需要对端（runner 会整份走构造
+    路径），因此不拦。
+    """
+    from ..generator import is_live_operation, transport_spec
+    from ..live import endpoint as live_endpoint
+    from ..live import topology as live_topology
+    from ..live.errors import LiveError
+
+    if not any(is_live_operation(op) for op in scenario.operations):
+        return None
+    reason = live_topology.unavailable_reason()
+    if reason is not None:
+        return f"无法建立 live 拓扑：{reason}"
+    try:
+        live_endpoint.require_endpoint_factory(protocol, transport_spec(scenario).kind)
+    except LiveError as exc:
+        return str(exc)
+    return None
 
 
 def list_protocols() -> list[dict[str, Any]]:
@@ -144,9 +235,12 @@ def save_config(store: WebStore, payload: ConfigPayload) -> dict[str, Any]:
     # 所以数量先查，也省掉一次对全部操作的 schema 校验。
     _check_counts(payload.operations)
     validate_operations(catalog, items, context="提交的操作")
+    dataset_name = _validate_dataset_name(payload.dataset_name)
     record = {
         "id": f"cfg_{uuid.uuid4().hex[:12]}",
         "name": payload.name,
+        # 数据包命名（可留空）：生成时用作数据集名与归档文件名。
+        "dataset_name": dataset_name,
         # 本期没有用户维度，字段位先占住，将来加用户不用改存储格式（spec §17）
         "owner": None,
         "protocol": payload.protocol,
@@ -220,17 +314,29 @@ class GenerationService:
                 store.root,
             )
 
-    def start(self, config_id: str) -> dict[str, Any]:
-        """发起一次生成。同一配置只能生成一次。"""
+    def start(self, config_id: str, mode: str | None = None) -> dict[str, Any]:
+        """发起一次生成。同一配置只能生成一次。
+
+        mode 留空跟随库层默认。选 live 时先做前置检查再落 started 事件：
+        跑不起来的请求不能把唯一一次生成名额占掉。
+        """
         config = self.store.get_config(config_id)
         if config is None:
             raise NotFound(f"配置记录 {config_id!r} 不存在")
+        mode = resolve_mode(mode)
+        scenario = build_scenario(config)
         # 守卫与「追加 started 事件」必须原子 —— 否则两个并发请求会同时
         # 通过检查，把同一份配置生成两次（spec §6.3 / §12 的 409）。
         with self._lock:
             existing = self.store.generation_for_config(config_id)
             if existing is not None:
                 raise AlreadyGenerated(f"该配置已生成过（{existing}），不能重复生成")
+            # 前置检查放在锁内、started 之前：409（已生成）比 422（环境不够）
+            # 更先说清，而两者都必须比事件更早 —— 账本只追加，写早了收不回。
+            if mode == MODE_LIVE:
+                reason = live_preflight_error(scenario, config["protocol"])
+                if reason is not None:
+                    raise WebError(f"这份配置跑不了 live：{reason}")
             generation_id = f"gen_{uuid.uuid4().hex[:12]}"
             output_dir = self.store.generation_dir(generation_id)
             self.store.append_event(
@@ -239,6 +345,8 @@ class GenerationService:
                     "generation_id": generation_id,
                     "config_id": config_id,
                     "config_name": config.get("name"),
+                    "dataset_name": resolve_dataset_name(config, generation_id),
+                    "mode": mode,
                     "output_dir": str(output_dir),
                     "created_at": _now(),
                 }
@@ -248,25 +356,29 @@ class GenerationService:
                 "done": 0,
                 "total": 0,
                 "phase": "building",
+                "mode": mode,
                 "error": None,
             }
             self._jobs[generation_id] = job
         thread = threading.Thread(
-            target=self._run, args=(config, generation_id, output_dir, job), daemon=True
+            target=self._run,
+            args=(config, scenario, generation_id, output_dir, job, mode),
+            daemon=True,
         )
         thread.start()
-        return {"generation_id": generation_id, "status": "running"}
+        return {"generation_id": generation_id, "status": "running", "mode": mode}
 
     def _run(
         self,
         config: dict[str, Any],
+        scenario: Scenario,
         generation_id: str,
         output_dir: Path,
         job: dict[str, Any],
+        mode: str,
     ) -> None:
         started = time.monotonic()
         try:
-            scenario = build_scenario(config)
             adapter = get_adapter(config["protocol"])
 
             def on_progress(done: int, total: int) -> None:
@@ -276,7 +388,15 @@ class GenerationService:
                     job["phase"] = "writing"
 
             build_dataset(
-                scenario, adapter, output_dir, name=generation_id, on_progress=on_progress
+                scenario,
+                adapter,
+                output_dir,
+                name=resolve_dataset_name(config, generation_id),
+                on_progress=on_progress,
+                mode=mode,
+                # 一段生成一个 netns：并发跑多份时，共用同名拓扑会让两份
+                # 抓包互相拆走对方的包（接口名是这里唯一的隔离手段）
+                tag=generation_id,
             )
             manifest = json.loads(
                 (output_dir / "manifest.json").read_text(encoding="utf-8")
@@ -352,6 +472,9 @@ def _artifact_summaries(manifest: dict[str, Any]) -> list[dict[str, Any]]:
             "len": entry["len"],
             "sha256": entry["sha256"],
             "has_response": "resp_len" in entry,
+            # 字节从哪来：live 是真实通信抓下来的，synthetic 是造的。
+            # 没这个键的 manifest 来自 provenance 特性之前，当时只有构造。
+            "provenance": entry.get("provenance", "synthetic"),
             "pcap_file": entry.get("pcap_file"),
             "pcap_index": entry.get("pcap_index"),
         }
@@ -450,4 +573,75 @@ def artifact_detail(
             if response
             else None
         ),
+    }
+
+
+#: 预览单段会话 pcap 时最多返回的包数（超出部分截断，总数仍报真实值）。
+PCAP_PREVIEW_LIMIT = 500
+
+
+def list_pcap_sessions(store: WebStore, generation_id: str) -> list[dict[str, Any]]:
+    """列出一次生成里的会话 pcap（tier/协议_传输 → 包数）。
+
+    以 manifest 的 sessions 块为准（含握手/挥手的真实包数），只保留盘上
+    确实存 session.pcap 的会话。
+    """
+    manifest = read_manifest(store, generation_id)
+    if manifest is None:
+        raise NotFound(f"生成记录 {generation_id!r} 的数据集不存在")
+    base = store.generation_dir(generation_id)
+    sessions = manifest.get("sessions") or {}
+    out: list[dict[str, Any]] = []
+    for key in sorted(sessions):
+        pcap = base / key / "session.pcap"
+        if not pcap.is_file():
+            continue
+        protocol, _, transport = key.partition("/")
+        out.append(
+            {
+                "session": key,
+                "packet_count": sessions[key],
+                "tier": protocol,
+                "transport": transport,
+            }
+        )
+    return out
+
+
+def _pcap_row(packet: Any, index: int) -> dict[str, Any]:
+    """把 scapy 包折成一行预览数据。"""
+    return {
+        "index": index,
+        "length": len(packet),
+        "summary": packet.summary() or "(空包)",
+        "hex": packet.original[:64].hex(" "),
+        "truncated": len(packet.original) > 64,
+    }
+
+
+def preview_pcap(
+    store: WebStore, generation_id: str, session: str, limit: int = PCAP_PREVIEW_LIMIT
+) -> dict[str, Any]:
+    """用 scapy 读一段会话 pcap，返回逐包摘要供页面预览。
+
+    session 形如 ``<tier>/<protocol>_<transport>``（即 manifest 的会话键）。
+    scapy 只在函数内延迟 import，不依赖它的用例不会被牵连。
+    """
+    base = store.generation_dir(generation_id).resolve()
+    target = (base / session / "session.pcap").resolve()
+    if not target.is_relative_to(base) or target.name != "session.pcap":
+        raise NotFound(f"会话 {session!r} 的 pcap 不存在")
+    if not target.is_file():
+        raise NotFound(f"会话 {session!r} 的 pcap 不存在")
+    from scapy.all import rdpcap
+
+    packets = rdpcap(str(target))
+    total = len(packets)
+    shown = [_pcap_row(packet, index) for index, packet in enumerate(packets[:limit])]
+    return {
+        "session": session,
+        "total": total,
+        "shown": len(shown),
+        "limit": limit,
+        "packets": shown,
     }

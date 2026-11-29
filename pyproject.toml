@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "ICS 工控协议流量生成器"
 requires-python = ">=3.11"
 dependencies = [
-    "scapy>=2.6",
+    "scapy>=2.8.0",
     "pymodbus>=3.8",
     "pydantic>=2.0",
     "jsonschema>=4.20",
@@ -19,6 +19,19 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "httpx>=0.28"]
 web = ["fastapi>=0.115", "uvicorn>=0.34", "jinja2>=3.1"]
+# S7 服务端（Task 8）与互通校验要用 python-snap7 —— **可选依赖**：
+# 本仓的 S7 帧构造不依赖它，测试也不依赖它。
+s7 = ["python-snap7>=3.5"]
+# live 生成（真起对端 + 服务端抓包）要的外部协议栈。构造流水线一条都不
+# 依赖它们：缺了谁，只有那个协议的 live 端点在被用到时报错并指名这个
+# extra，其余协议照常跑。enip 用的是本仓自研服务端 + pycomm3 客户端，
+# 故不需要 cpppo。
+live = [
+    "python-snap7>=3.5",
+    "asyncua>=1.0",
+    "bacpypes3>=0.1",
+    "pycomm3>=1.2",
+]
 
 [project.scripts]
 icsgen = "icsgen.cli:app"
@@ -27,7 +40,37 @@ icsgen = "icsgen.cli:app"
 include = ["icsgen*"]
 
 [tool.setuptools.package-data]
-"icsgen.protocols.modbus" = ["catalog.yaml"]
+"icsgen.protocols.modbus" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.dnp3" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.bacnet" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.fins" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.hartip" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.iec104" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.c37118" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.opcua" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.ethercat" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.enip" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.s7" = ["catalog.yaml", "mutation.yaml"]
+"icsgen.protocols.pnio" = ["catalog.yaml", "mutation.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    # 真实通信用例：要 root（或 CAP_NET_ADMIN+CAP_NET_RAW）、iproute2、抓包权限，
+    # 且单条场景耗时从毫秒级升到秒级 —— CI 只挑一个协议冒烟，本地全量。
+    "live: 需要 netns/veth 与抓包权限的真实通信用例",
+]
+filterwarnings = [
+    "error",
+    "default::UserWarning:fastapi.*",
+    "default::UserWarning:starlette.*",
+    "default::DeprecationWarning:scapy.*",
+    "default::DeprecationWarning:pymodbus.*",
+    # 下面四个是 live 路径的外部协议栈：它们内部用的 asyncio / typing API 在
+    # 新 Python 上被标记废弃，不是我们能改的东西，也不该因此把整个测试套件
+    # 判红。与 scapy / pymodbus 同口径 —— 只压这些包自己的模块命名空间。
+    "default::DeprecationWarning:asyncua.*",
+    "default::DeprecationWarning:bacpypes3.*",
+    "default::DeprecationWarning:pycomm3.*",
+    "default::DeprecationWarning:snap7.*",
+]

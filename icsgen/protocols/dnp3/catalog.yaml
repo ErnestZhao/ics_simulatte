@@ -1,0 +1,54 @@
+# DNP3（IEEE 1815）的操作目录。
+#
+# 每个条目声明操作名、所用布局、**应用层功能码**与可用变体。
+#
+# DNP3 的层次与 Modbus 不同：链路层（含两处 CRC）+ 传输层 + 应用层，
+# 应用层 = 应用控制字节 + 功能码 + 对象。功能码在这里声明，对象由
+# `layouts.py` 的布局逐字段拼装，链路/传输层由 `framing.py` 负责。
+#
+# 对象一律走「1 字节指标前缀（qfi 0x18）+ 单指标」或「qfi 0x01 + 16 位
+# 起止指标」两种短形式 —— 一个传输块最多装 15 字节应用数据，长形式（如
+# g12v1 的 2 字节指标前缀 + 通断延时）会溢出成分块帧，而 tshark 对 g12v1
+# 的字段序与 IEEE 1815 相反（把 Count 读在 On Time 之前），对拍无意义。
+# 控制命令因此用 g11v1（无时延版）而不是 g12v1。
+#
+# 类轮询的变体号 = 等级号 + 1（g60v1 是 class 0），这是 DNP3 的固定
+# 对应关系，目录按它给每个等级各立一个操作。承载它的参数叫
+# `class_variation`（不是 `variation`）—— 应答侧的 g1v1 也有一个同名
+# 字段，内核的取值字典按字段名索引，撞名会让轮询请求的对象头被应答
+# 改写（见 `layouts.py` 的 `_READ_CLASS`）。`class_variation` 的上界是
+# 4（class 3）。
+#
+# 组号取自 IEEE 1815 的对象族：g1 单点输入、g10 二进制输出、g22 累计量、
+# g30 模拟量输入、g40 模拟量输出状态、g43 模拟量输出控制、g60 类轮询。
+# ⚠️ **变体号按 tshark 的类型表选**，不按教科书的语义选：g30v1 / g40v1 在
+# tshark 里是 32 位**整数**（写成浮点字节它一声不响地读成 1099431936），
+# 浮点只认 g30v5（输入）与 g43v5（输出控制）；语义更贴切的 g28
+# （Analog Output — Measurement）与规范里的 float 设定点 g45，tshark 一个
+# 变体都不认，只会给「Unknown Object\Variation」告警。
+# 浮点取值（4 字节 IEEE 754 小端）在目录里以十进制数给出，
+# 由适配器按 `type: number` 换算成字节 —— 内核的字段宽度表没有 float32。
+protocol: dnp3
+transports: [tcp]
+operations:
+  # ---- 类轮询（g60，功能码 1 Read）----
+  - {name: dnp3.read_class0, summary: 轮询 class 0 全数据 (g60v1), layout: read_class, func_code: 1, variants: [normal, boundary, exception], params: {class_variation: {type: integer, minimum: 1, maximum: 4, default: 1}}}
+  - {name: dnp3.read_class1, summary: 轮询 class 1 事件 (g60v2), layout: read_class, func_code: 1, variants: [normal, boundary, exception], params: {class_variation: {type: integer, minimum: 1, maximum: 4, default: 2}}}
+  - {name: dnp3.read_class2, summary: 轮询 class 2 事件 (g60v3), layout: read_class, func_code: 1, variants: [normal, boundary, exception], params: {class_variation: {type: integer, minimum: 1, maximum: 4, default: 3}}}
+  - {name: dnp3.read_class3, summary: 轮询 class 3 事件 (g60v4), layout: read_class, func_code: 1, variants: [normal, boundary, exception], params: {class_variation: {type: integer, minimum: 1, maximum: 4, default: 4}}}
+  # ---- 点位读取（功能码 1 Read，qfi 0x01 + 16 位起止指标）----
+  - {name: dnp3.read_binary_input, summary: 读二进制输入 (g1v1), layout: binary_input, func_code: 1, variants: [normal, boundary, exception], params: {start: {type: integer, minimum: 0, maximum: 65535, default: 1}, stop: {type: integer, minimum: 0, maximum: 65535, default: 8}}}
+  - {name: dnp3.read_binary_output, summary: 读二进制输出状态 (g10v2), layout: binary_output, func_code: 1, variants: [normal, boundary, exception], params: {start: {type: integer, minimum: 0, maximum: 65535, default: 1}, stop: {type: integer, minimum: 0, maximum: 65535, default: 8}}}
+  - {name: dnp3.read_analog_input, summary: 读模拟量输入 (g30v5 浮点), layout: analog_input, func_code: 1, variants: [normal, boundary, exception], params: {start: {type: integer, minimum: 0, maximum: 65535, default: 1}, stop: {type: integer, minimum: 0, maximum: 65535, default: 4}}}
+  - {name: dnp3.read_analog_output, summary: 读模拟量输出状态 (g40v1 32 位整数), layout: analog_output, func_code: 1, variants: [normal, boundary, exception], params: {start: {type: integer, minimum: 0, maximum: 65535, default: 1}, stop: {type: integer, minimum: 0, maximum: 65535, default: 4}}}
+  - {name: dnp3.read_counter, summary: 读累计量计数器 (g22v1), layout: counter, func_code: 1, variants: [normal, boundary, exception], params: {start: {type: integer, minimum: 0, maximum: 65535, default: 1}, stop: {type: integer, minimum: 0, maximum: 65535, default: 4}}}
+  # ---- 开关命令（功能码 3/4/5，对象 g11v1 = 无时延的输出命令）----
+  - {name: dnp3.select_binary_output, summary: 选择二进制输出 (Select g11v1), layout: control_relay, func_code: 3, variants: [normal, boundary, exception], params: {index: {type: integer, minimum: 0, maximum: 255, default: 1}, op_type: {type: integer, minimum: 0, maximum: 255, default: 3}}}
+  - {name: dnp3.operate_binary_output, summary: 执行已选择的二进制输出 (Operate g11v1), layout: control_relay, func_code: 4, variants: [normal, boundary, exception], params: {index: {type: integer, minimum: 0, maximum: 255, default: 1}, op_type: {type: integer, minimum: 0, maximum: 255, default: 3}}}
+  - {name: dnp3.direct_operate_binary_output, summary: 直接操作二进制输出 (DirectOperate g11v1), layout: control_relay, func_code: 5, variants: [normal, boundary, exception], params: {index: {type: integer, minimum: 0, maximum: 255, default: 1}, op_type: {type: integer, minimum: 0, maximum: 255, default: 2}}}
+  # ---- 写设定点（功能码 2 Write，对象 g43v5 = 控制码 + 32 位浮点）----
+  - {name: dnp3.write_analog_output, summary: 写模拟量输出设定点 (g43v5 浮点), layout: write_analog, func_code: 2, variants: [normal, boundary, exception], params: {index: {type: integer, minimum: 0, maximum: 255, default: 1}, value: {type: number, minimum: -1000, maximum: 1000, default: 17.0}, code: {type: integer, minimum: 0, maximum: 255, default: 0}}}
+  # ---- 管理类（无对象）----
+  - {name: dnp3.cold_restart, summary: 冷重启 (ColdRestart), layout: restart, func_code: 13, variants: [normal, exception], params: {}}
+  - {name: dnp3.warm_restart, summary: 热重启 (WarmRestart), layout: restart, func_code: 14, variants: [normal, exception], params: {}}
+  - {name: dnp3.unsolicited_confirm, summary: 确认从站主动上报 (Confirm / 应答侧 UNS), layout: confirm, func_code: 0, variants: [normal, exception], params: {}}

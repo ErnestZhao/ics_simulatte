@@ -1,0 +1,64 @@
+# IEC 60870-5-104 的变异字段白名单。
+#
+# 变异规则本身与协议无关（`icsgen/mutate/rules.py`），协议相关的是
+# 「哪个字节是哪个字段」—— 这里把它声明成数据。四个概念名与内核一致，
+# 故直接用内核的加载器（不需要像 S7 / PROFINET 那样自带 loader）。
+#
+# ## 载荷相对偏移（注意 IEC 104 的多字节整数是**小端**）
+#
+# 变异规则拿到的是 `ProtocolFrame.payload`（不含 Ether / IP / TCP 封装），
+# 一帧 APDU 的开头是固定的::
+#
+#     68 | len | ctrl1 ctrl2 ctrl3 ctrl4 | typeid | vsq | cause | oa | addr(2) | ioa(3) | …
+#     0    1     2     3     4     5       6        7     8       9    10  11    12 13 14
+#
+#   · `length`  → 第 1 字节的 APDU 长度（定长分帧全靠它，改一个字节
+#     tshark 就报 `Invalid Apdulen`）；
+#   · `code`    → 第 6 字节的 typeId（IEC 104 没有独立功能码，类型标识符
+#     就是服务码）；
+#   · `address` → 第 10-11 字节的公共地址（16 位小端）；
+#   · `crc`     → **没有**（IEC 104 的 APDU 不带校验和，可靠性由 TCP 与
+#     序号重传负责）。
+#
+# ## 两级守卫
+#
+# 所有字段都要求第 0 字节是 0x68（启动字符）—— IEC 104 的 TCP 端口可以被
+# 改写，不能靠端口判身份。
+#
+# `code` 与 `address` 还多一条**位级**守卫：第 2 字节（ctrl1）的 bit0 必须
+# 为 0，也就是「这一帧是 I 帧」。U 帧与 S 帧只有 6 字节、根本没有 typeId 与
+# 公共地址，内核的 `locate()` 又不做越界检查，不加这条守卫就会把 U 帧的
+# ctrl4 / 缓冲区外的字节当成 typeId 来改。用掩码表达位前提而不是逐字节相等，
+# 正是内核守卫支持 `mask` 的用途。
+protocol: iec104
+anchors:
+  frame: 0
+fields:
+  # APDU 长度字段（第 1 字节）。下界 4：规范规定 len 取 4..253，
+  # 小于 4 连控制域都装不下，tshark 会换一种形态报（见 framing.corrupt_length）。
+  length:
+    offset: 1
+    width: 1
+    endian: big
+    min_value: 4
+    guard: {offset: 0, bytes: [0x68]}
+  # ASDU 类型标识符（第 6 字节），只在 I 帧里存在。下界 1：0 不是合法的 typeId。
+  code:
+    offset: 6
+    width: 1
+    endian: big
+    min_value: 1
+    guard:
+      - {offset: 0, bytes: [0x68]}
+      - {offset: 2, bytes: [0x00], mask: [0x01]}
+  # 公共地址（第 10-11 字节，小端），只在 I 帧里存在
+  address:
+    offset: 10
+    width: 2
+    endian: little
+    min_value: 0
+    guard:
+      - {offset: 0, bytes: [0x68]}
+      - {offset: 2, bytes: [0x00], mask: [0x01]}
+  # IEC 104 没有链路层 / 应用层校验和
+  crc: null

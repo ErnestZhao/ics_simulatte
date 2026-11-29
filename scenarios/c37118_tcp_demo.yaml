@@ -1,0 +1,133 @@
+name: c37118_tcp_demo
+description: IEEE C37.118 Synchrophasor 演示场景（TCP 4712），主站命令驱动的完整会话：要配置、开流、收数、要 HEADER、停流，含保留命令码与边界/异常语义
+# C37.118 的 TCP 载体与 UDP 的帧字节**完全同构** —— 不像 FINS/TCP 要套一层
+# "FINS"+length 包装层，一个 TCP 段就是一帧。区别只在部署惯例：命令与配置
+# 走 TCP（要可靠投递），高速数据流可以走 UDP 组播。本场景把七条命令与它们
+# 各自引出的帧排在同一条 TCP 会话里，读起来就是一次真实的 PMU 接入过程。
+#
+# ⚠️ 全部操作单向：`build_response` 恒返回 None，场景每条写
+# `expect_response: false`。「主站发 get config frame 2 → PMU 回一份 CONFIG-2」
+# 在数据集里表现成**相邻的两条操作**（命令的应答本来就是另一帧型的帧，
+# 那是另一个操作），而不是一条操作的 request/response 对。
+#
+# ⚠️ DATA 永远排在 CONFIG 之后：DATA 帧不描述自己的规模，tshark 只按同会话
+# 那份 CONFIG 数它的字节。错配的实测后果是「整帧不深解且不报任何 expert」，
+# 于是这份场景里 DATA 的形状（3 相量 / 1 模拟量 / 1 数字）与 CONFIG 的缺省
+# 形状始终一致 —— 连 boundary 也不顶形状（`layouts.SHAPE_PARAMS`）。
+#
+# ⚠️ 生成的数据集会按变体切成 legit / abnormal 两份 pcap，**CONFIG 只落在
+# legit 那份**：exception 与 illegal_fc 的操作被分到 abnormal，于是 abnormal
+# 里那条 DATA 前面没有 CONFIG，tshark 只导原始 `synphasor.data`、一条 expert
+# 都不报（实测）。这不是帧错了，是分层把上下文切开了 —— 想核对 FLAGS 的位
+# 念法要在 legit 那份里看 boundary 帧。
+transport:
+  kind: tcp
+  src_ip: 10.0.0.5
+  dst_ip: 10.0.0.9
+  sport: 51000
+  dport: 4712
+  session: full
+operations:
+  # ---- 接入：主站先要一份 CONFIG-2，PMU 才推数据 ----
+  # CMDWORD=5 = get config frame 2；tshark 念 `Command: send CFG-2 frame (0x0005)`
+  - op: c37118.get_config_frame_2
+    variant: normal
+    expect_response: false
+  # 应答的 CONFIG-2：3 相量 / 1 模拟量 / 1 数字状态字，TIMEBASE=1000000
+  - op: c37118.config_frame_2
+    variant: normal
+    expect_response: false
+
+  # ---- 开流：CMDWORD=2，随后就是连续的数据帧 ----
+  # tshark 念 `Command: data transmission on (0x0002)`（逐字实测，1..9 全表见
+  # inspect.COMMAND_NAMES；0x0007 与 0x1000 以上念 reserved codes、
+  # 0x0100..0x0FFF 念 user designation，都不报 expert）
+  - op: c37118.data_transmission_on
+    params: {fracsec: 100000}
+    variant: normal
+    expect_response: false
+  # fracsec 每帧 +20000 = 20 ms（FOM=50 的一拍），与真 PMU 的推送节奏一致
+  - op: c37118.data_frame
+    params: {fracsec: 100000}
+    variant: normal
+    expect_response: false
+  - op: c37118.data_frame
+    params: {fracsec: 120000}
+    variant: normal
+    expect_response: false
+  - op: c37118.data_frame
+    params: {fracsec: 140000}
+    variant: normal
+    expect_response: false
+
+  # ---- 要 HEADER：CMDWORD=3，PMU 回的 HEADER 帧里 CMDWORD 填的就是 3 ----
+  - op: c37118.get_header_frame
+    params: {fracsec: 160000}
+    variant: normal
+    expect_response: false
+  # HEADER 的体是 STATWS / FRAMESIZE / CMDWORD 三个 16 位字。⚠️ tshark 不深解
+  # 它们（只导原始 `synphasor.data`），这里按「本 HEADER 是对 CMDWORD=3 的
+  # 应答」填，与上面那条命令配对
+  - op: c37118.header_frame
+    params: {command: 3, frame_size: 1, status: 0, fracsec: 180000}
+    variant: normal
+    expect_response: false
+
+  # ---- 要老版配置：CMDWORD=4 = get config frame 1 ----
+  - op: c37118.get_config_frame_1
+    params: {fracsec: 200000}
+    variant: normal
+    expect_response: false
+  - op: c37118.config_frame_1
+    params: {fracsec: 220000}
+    variant: normal
+    expect_response: false
+
+  # ---- 要 CONFIG-3：命令合法，但本仓不产 CONFIG-3 帧 ----
+  # ⚠️ 实测 tshark 对 CONFIG-3（帧型 7）只导原始字节、不深解载荷，本仓因此
+  # 没有 config_frame_3 操作（见 catalog.yaml 文件头）；命令一侧照产，
+  # 数据集里就表现为「主站问了，PMU 用别的方式回答」
+  - op: c37118.get_config_frame_3
+    params: {fracsec: 240000}
+    variant: normal
+    expect_response: false
+
+  # ---- 扩展帧：CMDWORD=8 是唯一带 CMDWORDN 尾缀的命令（extended_bytes: 4）----
+  # tshark 念 `Extended frame data: 00000000`，帧长因此从 18 变 22 字节
+  - op: c37118.extended_frame
+    params: {fracsec: 260000}
+    variant: normal
+    expect_response: false
+
+  # ---- 数据流的两种「不好」：边界顶格与 PMU 自报不可信 ----
+  # boundary：内容值顶格 + FLAGS 九位全 1 → tshark 除了深解值之外还念两条
+  # Note 级提示（Data Error / PMU not sync）；exception：只压 status=3 与 sync
+  - op: c37118.data_frame
+    params: {fracsec: 280000}
+    variant: boundary
+    expect_response: false
+  - op: c37118.data_frame
+    params: {fracsec: 300000}
+    variant: exception
+    expect_response: false
+
+  # ---- 非法命令：命令字换成保留码 0x0007 ----
+  # ⚠️ C37.118 没有「未知命令」这个概念，illegal_fc 变体的落点就是保留码区间；
+  # 实测 tshark 对 0x0007 念 `reserved codes` 且**不报 expert**（帧结构完全
+  # 合法，只是命令没定义），metadata 里 `illegal_function_code` 记着用户原本
+  # 要的那条命令（5），帧里躺的是 7 —— 两者本就该不同
+  - op: c37118.get_config_frame_2
+    params: {fracsec: 320000}
+    variant: illegal_fc
+    expect_response: false
+  - op: c37118.data_transmission_on
+    params: {fracsec: 340000}
+    variant: illegal_fc
+    expect_response: false
+
+  # ---- 停流：CMDWORD=1，PMU 之后不再推 DATA ----
+  # tshark 念 `Command: data transmission off (0x0001)`（逐字实测）
+  - op: c37118.data_transmission_off
+    params: {fracsec: 360000}
+    variant: normal
+    expect_response: false

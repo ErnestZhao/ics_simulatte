@@ -3,6 +3,8 @@
 {% block content %}
 <h1>生成 {{ generation.id }}</h1>
 <p class="note">配置：{{ generation.config_name }}（{{ generation.config_id }}）</p>
+{% if generation.dataset_name %}<p class="note">数据包：{{ generation.dataset_name }}</p>{% endif %}
+{% if generation.mode %}<p class="note">流水线：{{ generation.mode }}（live 的字节来自真起对端与服务端侧抓包）</p>{% endif %}
 
 <div id="generation" data-generation-id="{{ generation.id }}" data-status="{{ generation.status }}">
 {% if generation.status == "running" %}
@@ -16,12 +18,13 @@
 {% if generation.status == "succeeded" %}
 <section class="panel">
   <h2>产物（{{ generation.artifacts | length }} 条）</h2>
-  <p>
-    <a href="/api/generations/{{ generation.id }}/archive.zip">下载整个数据集（zip）</a>
+  <p class="toolbar">
+    <a class="btn primary" href="/api/generations/{{ generation.id }}/archive.zip">下载整个数据集（zip）</a>
+    <span class="note">页面不再提供单帧 .bin / .hex 下载；如需原始字节请从上面的 zip 获取。</span>
   </p>
   <table>
     <thead>
-      <tr><th>操作</th><th>变体</th><th>层</th><th>长度</th><th>pcap 位置</th><th>下载</th></tr>
+      <tr><th>操作</th><th>变体</th><th>层</th><th>字节来源</th><th>长度</th><th>pcap 位置</th></tr>
     </thead>
     <tbody>
     {% for item in generation.artifacts %}
@@ -29,16 +32,20 @@
         <td>{{ item.op }}</td>
         <td>{{ item.variant }}</td>
         <td>{{ item.tier }}</td>
+        <td>{{ item.provenance }}</td>
         <td>{{ item.len }}</td>
         <td>{{ item.pcap_file }} #{{ item.pcap_index }}</td>
-        <td>
-          <a href="/api/generations/{{ generation.id }}/download/{{ item.tier }}/{{ item.protocol }}_{{ item.transport }}/frames/{{ item.id | urlencode }}.bin">.bin</a>
-          <a href="/api/generations/{{ generation.id }}/download/{{ item.tier }}/{{ item.protocol }}_{{ item.transport }}/frames/{{ item.id | urlencode }}.hex">.hex</a>
-        </td>
       </tr>
     {% endfor %}
     </tbody>
   </table>
+</section>
+
+<section class="panel">
+  <h2>pcap 预览</h2>
+  <p class="note">选择一个会话查看 pcap 里的逐包内容（含 TCP 握手与挥手）。</p>
+  <div id="pcap-sessions" class="pcap-sessions" data-generation-id="{{ generation.id }}"></div>
+  <div id="pcap-view"></div>
 </section>
 
 <section class="panel">

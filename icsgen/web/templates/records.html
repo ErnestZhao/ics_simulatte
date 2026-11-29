@@ -34,13 +34,15 @@
 <h2>生成记录</h2>
 <table>
   <thead>
-    <tr><th>生成</th><th>配置</th><th>状态</th><th>产物数</th><th>包数</th><th>耗时</th><th>开始时间</th></tr>
+    <tr><th>生成</th><th>配置</th><th>数据包</th><th>流水线</th><th>状态</th><th>产物数</th><th>包数</th><th>耗时</th><th>开始时间</th></tr>
   </thead>
   <tbody>
   {% for generation in generations %}
     <tr>
       <td><a href="/generations/{{ generation.id }}">{{ generation.id }}</a></td>
       <td>{{ generation.config_name }}</td>
+      <td>{{ generation.dataset_name if generation.dataset_name else "-" }}</td>
+      <td>{{ generation.mode if generation.mode else "-" }}</td>
       <td>
         {{ generation.status }}
         {% if generation.error %}<span class="error">— {{ generation.error }}</span>{% endif %}
@@ -51,7 +53,7 @@
       <td>{{ generation.created_at }}</td>
     </tr>
   {% else %}
-    <tr><td colspan="7">还没有生成记录。</td></tr>
+    <tr><td colspan="9">还没有生成记录。</td></tr>
   {% endfor %}
   </tbody>
 </table>

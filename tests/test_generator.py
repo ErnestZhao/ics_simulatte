@@ -1,9 +1,19 @@
 """Modbus 适配器与生成流水线。"""
 
+import inspect
 import json
 from pathlib import Path
 
-from icsgen.generator import build_dataset
+import pytest
+
+from icsgen.generator import (
+    DEFAULT_MODE,
+    LIVE_VARIANTS,
+    MODE_LIVE,
+    MODE_SYNTHETIC,
+    build_dataset,
+    is_live_operation,
+)
 from icsgen.protocols.modbus.adapter import load_modbus_adapter
 from icsgen.spec.catalog import load_catalog
 from icsgen.spec.loader import load_scenario
@@ -81,7 +91,7 @@ def test_build_dataset_writes_manifest_and_frames(tmp_path):
             Operation(op="modbus.write_multiple_registers", params={"quantity": 2}),
         ),
     )
-    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo")
+    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo", mode=MODE_SYNTHETIC)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["counts"]["legit"] == 2
     assert len(manifest["artifacts"]) == 2
@@ -104,7 +114,7 @@ def test_build_dataset_separates_abnormal_tier(tmp_path):
             ),
         ),
     )
-    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo")
+    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo", mode=MODE_SYNTHETIC)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["counts"]["legit"] == 1
     assert manifest["counts"]["abnormal"] == 1
@@ -166,7 +176,7 @@ def test_dataset_pairs_request_and_response(tmp_path):
         transport={"kind": "tcp"},
         operations=(Operation(op="modbus.read_holding_registers", params={"quantity": 3}),),
     )
-    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo")
+    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo", mode=MODE_SYNTHETIC)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     entry = manifest["artifacts"][0]
     assert entry["pcap_index"] == 3
@@ -190,7 +200,7 @@ def test_progress_callback_reports_every_interaction(tmp_path):
     )
     seen = []
     build_dataset(
-        scenario, adapter, tmp_path / "ds", name="demo",
+        scenario, adapter, tmp_path / "ds", name="demo", mode=MODE_SYNTHETIC,
         on_progress=lambda done, total: seen.append((done, total)),
     )
     assert seen == [(1, 2), (2, 2)]
@@ -252,7 +262,7 @@ def test_transaction_id_wraps_after_65536(tmp_path, monkeypatch):
             for _ in range(65538)
         ),
     )
-    root = build_dataset(scenario, CapturingAdapter(), tmp_path / "ds", name="demo")
+    root = build_dataset(scenario, CapturingAdapter(), tmp_path / "ds", name="demo", mode=MODE_SYNTHETIC)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     assert len(manifest["artifacts"]) == 65538
     assert len(captured) == 65538
@@ -284,7 +294,7 @@ def test_tcp_session_starts_with_handshake_and_ends_with_teardown(tmp_path):
             ),
         ),
     )
-    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo")
+    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo", mode=MODE_SYNTHETIC)
     packets = rdpcap(str(root / "legit" / "modbus_tcp" / "session.pcap"))
     flags = [p[TCP].flags for p in packets]
     assert flags[:3] == ["S", "SA", "A"]
@@ -322,7 +332,7 @@ def test_data_session_mode_emits_only_data_segments(tmp_path):
         transport={"kind": "tcp", "session": "data"},
         operations=(Operation(op="modbus.read_holding_registers", params={"quantity": 3}),),
     )
-    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo")
+    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo", mode=MODE_SYNTHETIC)
     packets = rdpcap(str(root / "legit" / "modbus_tcp" / "session.pcap"))
     flags = [p[TCP].flags for p in packets]
     # 全是数据段：没有 S / SA / A 的握手，也没有 FA / A / FA / A 的挥手
@@ -350,8 +360,8 @@ def test_udp_dataset_pairs_request_and_response(tmp_path):
         transport={"kind": "udp"},
         operations=(Operation(op="modbus.read_holding_registers", params={"quantity": 3}),),
     )
-    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo")
-    packets = rdpcap(str(root / "legit" / "modbus_tcp" / "session.pcap"))
+    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo", mode=MODE_SYNTHETIC)
+    packets = rdpcap(str(root / "legit" / "modbus_udp" / "session.pcap"))
     # 一次操作 = 请求 + 应答两包，没有握手也没有挥手
     assert len(packets) == 2
     assert all(UDP in packet for packet in packets)
@@ -365,12 +375,11 @@ def test_udp_dataset_pairs_request_and_response(tmp_path):
     assert bytes(request[UDP].payload)[7] == 0x03
 
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    # 链路类型记在 manifest 的传输块里：产物的 transport 字段是协议的
-    # 传输名（tcp/rtu，指 MBAP 还是 CRC 组帧），链路是 TCP 还是 UDP
-    # 由这一块说了算。
+    # 链路类型记在 manifest 的传输块里；产物的 transport 字段记的是链路
+    # 名字（tcp/udp/rtu/l2）—— UDP 链路不再被写成 tcp。
     assert manifest["transport"]["kind"] == "udp"
     entry = manifest["artifacts"][0]
-    assert entry["transport"] == "tcp"
+    assert entry["transport"] == "udp"
     assert entry["pcap_index"] == 0
     assert entry["pcap_resp_index"] == 1
 
@@ -390,7 +399,7 @@ def test_tcp_session_sequence_numbers_are_coherent(tmp_path):
             Operation(op="modbus.write_multiple_registers", params={"quantity": 2}),
         ),
     )
-    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo")
+    root = build_dataset(scenario, adapter, tmp_path / "ds", name="demo", mode=MODE_SYNTHETIC)
     packets = rdpcap(str(root / "legit" / "modbus_tcp" / "session.pcap"))
     # 按 IP 判定方向：客户端源端口比目的端口大，不能用端口大小判
     client = [p[TCP] for p in packets if p[IP].src == "192.168.1.10"]
@@ -420,3 +429,138 @@ def test_tcp_session_sequence_numbers_are_coherent(tmp_path):
     fin = [t for t in client if t.flags == "FA"]
     assert len(fin) == 1
     assert fin[0].seq == 0x1001 + sum(len(bytes(t.payload)) for t in data_client)
+
+
+# ==================== 流水线路由 ====================
+
+
+def _one_operation(variant=Variant.NORMAL):
+    """一条只有单个操作的 tcp 场景，够用来考「交给哪条流水线」。"""
+    from icsgen.spec.model import Operation
+
+    return Scenario(
+        name="demo",
+        transport={"kind": "tcp"},
+        operations=(
+            Operation(
+                op="modbus.read_holding_registers",
+                params={"quantity": 3},
+                variant=variant,
+            ),
+        ),
+    )
+
+
+def _fake_live(monkeypatch, calls):
+    """把 live 流水线换成只会记参数的桩，返回它以避免真去建命名空间。"""
+
+    def stub(scenario, adapter, root, *, name=None, on_progress=None, **options):
+        calls.append(
+            {
+                "scenario": scenario,
+                "adapter": adapter,
+                "root": root,
+                "name": name,
+                "on_progress": on_progress,
+                **options,
+            }
+        )
+        return root
+
+    # 路由是函数内的 ``from .live.runner import build_dataset_live``：
+    # 每次调用才去模块上取名字，所以桩打在模块属性上就来得及。
+    monkeypatch.setattr("icsgen.live.runner.build_dataset_live", stub)
+    return stub
+
+
+def test_the_default_pipeline_is_live():
+    """库层默认已经是 live：不写 mode 的调用要的是真通信，不是构造字节。
+
+    CLI 的 ``--mode`` 和 Web 请求里的留空都跟随这个常量，所以整个项目只有
+    一处默认值；想拿构造字节的调用点必须自己写死 ``MODE_SYNTHETIC``。
+    """
+    assert DEFAULT_MODE == MODE_LIVE
+    mode_default = inspect.signature(build_dataset).parameters["mode"].default
+    assert mode_default == DEFAULT_MODE
+
+
+def test_an_omitted_mode_hands_the_work_to_the_live_pipeline(tmp_path, monkeypatch):
+    """不传 mode 就走 live 分支，位置参数与回调原样下传。"""
+    calls = []
+    _fake_live(monkeypatch, calls)
+    adapter = load_modbus_adapter()
+    scenario = _one_operation()
+
+    def progress(done, total):
+        del done, total  # 只需要认出“是不是同一个回调”
+
+    root = tmp_path / "ds"
+    got = build_dataset(scenario, adapter, root, name="demo", on_progress=progress)
+
+    assert got == root
+    assert len(calls) == 1
+    assert calls[0]["scenario"] is scenario
+    assert calls[0]["adapter"] is adapter
+    assert calls[0]["root"] == root
+    assert calls[0]["name"] == "demo"
+    assert calls[0]["on_progress"] is progress
+    # 桩没写盘。目录还在就说明构造路径也被跑了一遍——默认翻 live 后
+    # 最阴的错就是两条流水线都跑一遍，只把 live 的结果递出来。
+    assert not root.exists()
+
+
+def test_live_only_switches_are_forwarded(tmp_path, monkeypatch):
+    """backend / timeout / tag 只有 live 流水线读得懂，必须原样转过去。"""
+    calls = []
+    _fake_live(monkeypatch, calls)
+
+    build_dataset(
+        _one_operation(),
+        load_modbus_adapter(),
+        tmp_path / "ds",
+        mode=MODE_LIVE,
+        backend="sniffer",
+        timeout=2.5,
+        tag="gen-1",
+    )
+
+    assert calls[0]["backend"] == "sniffer"
+    assert calls[0]["timeout"] == 2.5
+    assert calls[0]["tag"] == "gen-1"
+
+
+def test_synthetic_never_touches_the_live_pipeline(tmp_path, monkeypatch):
+    """显式要 synthetic 时绝不报进 live 分支——没权限的环境全靠这条活着。"""
+
+    def never(*args, **kwargs):
+        raise AssertionError("synthetic 不该碰 live 流水线")
+
+    monkeypatch.setattr("icsgen.live.runner.build_dataset_live", never)
+    root = build_dataset(
+        _one_operation(),
+        load_modbus_adapter(),
+        tmp_path / "ds",
+        name="demo",
+        mode=MODE_SYNTHETIC,
+    )
+    assert (root / "manifest.json").exists()
+
+
+def test_an_unknown_mode_is_refused_rather_than_defaulted(tmp_path):
+    """拼错的 mode 要当场说，默默退回默认只会产出一份用户没要的字节。"""
+    with pytest.raises(ValueError, match="未知的生成模式"):
+        build_dataset(
+            _one_operation(),
+            load_modbus_adapter(),
+            tmp_path / "ds",
+            mode="telepathy",
+        )
+
+
+def test_malformed_is_the_only_variant_left_to_construction():
+    """变体路由只排 malformed：其余都交给真对端，异常回码本来就该真发。"""
+    assert {v.value for v in Variant} - set(LIVE_VARIANTS) == {"malformed"}
+    for variant in Variant:
+        assert is_live_operation(_one_operation(variant).operations[0]) is (
+            variant is not Variant.MALFORMED
+        )

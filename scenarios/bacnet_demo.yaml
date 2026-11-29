@@ -1,0 +1,182 @@
+name: bacnet_demo
+description: BACnet/IP 演示场景（UDP 47808），覆盖属性读写、设备发现广播、链路管理与广播分发，含边界与异常语义
+# BACnet/IP 跑在 UDP 47808（BACNPI 缺省端口）上，一帧一包，没有 Modbus 那种
+# 流式分帧。异常变体的应答是 Error PDU，错误类与错误码按操作给在形态表里。
+transport:
+  kind: udp
+  src_ip: 192.168.1.50
+  dst_ip: 192.168.1.60
+  dport: 47808
+operations:
+  # ---- 正常 ----
+  # 读属性（readProperty 12）：对象标识符 + 属性号，应答是 ComplexACK 带值
+  - op: bacnet.read_property
+    params: {object_type: 0, object_instance: 1, property_id: 85, value: 50.0}
+    variant: normal
+  # 读数组属性（readProperty 带 index）：真帧的形式是对象属性 + 元素引用
+  - op: bacnet.read_property_array
+    params: {object_type: 8, object_instance: 108, property_id: 76, array_index: 1}
+    variant: normal
+  # 一次读多个属性（readPropertyMultiple 14）：属性列表用开闭标签包住，
+  # 三个属性是对象标识符 + 实测值 + COV 增量（与应答的三个值槽对得上）
+  - op: bacnet.read_property_multiple
+    params: {object_type: 1, object_instance: 101, property_1: 75, property_2: 85, property_3: 22}
+    variant: normal
+  # 写模拟量（writeProperty 15，Real 值 + 优先级），应答是 SimpleACK
+  - op: bacnet.write_property_real
+    params: {object_type: 1, object_instance: 101, property_id: 85, value: 50.0, priority: 10}
+    variant: normal
+  # 写开关量（同服务，值是枚举状态），优先级 10 = 操作级写入
+  - op: bacnet.write_property_state
+    params: {object_type: 5, object_instance: 1, property_id: 85, state: 1, priority: 10}
+    variant: normal
+  # 通信控制（17）：把设备禁通信 60 秒，禁的是哪一类由 control_type 决定
+  - op: bacnet.device_communication_control
+    params: {duration: 60, control_type: 0}
+    variant: normal
+  # 重新初始化（20）：state 0 = 冷启动
+  - op: bacnet.reinitialize_device
+    params: {state: 0}
+    variant: normal
+  # 设备发现（who-Is 8）：区间上下界相等 = 只找这一台，应答是那台设备的 I-Am
+  - op: bacnet.who_is
+    params: {low_limit: 108, high_limit: 108}
+    variant: normal
+  # 自报家门（i-Am 0）：没有对应请求，设备主动发 —— 所以不配应答
+  - op: bacnet.i_am
+    params: {object_type: 8, object_instance: 108, max_apdu_length: 480, vendor: 260}
+    variant: normal
+    expect_response: false
+  # 找具名对象（who-Has 7）：只带对象标识符的形式
+  - op: bacnet.who_has
+    params: {object_type: 2, object_instance: 5}
+    variant: normal
+    expect_response: false
+  # 报告具名对象（i-Have 1）：对象名是定长布局里成套的常量（`PUMP-1`）
+  - op: bacnet.i_have
+    params: {device_instance: 108, object_type: 2, object_instance: 5}
+    variant: normal
+    expect_response: false
+  # ---- 链路管理（BVLC，没有 NPDU 与 APDU）----
+  # 注册为外部设备：请求带 TTL（秒 × 1000），应答带结果码
+  - op: bacnet.register_foreign_node
+    params: {ttl: 60000}
+    variant: normal
+  # 读广播分发表：请求是 4 字节空载荷，应答回一条 BDT 表项
+  - op: bacnet.read_broadcast_distribution_table
+    params: {bdt_port: 47808}
+    variant: normal
+  # BBMD 的拒绝回执：BVLC-Result 自己就是那条帧，没有应答
+  - op: bacnet.bvlc_result
+    variant: normal
+    expect_response: false
+  # BBMD 把广播分发到别的网络：外层 0x09，内层是带路由 NPDU 的 who-Is
+  - op: bacnet.distribute_broadcast_to_network
+    params: {low_limit: 108, high_limit: 108}
+    variant: normal
+    expect_response: false
+  # 别的子网转发过来的广播：外层 0x04，多 6 字节原始广播地址
+  - op: bacnet.forwarded_npdu
+    params: {low_limit: 108, high_limit: 108}
+    variant: normal
+    expect_response: false
+
+  # ---- 边界 ----
+  # 边界：对象实例号顶到 22 位上界（4194303），真帧用它表示「本网络全部设备」
+  - op: bacnet.read_property
+    params: {object_type: 0, object_instance: 1, property_id: 85}
+    variant: boundary
+  # 边界：数组下标与实例号同时顶满 —— 应答侧的元素引用也一并跟着变
+  - op: bacnet.read_property_array
+    params: {object_type: 8, object_instance: 108, property_id: 76, array_index: 1}
+    variant: boundary
+  # 边界：三个属性号都顶到 255
+  - op: bacnet.read_property_multiple
+    params: {object_type: 1, object_instance: 101}
+    variant: boundary
+  # 边界：写入值顶到量程上界（按 IEEE 754 单精度写出）
+  - op: bacnet.write_property_real
+    params: {object_type: 1, object_instance: 101, value: 50.0}
+    variant: boundary
+  # 边界：状态与优先级顶满
+  - op: bacnet.write_property_state
+    params: {object_type: 5, object_instance: 1}
+    variant: boundary
+  # 边界：禁通信时长顶到 8 位上界
+  - op: bacnet.device_communication_control
+    params: {duration: 60}
+    variant: boundary
+  # 边界：初始化状态码顶到 8 位上界
+  - op: bacnet.reinitialize_device
+    variant: boundary
+  # 边界：设备区间上界顶到 22 位实例号上界
+  - op: bacnet.who_is
+    params: {low_limit: 108}
+    variant: boundary
+  - op: bacnet.i_am
+    params: {object_type: 8, object_instance: 108}
+    variant: boundary
+    expect_response: false
+  - op: bacnet.who_has
+    params: {object_type: 2, object_instance: 5}
+    variant: boundary
+    expect_response: false
+  - op: bacnet.i_have
+    params: {device_instance: 108, object_type: 2, object_instance: 5}
+    variant: boundary
+    expect_response: false
+  # 边界：TTL 顶满（真帧的 TTL 是 60000 = 600 秒 × 1000）
+  - op: bacnet.register_foreign_node
+    params: {ttl: 60000}
+    variant: boundary
+  # 边界：应答里只在 BDT 表项尾部的端口号也要顶满，否则与正常变体没有区别
+  - op: bacnet.read_broadcast_distribution_table
+    params: {bdt_port: 47808}
+    variant: boundary
+  # 边界：分发与转发的内层 who-Is 区间上界顶满
+  - op: bacnet.distribute_broadcast_to_network
+    params: {low_limit: 108}
+    variant: boundary
+    expect_response: false
+  - op: bacnet.forwarded_npdu
+    params: {low_limit: 108}
+    variant: boundary
+    expect_response: false
+
+  # ---- 异常 ----
+  # 异常：读不存在的属性回 property / unknown-property
+  - op: bacnet.read_property
+    params: {object_type: 0, object_instance: 1, property_id: 85}
+    variant: exception
+  - op: bacnet.read_property_array
+    params: {object_type: 8, object_instance: 108, property_id: 76}
+    variant: exception
+  - op: bacnet.read_property_multiple
+    params: {object_type: 1, object_instance: 101}
+    variant: exception
+  # 异常：越权写回 security / write-access-denied
+  - op: bacnet.write_property_real
+    params: {object_type: 1, object_instance: 101, value: 50.0}
+    variant: exception
+  - op: bacnet.write_property_state
+    params: {object_type: 5, object_instance: 1}
+    variant: exception
+  # 异常：口令不对回 services / password-failure（真帧的 DCC 错误就是这个配对）
+  - op: bacnet.device_communication_control
+    params: {duration: 60}
+    variant: exception
+  - op: bacnet.reinitialize_device
+    variant: exception
+  # 异常：链路管理报文没有 APDU，异常形式是回一条 BVLC-Result 带 NAK 结果码
+  # （Register-Foreign 的应答本来就是 BVLC-Result，只是码不等于 0；
+  # Read-BDT 的应答是 BDT 表项、没有结果码字段可写，整个换成 BVLC-Result）
+  - op: bacnet.register_foreign_node
+    params: {ttl: 60000}
+    variant: exception
+  - op: bacnet.read_broadcast_distribution_table
+    params: {bdt_port: 47808}
+    variant: exception
+  # 异常：BVLC-Result 直接把结果码写成拒绝（它就是那条回执本身）
+  - op: bacnet.bvlc_result
+    variant: exception
+    expect_response: false

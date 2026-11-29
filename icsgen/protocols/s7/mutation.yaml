@@ -1,0 +1,151 @@
+# S7comm 的变异字段白名单。
+#
+# 变异规则本身与协议无关（`icsgen/mutate/rules.py`），协议相关的是
+# 「哪个字节是哪个字段」—— 这里把它声明成数据。
+#
+# ## 为什么这份白名单不用内核的语法
+#
+# 内核（`icsgen/codec/mutation.py`）只认四个概念名（length / code /
+# address / crc），且**一个概念只能放一个偏移**。S7 的偏移**随方向漂移**
+# （应答头比请求头多两个字节：请求参数块从整帧第 17 字节起、应答参数块
+# 从第 19 字节起），故请求侧与应答侧的字段必须**分开声明** —— 这正是
+# ENIP 那种「同偏移 + 掩码守卫」的办法在 S7 上用不了的地方。
+#
+# 本文件用 S7 自己的字段名声明，加载器（`icsgen/protocols/s7/mutation.py`）
+# 再把内核那四个名字**别名**到语义相同的 S7 字段上（code → func、
+# crc → return_code …）—— 变异规则只认内核那四个名字。
+#
+# ## 帧的布局（整帧偏移，**全大端**）
+#
+#     TPKT(4) | COTP DT(3) | S7 头(10 请求 / 12 应答) | 参数块 | 数据块
+#     0        4          7                          17       ...
+#
+#   · 整帧第 0 字节：TPKT 的 version（RFC 1006 恒为 3）；
+#   · 整帧第 5 字节：COTP 的 PDU 类型（DT = 0xF0）；
+#   · 整帧第 8 字节：S7 头的 rosctr（Job 请求 0x01 / Job 应答 0x02、0x03 /
+#     Userdata 0x07 —— Userdata 的**请求与应答都是 0x07**，故方向守卫
+#     只覆盖 Job 层）；
+#   · 整帧第 15-16 字节：S7 头的 datlg（数据块长度）—— 请求与应答同偏移；
+#   · 整帧第 17 字节：请求参数块的第 0 字节（功能码）；
+#   · 整帧第 19 字节：请求项的第 0 字节（0x12 变量规格标记）/ 应答参数块
+#     的第 0 字节（功能码）；
+#   · 整帧第 21 字节：应答数据项的第 0 字节（返回码，0xFF = 成功）。
+#
+# ## 两条实测出来的「规则可达性」缺口（登记，不是缺陷）
+#
+# ① **`crc` 只在应答里** —— 而内核的单帧规则（`icsgen/mutate/rules.py` 的
+#    `_single_frame`）只改**会话首帧**（请求）。`crc` 的别名落点是 `return_code`
+#    （整帧第 21 字节，只在应答里），守卫在这条链路上**永远不成立** →
+#    故 `crc_corrupt` 在**数据集变异里不适用**（规则不适用，不是改错字节）。
+#    实测：68 条覆盖条目里 `crc_corrupt` 命中 **0** 条。
+#
+# ② **`area` / `db` / `func_response` 三个概念是声明性的** —— 它们的定位是
+#    **正确**的（偏移、宽度、守卫都对，也有断言守着），但内核只有 length /
+#    code / address / crc **四条字段类规则**，没有「篡改区域码」「篡改 DB 号」
+#    「篡改应答功能码」这类规则 → 这三个概念**没有任何变异规则会消费**，
+#    只有测试在用。这是 **Phase 0 的内核能力缺口** —— 按 Global Constraints
+#    「若 P3 需要改别的内核能力，说明 Phase 0 漏了缺口，要记进报告而不是
+#    顺手改」，故**只登记、不改内核**。
+#
+#    可达的四条：`length` ↔ `length`、`code` ↔ `func`、
+#    `address` ↔ `address`、`crc` ↔ `return_code`（实测 68 / 38 / 12 / 0 条）。
+protocol: s7
+anchors:
+  frame: 0
+
+# 基础守卫 —— **每条字段都自动带上**（守卫之间是「与」的关系）。
+# 这两条是「S7 帧的形状前提」：TPKT 的 version 恒为 3、COTP 必须是 DT。
+# 不带它们，守卫就会在 Modbus 之类的帧上也成立 —— 那不是 S7 的字段。
+base_guards:
+  # 整帧第 0 字节：TPKT 的 version
+  - {offset: 0, bytes: [0x03]}
+  # 整帧第 5 字节：COTP 的 PDU 类型（DT = 0xF0）
+  - {offset: 5, bytes: [0xF0]}
+
+fields:
+  # S7 头的 datlg（数据块长度）—— 整帧第 15-16 字节，2 字节大端。
+  # 请求与应答**同偏移**（应答头多出的错误类/错误码在 datlg 之后），
+  # 故不带方向守卫。
+  length: {offset: 15, width: 2, endian: big, min_value: 0}
+
+  # 请求参数块的第 0 字节 —— S7 的功能码（0x04 读变量 / 0x05 写变量 /
+  # 0x1A..0x1F 块传送 / 0x28 PI 服务 / 0x29 PLC 停止 / 0xF0 建立通信）。
+  # 方向守卫：rosctr 是 0x01（Job 请求）。
+  # ⚠️ USERDATA 请求的参数块**不是**「功能码 + 项数」形态（它是 8 字节的
+  # UC 形式，第 0 字节恒为 0x00），故本概念只覆盖 Job 层。
+  func:
+    offset: 17
+    width: 1
+    endian: big
+    min_value: 1
+    guard:
+      # 方向守卫：这一帧是 Job 请求（rosctr = 0x01）
+      - {offset: 8, bytes: [0x01]}
+
+  # 应答参数块的第 0 字节 —— 应答的功能码。应答头 12 字节（多错误类与
+  # 错误码），故参数块从整帧第 19 字节起 —— 请求侧是第 17 字节，**偏移
+  # 随方向漂移**，这就是两侧必须分开声明的原因。
+  # 方向守卫：rosctr 是应答（0x02 Ack / 0x03 Ack_Data）—— 掩码 0xFE 只
+  # 比高位，0x02 与 0x03 都落成 0x02。
+  func_response:
+    offset: 19
+    width: 1
+    endian: big
+    min_value: 1
+    guard:
+      # 方向守卫：这一帧是 Job 应答（rosctr = 0x02 或 0x03）
+      - {offset: 8, bytes: [0x02], mask: [0xFE]}
+
+  # 请求项的区域码 —— 整帧第 27 字节，1 字节。
+  # 守卫有两条：① 这一帧是 Job 请求；② 参数块的功能码是读/写变量
+  # （0x04 / 0x05 —— 掩码 0xFE 只比高位，两个码只差最低位）。
+  # 守卫 ② 不可省：其余功能码（块传送、PI 服务…）的参数块**不是项列表**，
+  # 那几字节是块地址、长度表之类的字段 —— 不挡掉就是在破坏别的字段。
+  area:
+    offset: 27
+    width: 1
+    endian: big
+    min_value: 0
+    guard:
+      - {offset: 8, bytes: [0x01]}
+      - {offset: 17, bytes: [0x04], mask: [0xFE]}
+
+  # 请求项的 DB 号 —— 整帧第 25-26 字节，**2 字节**大端。
+  # ⚠️ **规格 §6 写的是宽度 1 —— 那是错的**：请求项恒 12 字节，布局是
+  # `0x12 | 0x0A | 语法(1) | 尺寸(1) | 个数(2) | DB(2) | 区域(1) | 地址(3)`
+  # （snap7 的 `>BBBBHHB3s`），DB 号占**两个**字节。宽度写 1 只会改到
+  # DB 号的高字节 —— 半个字段。故按 2 写。
+  db:
+    offset: 25
+    width: 2
+    endian: big
+    min_value: 0
+    guard:
+      - {offset: 8, bytes: [0x01]}
+      - {offset: 17, bytes: [0x04], mask: [0xFE]}
+
+  # 请求项的地址 —— 整帧第 28-30 字节，3 字节大端（线上原值）。
+  address:
+    offset: 28
+    width: 3
+    endian: big
+    min_value: 0
+    guard:
+      - {offset: 8, bytes: [0x01]}
+      - {offset: 17, bytes: [0x04], mask: [0xFE]}
+
+  # 应答数据项的第 0 字节 —— 返回码（0xFF = 成功，snap7 的 S7_RETURN_CODES）。
+  # 整帧第 21 字节：TPKT 4 + COTP 3 + 应答头 12 + 参数块 2 = 21。
+  # 方向守卫：rosctr 是应答（0x02 / 0x03）。
+  # 第二条守卫：应答参数块的功能码是读/写变量 —— 只有这两个功能的应答
+  # 数据块第 0 字节才是返回码（其余应答的数据块是别的字段）。
+  # ⚠️ 异常应答（rosctr 0x02）只有 12 字节的头、没有参数块与数据块 ——
+  # 第二条守卫越界 → 该概念在这帧里不存在 ✓（异常应答里确实没有返回码）。
+  return_code:
+    offset: 21
+    width: 1
+    endian: big
+    min_value: 0
+    guard:
+      - {offset: 8, bytes: [0x02], mask: [0xFE]}
+      - {offset: 19, bytes: [0x04], mask: [0xFE]}

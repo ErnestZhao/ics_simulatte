@@ -1,0 +1,85 @@
+name: ethercat_l2_demo
+description: EtherCAT 二层演示场景（EtherType 0x88A4），覆盖 15 条命令（物理/广播/逻辑/多写寻址），含边界、异常(WKC=0)、未知命令码与 Length 谎报致畸形四类故障通道
+# EtherCAT 直接跑在以太网上（EtherType 0x88A4），不经 IP/TCP/UDP。二层封装的
+# 缺省 ether_type 是 0x8892（PROFINET），这里显式覆盖为 0x88a4。
+#
+# 每个操作 = 一帧一个数据报。数据报的 WKC 字段本身即「结果」—— 单点抓包看到的
+# 就是带 WKC 的数据报流，没有独立的应答帧，故每条都写 expect_response: false。
+transport:
+  kind: l2
+  mac_src: "02:00:00:00:00:01"
+  mac_dst: "02:00:00:00:00:02"
+  ether_type: 0x88a4
+operations:
+  # ---- 正常：各类寻址各取一条 ----
+  # NOP：占位空操作，不读不写
+  - op: ethercat.nop
+    params: {data: ""}
+    variant: normal
+    expect_response: false
+  # APRD：自增物理读
+  - op: ethercat.aprd
+    params: {adp: 1001, ado: 0, data: "11223344"}
+    variant: normal
+    expect_response: false
+  # FPRD：配置地址物理读
+  - op: ethercat.fprd
+    params: {adp: 1001, ado: 0x130, data: "aabbccdd"}
+    variant: normal
+    expect_response: false
+  # BRD：广播读
+  - op: ethercat.brd
+    params: {adp: 0, ado: 0x130, data: "00112233"}
+    variant: normal
+    expect_response: false
+  # LRW：逻辑读写（循环过程数据主力）
+  - op: ethercat.lrw
+    params: {logical_address: 0x10000, data: "deadbeef", roundtrip: 1}
+    variant: normal
+    expect_response: false
+  # LWR：逻辑写
+  - op: ethercat.lwr
+    params: {logical_address: 0x20000, data: "cafe"}
+    variant: normal
+    expect_response: false
+  # FRMW：配置地址物理读并多写
+  - op: ethercat.frmw
+    params: {adp: 1001, ado: 0x130, data: "1234"}
+    variant: normal
+    expect_response: false
+
+  # ---- 边界：把标量旋钮顶到上界（index/adp/ado/logical_address/wkc/irq/roundtrip）----
+  - op: ethercat.fprd
+    params: {adp: 1, ado: 2, data: "aabb"}
+    variant: boundary
+    expect_response: false
+  - op: ethercat.lrw
+    params: {logical_address: 0x10000, data: "beef"}
+    variant: boundary
+    expect_response: false
+
+  # ---- 异常：WKC 归 0（主站发出了读/写，但没有从站把工作量计数加上）----
+  - op: ethercat.brd
+    params: {adp: 0, ado: 0x130, data: "00112233"}
+    variant: exception
+    expect_response: false
+  - op: ethercat.lrw
+    params: {logical_address: 0x10000, data: "deadbeef"}
+    variant: exception
+    expect_response: false
+
+  # ---- illegal_fc：命令码换成未知值，tshark 念 <UNKNOWN: 15> ----
+  - op: ethercat.aprd
+    params: {adp: 1001, ado: 0, data: "1122"}
+    variant: illegal_fc
+    expect_response: false
+
+  # ---- malformed：数据报 Length 谎报，实测 tshark 报 [Malformed Packet: ECAT] ----
+  - op: ethercat.fprd
+    params: {adp: 1001, ado: 0x130, data: "aabbccdd"}
+    variant: malformed
+    expect_response: false
+  - op: ethercat.lrw
+    params: {logical_address: 0x10000, data: "deadbeef"}
+    variant: malformed
+    expect_response: false

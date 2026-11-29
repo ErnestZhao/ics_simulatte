@@ -1,0 +1,101 @@
+# IEEE C37.118（Synchrophasor）的变异字段白名单。
+#
+# 变异规则本身与协议无关（`icsgen/mutate/rules.py`），协议相关的是
+# 「哪个字节是哪个字段」—— 这里把它声明成数据。四个概念名与内核一致，
+# 故直接用内核的加载器（不需要像 S7 / BACnet 那样自带 loader）：C37.118
+# 的公共头是定长的 14 字节，四种编号字段的位置不随帧型漂移，这一点和
+# HART-IP（透明段里的字段位置跟着前导个数漂）恰好相反。
+#
+# ## 载荷相对偏移（全大端，包括 CRC）
+#
+# 变异规则拿到的是 `ProtocolFrame.payload`（不含 Ether / IP / TCP/UDP 封装），
+# 一帧 C37.118 的开头是固定的 14 字节::
+#
+#     AA+ver | frsize(2) | idcode(2) | SOC(4) | TIMEQAL(1) | fracsec(3) | 体… | CRC(2)
+#     0    1     2-3        4-5        6-9       10           11-13       14..
+#
+#   · `length`  → 第 2-3 字节的 FRSIZE（整帧定长全靠它，含头含 CRC）；
+#   · `code`    → 第 14-15 字节的命令字（CMDWORD）。⚠️ 带帧型守卫，只有
+#     命令帧（frtype=4）才有命令字：DATA 帧的这 2 字节是 FLAGS 的高位，
+#     CONFIG 帧的是 TIMEBASE 的高位，改它们等于伪造一个协议里不存在的
+#     「非法功能码」—— 守卫不成立时 locate 返回 None，规则被跳过；
+#   · `address` → 第 4-5 字节的 IDCODE（`synphasor.idcode_stream_source`）。
+#     它就是本协议里「这帧是谁发的」的那个字段，实测改完 tshark 念出的
+#     `PMU/DC ID number (Stream source ID)` 随之变（0xf1 → 0xefc0，即 241 → 61376）；
+#   · `crc`     → 帧尾 2 字节的 CRC-CCITT。用负偏移是因为它的位置跟着
+#     FRSIZE 走，而 FRSIZE 自己也是可变异字段 —— 从帧尾数比从声明值算稳。
+#
+# ## 守卫为什么只钉同步字
+#
+# 每条字段的第一道守卫都是「第 0 字节等于 0xAA」。第二字节本来也可钉
+# （`frtype << 4 | version`），但版本号钉不死：catalog 的 `version` 参数
+# 允许 1 与 2（2011 版与 2005 版），边界变体还会顶到 2 —— 实测两个版本号
+# 下 tshark 的读数完全一致，所以这里不能用 `mask: [0x0F]` 去查某一位。
+# ⚠️ 单钉 0xAA 确实可能偶然撞上别的协议的载荷（本仓的抓包里 0xAA 开头并不
+# 稀有）；C37.118 没有 heuristic dissector，tshark 只靠 UDP 4713 / TCP 4712
+# 认它，而端口在 payload 之外，白名单拿不到 —— 这是能力边界，不是漏配。
+# 命令字的第二道守卫（帧型 = 4）正好能钉死，因为帧型是高四位、取值唯一。
+#
+# ## 变异产物的实测后果（tshark 4.4.14，一帧一段）
+#
+#   · `length` → UDP 上声明**偏大**时报 `Malformed Packet (Exception occurred)`
+#     （Error/Malformed），整帧一个协议字段都不导；声明**小于 18** 时报
+#     `Bad checksum [should be 0x….]`，而 should-be 是按声明范围算的 ——
+#     声明 2 念出 `0xffff`（CRC 初值，即覆盖 0 字节）。后者正是
+#     `framing.py` 里「期望值按声明帧长数、存储值取物理帧尾」那条口径的实证。
+#     ⚠️ TCP 上后果不一样：frsize 与实际字节数不符时 tshark 整段都不导
+#     C37.118（重组层认定帧还没收完），连 expert 都不产生 —— 同一份字节
+#     换个端口就是两种现象，别把 UDP 的措辞当作两端口通用。
+#   · `code` / `address` → **必然连带校验和故障**。C37.118 的 CRC 覆盖除它
+#     自己以外的每一个字节，变异引擎不重算，所以这两条规则的产物在 tshark
+#     里念作 `Bad checksum [should be 0x….]`，并且体停在
+#     `Data: 0003, not dissected because of wrong checksum`（命令字不再深解）。
+#     这不是漏配也不是 bug，是协议性质：与 Modbus TCP（没有 CRC，改字段不
+#     留痕）恰好相反，C37.118 里任何字段级变异都会被打上 checksum 错误。
+#   · `crc` → `Checksum: 0x…. incorrect, should be 0x….` 配
+#     `[Checksum Status: Bad]`（Error/Checksum）。
+#
+# ⚠️ `code` 的守卫实测有效：对 DATA 帧跑 `func_code_corrupt` 得到「无产物」
+# 而不是一个落在 FLAGS 上的假命令码 —— 帧型守卫（高四位 = 4）就是靠这一步
+# 证明它不是纸面纪律。
+protocol: c37118
+anchors:
+  frame: 0
+fields:
+  # FRSIZE（第 2-3 字节）。下界 18 = 14 字节头 + 2 字节最小体 + 2 字节 CRC：
+  # 实测物理 16 字节的空体帧 tshark 一个字段都不导（`framing.py` 的
+  # MIN_FRAME_LEN 记的就是这条），声明值掉到 18 以下同样解不出东西 ——
+  # 把下界钉在 18 才能让故障留在「长度在撒谎」这一类里，而不是一起掉进
+  # 「整帧作废」。上界交给内核的 `1 << (8*width)`，不要改成 width 4 ——
+  # 候选集会变成 42 亿个，变异当场跑死。
+  length:
+    offset: 2
+    width: 2
+    endian: big
+    min_value: 18
+    guard: {offset: 0, bytes: [0xAA]}
+  # 命令字 CMDWORD（第 14-15 字节）。下界 1：本仓的七条命令都在 1..8，
+  # 0 不是其中任何一条。守卫第 1 字节高四位等于 4 → 只有帧型为 COMMAND 的
+  # 帧才存在这个字段。
+  code:
+    offset: 14
+    width: 2
+    endian: big
+    min_value: 1
+    guard:
+      - {offset: 0, bytes: [0xAA]}
+      - {offset: 1, bytes: [0x40], mask: [0xF0]}
+  # 源 PMU 地址 IDCODE（第 4-5 字节）
+  address:
+    offset: 4
+    width: 2
+    endian: big
+    min_value: 0
+    guard: {offset: 0, bytes: [0xAA]}
+  # 帧尾 CRC-CCITT（大端，与帧内其它整数同序）
+  crc:
+    offset: -2
+    width: 2
+    endian: big
+    min_value: 0
+    guard: {offset: 0, bytes: [0xAA]}

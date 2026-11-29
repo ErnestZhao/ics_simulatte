@@ -13,8 +13,21 @@ from icsgen.protocols.registry import (
 )
 
 
-def test_registry_lists_modbus():
-    assert [info.name for info in available_protocols()] == ["modbus"]
+def test_registry_lists_registered_protocols():
+    assert [info.name for info in available_protocols()] == [
+        "bacnet",
+        "c37118",
+        "dnp3",
+        "enip",
+        "ethercat",
+        "fins",
+        "hartip",
+        "iec104",
+        "modbus",
+        "opcua",
+        "pnio",
+        "s7",
+    ]
 
 
 def test_registry_entry_exposes_catalog_stats():
@@ -55,3 +68,7 @@ def test_cli_reports_unknown_protocol():
 def test_get_catalog_is_cached_per_process():
     """同一进程内两次取到的是同一个 catalog 对象 —— 不能每次请求都重解析 YAML。"""
     assert get_catalog("modbus") is get_catalog("modbus")
+
+
+def test_registry_entry_declares_a_coverage_threshold():
+    assert get_protocol("modbus").coverage_threshold == 90

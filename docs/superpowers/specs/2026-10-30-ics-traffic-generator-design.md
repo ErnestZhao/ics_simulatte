@@ -38,6 +38,12 @@
 
 后续阶段的协议编解码与服务端选型见 §4.2，但**不改变**本 spec 冻结的核心抽象（§6、§7、§8）。
 
+**P3 的规格与计划**（2026-11-12 已写）：
+`docs/superpowers/specs/2026-11-12-p3-s7comm-design.md`（本期规格，冻结
+ISO-on-TCP 传输层 / S7 报文层 / 地址项三层、24 个操作类型 / 68 条覆盖条目、
+tshark 交叉校验与 snap7 服务端两重口径）与
+`docs/superpowers/plans/2026-11-12-p3-s7comm.md`（8 个任务的实施计划）。
+
 ### 2.3 非目标
 
 - 不做协议逆向与流量还原（那是 Netzob / Wireshark 的职责）
@@ -61,7 +67,7 @@
 
 | 工具 | 版本 | 实测结论 |
 |---|---|---|
-| Scapy | 2.7.0（本机已装） | contrib 层含 modbus / enipTCP / opc_da / pnio(+dcp,+rpc) / mqtt / scada-iec104 / ethercat / knx |
+| Scapy | 2.8.0（P5 订正，P4 实施时本机实测 —— 原写 2.7.0） | contrib 层含 modbus / enipTCP / opc_da / pnio (contrib.pnio + contrib.pnio_dcp + contrib.pnio_rpc) / mqtt / scada-iec104 / ethercat / knx |
 | pymodbus | 3.16.1 | 客户端+服务端双模，服务端可作 Modbus PLC 被测端 |
 | python-snap7 | 3.3.1 | **自带 S7 服务端**（`snap7/server/`）；`snap7/s7protocol.py` 提供 S7 功能码、PDU 类型、用户数据组/子功能的权威枚举 |
 | asyncua | 2.1.0 | OPC UA 客户端+服务端 |

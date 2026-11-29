@@ -3,10 +3,15 @@
 import json
 import socket
 
+import pytest
 from scapy.all import IP
 from typer.testing import CliRunner
 
 from icsgen.cli import app
+from icsgen.generator import DEFAULT_MODE, MODE_LIVE, MODE_SYNTHETIC
+from icsgen.live.capture import DEFAULT_WINDOW_TIMEOUT
+from icsgen.live.errors import LiveUnavailableError, TopologyError
+from icsgen.live.topology import BACKEND_SNIFFER, BACKEND_TCPDUMP
 from icsgen.web.app import default_root
 
 runner = CliRunner()
@@ -55,7 +60,7 @@ def test_generate_writes_dataset(tmp_path):
         encoding="utf-8",
     )
     out = tmp_path / "ds"
-    result = runner.invoke(app, ["generate", str(scenario), "-o", str(out)])
+    result = runner.invoke(app, ["generate", str(scenario), "-o", str(out), "--mode", MODE_SYNTHETIC])
     assert result.exit_code == 0, result.output
     assert (out / "manifest.json").exists()
 
@@ -99,7 +104,7 @@ def test_mutate_creates_mutated_tier(tmp_path):
         encoding="utf-8",
     )
     src = tmp_path / "ds"
-    runner.invoke(app, ["generate", str(scenario), "-o", str(src)])
+    runner.invoke(app, ["generate", str(scenario), "-o", str(src), "--mode", MODE_SYNTHETIC])
     dst = tmp_path / "fuzz"
     result = runner.invoke(
         app, ["mutate", str(src), "-o", str(dst), "--rules", "all", "--seed", "42"]
@@ -120,7 +125,7 @@ def test_manifest_records_transport_spec(tmp_path):
         encoding="utf-8",
     )
     out = tmp_path / "ds"
-    runner.invoke(app, ["generate", str(scenario), "-o", str(out)])
+    runner.invoke(app, ["generate", str(scenario), "-o", str(out), "--mode", MODE_SYNTHETIC])
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["transport"]["kind"] == "tcp"
     assert manifest["transport"]["src_ip"] == "10.0.0.1"
@@ -140,7 +145,7 @@ def test_mutated_tier_has_session_pcap(tmp_path):
         encoding="utf-8",
     )
     src = tmp_path / "ds"
-    runner.invoke(app, ["generate", str(scenario), "-o", str(src)])
+    runner.invoke(app, ["generate", str(scenario), "-o", str(src), "--mode", MODE_SYNTHETIC])
     dst = tmp_path / "fuzz"
     result = runner.invoke(
         app, ["mutate", str(src), "-o", str(dst), "--rules", "all", "--seed", "42"]
@@ -169,7 +174,7 @@ def test_mutated_artifact_points_at_its_packet(tmp_path):
         encoding="utf-8",
     )
     src = tmp_path / "ds"
-    runner.invoke(app, ["generate", str(scenario), "-o", str(src)])
+    runner.invoke(app, ["generate", str(scenario), "-o", str(src), "--mode", MODE_SYNTHETIC])
     dst = tmp_path / "fuzz"
     runner.invoke(app, ["mutate", str(src), "-o", str(dst), "--rules", "all", "--seed", "42"])
     manifest = json.loads((dst / "manifest.json").read_text(encoding="utf-8"))
@@ -197,7 +202,7 @@ def test_replay_rule_adds_a_third_packet(tmp_path):
         encoding="utf-8",
     )
     src = tmp_path / "ds"
-    runner.invoke(app, ["generate", str(scenario), "-o", str(src)])
+    runner.invoke(app, ["generate", str(scenario), "-o", str(src), "--mode", MODE_SYNTHETIC])
     dst = tmp_path / "fuzz"
     runner.invoke(
         app,
@@ -235,7 +240,7 @@ def test_mutate_preserves_data_session_mode(tmp_path):
         encoding="utf-8",
     )
     src = tmp_path / "ds"
-    result = runner.invoke(app, ["generate", str(scenario), "-o", str(src)])
+    result = runner.invoke(app, ["generate", str(scenario), "-o", str(src), "--mode", MODE_SYNTHETIC])
     assert result.exit_code == 0, result.output
     dst = tmp_path / "fuzz"
     result = runner.invoke(
@@ -258,7 +263,7 @@ def test_serial_dataset_pcap_uses_linux_sll(tmp_path):
         encoding="utf-8",
     )
     src = tmp_path / "ds"
-    runner.invoke(app, ["generate", str(scenario), "-o", str(src)])
+    runner.invoke(app, ["generate", str(scenario), "-o", str(src), "--mode", MODE_SYNTHETIC])
     dst = tmp_path / "fuzz"
     runner.invoke(app, ["mutate", str(src), "-o", str(dst), "--rules", "all", "--seed", "42"])
     for pcap in (src / "legit" / "modbus_rtu" / "session.pcap", dst / "mutated" / "modbus_rtu" / "session.pcap"):
@@ -293,6 +298,7 @@ def test_mutate_command_writes_full_tcp_session(tmp_path):
         load_modbus_adapter(),
         source,
         name="demo",
+        mode=MODE_SYNTHETIC,
     )
     output = tmp_path / "fuzz"
     result = runner.invoke(
@@ -329,6 +335,131 @@ def test_mutate_command_writes_full_tcp_session(tmp_path):
     assert data_server[0].ack == data_client[0].seq + len(bytes(data_client[0].payload))
     fin_client = [t for t in client if t.flags == "FA"]
     assert fin_client[0].ack == data_server[0].seq + len(bytes(data_server[0].payload))
+
+
+@pytest.fixture
+def fake_protocol(tmp_path, monkeypatch):
+    """在注册表里登记一个假协议。
+
+    协议名不能是 modbus —— 只有换成别的协议名，才能分辨「适配器从注册表
+    取」与「适配器写死 modbus」：两者的 adapter.name 都是 "modbus"。
+    """
+    from icsgen.protocols.registry import ProtocolInfo, _REGISTRY, get_catalog
+
+    catalog_path = tmp_path / "fake_catalog.yaml"
+    catalog_path.write_text(
+        "protocol: demo-fake\n"
+        "transports: [tcp]\n"
+        "operations:\n"
+        "  - name: demo-fake.ping\n"
+        "    summary: 假协议的 ping 操作\n"
+        "    layout: demo_layout\n"
+        "    variants: [normal]\n",
+        encoding="utf-8",
+    )
+
+    class FakeAdapter:
+        name = "demo-fake"
+        operations: dict = {}
+
+    adapter = FakeAdapter()
+    monkeypatch.setitem(
+        _REGISTRY,
+        "demo-fake",
+        ProtocolInfo(
+            name="demo-fake",
+            summary="假协议",
+            transports=("tcp",),
+            catalog_path=catalog_path,
+            adapter_factory=lambda: adapter,
+        ),
+    )
+    # catalog 的查找带 lru_cache —— 假协议这一条会留在缓存里，测完清掉。
+    get_catalog.cache_clear()
+    try:
+        yield "demo-fake"
+    finally:
+        get_catalog.cache_clear()
+
+
+def test_validate_uses_the_protocol_catalog(fake_protocol, tmp_path):
+    """validate 按 --protocol 取操作目录。"""
+    scenario = tmp_path / "s.yaml"
+    scenario.write_text(
+        "name: demo\ntransport:\n  kind: tcp\noperations:\n"
+        "  - op: demo-fake.ping\n",
+        encoding="utf-8",
+    )
+    result = runner.invoke(app, ["validate", str(scenario), "--protocol", fake_protocol])
+    assert result.exit_code == 0, result.output
+
+
+def test_ops_show_uses_the_protocol_catalog(fake_protocol):
+    """ops show 按 --protocol 取操作目录。"""
+    result = runner.invoke(app, ["ops", "show", "demo-fake.ping", "--protocol", fake_protocol])
+    assert result.exit_code == 0, result.output
+    assert "假协议的 ping 操作" in result.stdout
+
+
+def test_generate_uses_the_protocol_adapter(fake_protocol, tmp_path, monkeypatch):
+    """generate 的适配器来自注册表，不是直接 import Modbus 的。"""
+    seen = []
+
+    def spy(scenario, adapter, root, name=None, on_progress=None, **options):
+        seen.append((adapter, options))
+        return root
+
+    monkeypatch.setattr("icsgen.cli.build_dataset", spy)
+    scenario = tmp_path / "s.yaml"
+    scenario.write_text(
+        "name: demo\ntransport:\n  kind: tcp\noperations:\n"
+        "  - op: demo-fake.ping\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "ds"
+    result = runner.invoke(
+        app, ["generate", str(scenario), "-o", str(out), "--protocol", fake_protocol]
+    )
+    assert result.exit_code == 0, result.output
+    assert len(seen) == 1
+    assert seen[0][0].name == "demo-fake"
+    # 不带 --mode 时跟随库层默认；默认已是 live，于是抓包后端与窗口
+    # 超时跟着一起下去（显式写 --mode synthetic 时这两个不下发）
+    assert seen[0][1] == {
+        "mode": DEFAULT_MODE,
+        "backend": BACKEND_TCPDUMP,
+        "timeout": DEFAULT_WINDOW_TIMEOUT,
+    }
+
+
+def test_validate_rejects_unknown_protocol(tmp_path):
+    """未注册的协议名要被拒绝 —— 不能静默回落到某个协议。"""
+    scenario = tmp_path / "s.yaml"
+    scenario.write_text("name: demo\noperations: []\n", encoding="utf-8")
+    result = runner.invoke(app, ["validate", str(scenario), "--protocol", "nope"])
+    assert result.exit_code == 2, result.output
+    assert "未注册协议" in result.output
+
+
+def test_ops_show_rejects_unknown_protocol():
+    """未注册的协议名要被拒绝。"""
+    result = runner.invoke(
+        app, ["ops", "show", "modbus.read_holding_registers", "--protocol", "nope"]
+    )
+    assert result.exit_code == 2, result.output
+    assert "未注册协议" in result.output
+
+
+def test_generate_rejects_unknown_protocol(tmp_path):
+    """未注册的协议名要被拒绝 —— 不能一路走到取适配器时才炸出 traceback。"""
+    scenario = tmp_path / "s.yaml"
+    scenario.write_text("name: demo\noperations: []\n", encoding="utf-8")
+    out = tmp_path / "ds"
+    result = runner.invoke(
+        app, ["generate", str(scenario), "-o", str(out), "--protocol", "nope"]
+    )
+    assert result.exit_code == 2, result.output
+    assert "未注册协议" in result.output
 
 
 def test_web_command_is_registered():
@@ -368,3 +499,256 @@ def test_web_command_defaults_to_default_root(monkeypatch):
     result = CliRunner().invoke(app, ["web", "--port", "0"])
     assert result.exit_code == 0, result.output
     assert calls[0].config.app.state.store.root == default_root()
+
+
+def test_serve_command_prints_the_server_address(monkeypatch):
+    """serve 要把服务地址打出来 —— 串口设备路径只有服务端自己知道。"""
+
+    class FakeServer:
+        address = "serial:///dev/pts/7"
+
+    def fake_run(transport, host, port, role, on_ready=None):
+        assert transport == "serial"
+        assert on_ready is not None
+        on_ready(FakeServer())
+
+    monkeypatch.setattr("icsgen.server.modbus_server.run_modbus_server", fake_run)
+    result = runner.invoke(app, ["serve", "--transport", "serial"])
+    assert result.exit_code == 0, result.output
+    assert "serial:///dev/pts/7" in result.stdout
+
+
+def test_serve_rejects_a_client_role_on_serial():
+    """串口只实现 plc 角色 —— 错误要友好，不能是一屏 traceback。"""
+    result = runner.invoke(app, ["serve", "--transport", "serial", "--role", "client"])
+    assert result.exit_code == 2, result.output
+    assert "plc" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_serve_rejects_a_protocol_without_a_server():
+    """serve 收了 --protocol 却只起 Modbus 服务端 —— 别的协议必须明确报错。"""
+    result = runner.invoke(app, ["serve", "--protocol", "enip"])
+    assert result.exit_code != 0
+    assert "暂无服务端实现" in result.output
+
+
+# ================= live 模式开关（--mode / --capture-backend / --live-timeout）=================
+
+
+def _scenario_file(tmp_path, ops=None):
+    """一份能过 load_scenario 的最小场景。"""
+    path = tmp_path / "s.yaml"
+    path.write_text(
+        "name: demo\ntransport:\n  kind: tcp\noperations:\n"
+        + (ops or "  - op: modbus.read_holding_registers\n    params: {quantity: 3}\n"),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _captured_options(monkeypatch, error=None):
+    """把 build_dataset 换成记录参数的桩；error 非空则抛它。"""
+    calls = []
+
+    def spy(scenario, adapter, root, name=None, on_progress=None, **options):
+        calls.append(options)
+        if error is not None:
+            raise error
+        return root
+
+    monkeypatch.setattr("icsgen.cli.build_dataset", spy)
+    return calls
+
+
+def test_mode_defaults_to_the_library_default(tmp_path, monkeypatch):
+    """不写 --mode 时按库层默认走，不把默认值在 CLI 里再写一遍。"""
+    calls = _captured_options(monkeypatch)
+    result = runner.invoke(
+        app, ["generate", str(_scenario_file(tmp_path)), "-o", str(tmp_path / "ds")]
+    )
+    assert result.exit_code == 0, result.output
+    assert calls[0]["mode"] == DEFAULT_MODE
+
+
+def test_explicit_synthetic_mode_gets_no_live_options(tmp_path, monkeypatch):
+    """构造流水线不读抓包参数：不该有 backend/timeout 混进去。"""
+    calls = _captured_options(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            str(_scenario_file(tmp_path)),
+            "-o",
+            str(tmp_path / "ds"),
+            "--mode",
+            MODE_SYNTHETIC,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls[0] == {"mode": MODE_SYNTHETIC}
+
+
+def test_live_mode_forwards_backend_and_window_timeout(tmp_path, monkeypatch):
+    """live 模式把抓包后端与窗口超时原样转下去。"""
+    calls = _captured_options(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            str(_scenario_file(tmp_path)),
+            "-o",
+            str(tmp_path / "ds"),
+            "--mode",
+            MODE_LIVE,
+            "--capture-backend",
+            BACKEND_SNIFFER,
+            "--live-timeout",
+            "7.5",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls[0] == {
+        "mode": MODE_LIVE,
+        "backend": BACKEND_SNIFFER,
+        "timeout": 7.5,
+    }
+
+
+def test_live_defaults_match_the_capture_layer(tmp_path, monkeypatch):
+    """一个字不填时 live 也要拿到后端的默认口径，别在 CLI 里另设一套。"""
+    calls = _captured_options(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            str(_scenario_file(tmp_path)),
+            "-o",
+            str(tmp_path / "ds"),
+            "--mode",
+            MODE_LIVE,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls[0]["backend"] == BACKEND_TCPDUMP
+    assert calls[0]["timeout"] == DEFAULT_WINDOW_TIMEOUT
+
+
+def test_generate_rejects_an_unknown_mode(tmp_path):
+    """模式名填错要说清可用的是哪几个，不能拖到构建阶段才炸。"""
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            str(_scenario_file(tmp_path)),
+            "-o",
+            str(tmp_path / "ds"),
+            "--mode",
+            "hallucinated",
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    assert "未知的生成模式" in result.output
+    assert MODE_LIVE in result.output and MODE_SYNTHETIC in result.output
+    assert "Traceback" not in result.output
+
+
+def test_generate_rejects_an_unknown_capture_backend(tmp_path):
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            str(_scenario_file(tmp_path)),
+            "-o",
+            str(tmp_path / "ds"),
+            "--mode",
+            MODE_LIVE,
+            "--capture-backend",
+            "wireshark",
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    assert "未知的抓包后端" in result.output
+    assert BACKEND_TCPDUMP in result.output
+
+
+def test_generate_rejects_a_non_positive_live_timeout(tmp_path):
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            str(_scenario_file(tmp_path)),
+            "-o",
+            str(tmp_path / "ds"),
+            "--mode",
+            MODE_LIVE,
+            "--live-timeout",
+            "0",
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    assert "--live-timeout" in result.output
+
+
+def test_capture_flags_are_refused_on_the_synthetic_path(tmp_path, monkeypatch):
+    """构造路径读不到这两个开关 —— 收下它们的值就是假装生效。"""
+    calls = _captured_options(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            str(_scenario_file(tmp_path)),
+            "-o",
+            str(tmp_path / "ds"),
+            "--mode",
+            MODE_SYNTHETIC,
+            "--capture-backend",
+            BACKEND_SNIFFER,
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    assert "只对 --mode live 有意义" in result.output
+    assert calls == []
+
+
+def test_missing_live_endpoint_exits_with_a_hint(tmp_path, monkeypatch):
+    """前置不满足要退出码非零，并把库里那句下一步原样递出去。"""
+    error = LiveUnavailableError("协议 'modbus' 还没有 live 对端实现；请用 --mode synthetic")
+    _captured_options(monkeypatch, error=error)
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            str(_scenario_file(tmp_path)),
+            "-o",
+            str(tmp_path / "ds"),
+            "--mode",
+            MODE_LIVE,
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    assert "live 前置条件不满足" in result.output
+    assert "--mode synthetic" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_a_broken_topology_does_not_fall_back_to_synthetic(tmp_path, monkeypatch):
+    """半途失败只报错：静默改用构造字节会让 provenance 变成假的。"""
+    calls = _captured_options(monkeypatch, error=TopologyError("veth 名字撞上了"))
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            str(_scenario_file(tmp_path)),
+            "-o",
+            str(tmp_path / "ds"),
+            "--mode",
+            MODE_LIVE,
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    assert "live 生成失败" in result.output
+    assert "veth 名字撞上了" in result.output
+    assert "不会退回构造字节" in result.output
+    # 失败的那一次确实只被调了一次，没有偷偷再跑一遍构造
+    assert len(calls) == 1

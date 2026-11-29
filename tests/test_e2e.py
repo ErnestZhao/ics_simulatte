@@ -5,7 +5,7 @@ from pathlib import Path
 
 from scapy.all import IP, rdpcap
 
-from icsgen.generator import build_dataset
+from icsgen.generator import MODE_SYNTHETIC, build_dataset
 from icsgen.protocols.modbus.adapter import load_modbus_adapter
 from icsgen.spec.catalog import load_catalog
 from icsgen.spec.loader import load_scenario
@@ -34,7 +34,7 @@ def test_end_to_end_dataset_is_consistent(tmp_path):
     catalog = load_catalog(CATALOG_PATH)
     scenario = load_scenario(SCENARIO_PATH, catalog)
     adapter = load_modbus_adapter()
-    root = build_dataset(scenario, adapter, tmp_path / "ds", name=scenario.name)
+    root = build_dataset(scenario, adapter, tmp_path / "ds", name=scenario.name, mode=MODE_SYNTHETIC)
 
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["counts"]["legit"] >= 2
@@ -50,7 +50,7 @@ def test_generated_pcap_is_parseable(tmp_path):
     catalog = load_catalog(CATALOG_PATH)
     scenario = load_scenario(SCENARIO_PATH, catalog)
     adapter = load_modbus_adapter()
-    root = build_dataset(scenario, adapter, tmp_path / "ds", name=scenario.name)
+    root = build_dataset(scenario, adapter, tmp_path / "ds", name=scenario.name, mode=MODE_SYNTHETIC)
 
     pcap = root / "legit" / "modbus_tcp" / "session.pcap"
     assert pcap.exists()
@@ -66,7 +66,7 @@ def test_session_pairs_requests_with_responses(tmp_path):
     catalog = load_catalog(CATALOG_PATH)
     scenario = load_scenario(SCENARIO_PATH, catalog)
     adapter = load_modbus_adapter()
-    root = build_dataset(scenario, adapter, tmp_path / "ds", name=scenario.name)
+    root = build_dataset(scenario, adapter, tmp_path / "ds", name=scenario.name, mode=MODE_SYNTHETIC)
 
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     # 示例场景里没有畸形帧，每条操作都有响应

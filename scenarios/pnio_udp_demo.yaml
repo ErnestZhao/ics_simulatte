@@ -1,0 +1,46 @@
+name: pnio_udp_demo
+description: PROFINET IO RPC/CM 演示场景（UDP 34964），覆盖连接建立、参数化读写与循环数据读写，含边界与异常语义
+# RPC/CM 与参数服务器层封装在 DCE/RPC v4 桩之上，走 UDP 34964。
+transport:
+  kind: udp
+  src_ip: 192.168.1.30
+  dst_ip: 192.168.1.40
+  dport: 34964
+operations:
+  # ---- 正常 ----
+  # Connect（opnum 0）：建立 AR，回 ARUUID / SessionKey / IOCR
+  - op: pnio.cm_connect
+    params: {session_key: 1, ar_type: 1}
+    variant: normal
+  # Read（opnum 2）：读 IO 对象的记录数据（API/槽/子槽/索引定位）
+  - op: pnio.cm_read
+    params: {api: 0, slot: 1, subslot: 1, index: 0}
+    variant: normal
+  # Write（opnum 3）：写记录数据
+  - op: pnio.cm_write
+    params: {api: 0, slot: 1, subslot: 1, index: 1}
+    variant: normal
+  # 参数服务器写 FParameter（Write 通道）：下发模块参数化
+  - op: pnio.ps_write_fparameter
+    params: {api: 0, slot: 2, subslot: 1, index: 0}
+    variant: normal
+
+  # ---- 边界 ----
+  # 边界：Read 的 API/槽/子槽/索引顶到上界
+  - op: pnio.cm_read
+    params: {api: 0, slot: 1, subslot: 1, index: 0}
+    variant: boundary
+  # 边界：Release 的 SessionKey 取上界
+  - op: pnio.cm_release
+    params: {session_key: 0}
+    variant: boundary
+
+  # ---- 异常 ----
+  # 异常：Write 报异常（响应块带异常返回码）
+  - op: pnio.cm_write
+    params: {api: 0, slot: 1, subslot: 1, index: 1}
+    variant: exception
+  # 异常：Control 报异常
+  - op: pnio.cm_control
+    params: {control_command: 1, alarm_sequence_number: 0}
+    variant: exception

@@ -1,0 +1,37 @@
+# BACnet/IP 的变异字段白名单 —— 只声明「与帧形态无关」的那部分。
+#
+# 变异规则本身与协议无关（`icsgen/mutate/rules.py`），协议相关的是「哪个字节
+# 是哪个字段」。BACnet 的麻烦在于**服务码的偏移随帧形态漂移**：链路管理报文
+# 根本没有服务码（功能码就是它），确认请求的服务码在第 9 字节，非确认请求在
+# 第 7 字节，广播分发形式还要多 4 字节路由 NPDU —— 内核的「一个概念一个偏移」
+# 装不下这种分岔，故那部分留在 `mutation.py` 里按帧解析，这里只写恒定的两条。
+#
+# ## 载荷相对偏移（全大端）
+#
+# 变异规则拿到的是 `ProtocolFrame.payload`（不含 Ether / IP / UDP 封装）::
+#
+#     81 | function | length(2) | [origin(6)] | version | control | [路由] | APDU
+#     0       1         2-3                                              6-7
+#
+#   · `length` → 第 2-3 字节的 BVLC 长度字段（含 4 字节头，必须等于 UDP 载荷
+#     长度）—— 这一层唯一的分帧依据，改完 tshark 就报长度 fault；BACnet/IP 的
+#     载荷没有 CRC 可改，所以长度是这里唯一「改了必然改变帧合法性」的字段；
+#   · `crc` → 没有。BACnet 的可靠性在会话层（Invoke ID 配对 + 分段应答），
+#     BVLC / NPDU / APDU 三层都没有校验字段 —— 写成 null 表示「协议没有这个
+#     概念」，`crc_corrupt` 对本协议不适用，不是漏配。
+#
+# 每条字段都带同一条守卫：第 0 字节必须是 0x81（BACnet/IP 的 BVLC 类型）——
+# 否则变异规则会把别的协议的 UDP 载荷也当成 BACnet 来改。
+protocol: bacnet
+anchors:
+  frame: 0
+fields:
+  # BVLC 长度字段（第 2-3 字节，大端）。下界 1：0 不是合法的 BVLC 长度
+  # （长度含 4 字节头，写 0 会让 tshark 连 BVLC 都不解）。
+  length:
+    offset: 2
+    width: 2
+    endian: big
+    min_value: 1
+    guard: {offset: 0, bytes: [0x81]}
+  crc: null

@@ -1,0 +1,83 @@
+# PROFINET IO 的操作目录（30 个操作类型 / 84 条覆盖条目）。
+#
+# 每个条目声明操作名、所用布局、`func_code`、`code_width`、可用变体、参数
+# schema 与 `transports`。布局与字节事实的唯一来源是 `layouts.py` + 三层模块
+# （`rt.py` / `dcp.py` / `rpc.py`）—— 这里只声明「哪个操作、走哪条传输、参数值域」。
+#
+# ## func_code 的口径（计划 Task 7 Step 2）
+#   · RT / PTCP / 报警 / 分片层：`func_code` = **frameID**，`code_width` = 2；
+#   · DCP 层：`func_code` = **服务 ID**（Get 3 / Set 4 / Identify 5 / Hello 6），`code_width` = 1；
+#   · RPC / CM 与参数块层：`func_code` = **opnum**（Connect 0 / Release 1 / Read 2 /
+#     Write 3 / Control 4 / Read Implicit 5），`code_width` = 2。
+#
+# ## 变体与覆盖算术
+#   带参 3 变体（normal / boundary / exception），无参 2 变体（normal / exception）：
+#   24 带参 × 3 + 6 无参 × 2 = 72 + 12 = **84 条**（门槛 60，余量 24）。
+#
+# ## per-op transports（裁定 P4-10）
+#   目录全局传输是 [l2, udp]，但每个操作只存在于一种传输上，必须逐条声明，
+#   否则 `coverage_count` 会按全局传输乘一遍把 84 变成 168：
+#     · RT / DCP / PTCP（含报警 / 分片）跑二层 EtherType 0x8892 → [l2]；
+#     · `rt_class_udp` 虽是 RT 字节，但封装在 UDP → [udp]；
+#     · RPC / CM 与参数块跑 UDP 34964 → [udp]。
+#
+# ## 缺省值的协议依据（不许编占位值）
+#   每个 `default` 都取自三层模块里**已与 Scapy / tshark 对拍过的构造器缺省**：
+#     · `cycle_counter` = 0 —— `build_rt_frame` 缺省，循环计数从 0 起；
+#     · `length` = 1 —— RT 类帧的最小循环数据（1 字节过程数据 → 整帧 8 字节，
+#       tshark 4.4.14 零 expert 告警的下限，见 rt.py 模块 docstring）；
+#       上界 1475 = 标准以太网 1500 MTU − Ether(14) − frameID(2) − IOxS(1) −
+#       RT 头(4) − FCS(4)；
+#     · `option` / `sub_option` = 0xFF —— `build_dcp_get_body` 缺省，All Selector
+#       （真实设备发的形态，见 dcp.py）；
+#     · `block_qualifier` = 1 —— DCP Set 的 BlockInfo/Qualifier（1 = 永久保存，
+#       见 dcp.py:208-211）；
+#     · `xid` / `response_delay` / `sequence_number` / `session_key` / `slot` /
+#       `subslot` / `index` / `alarm_sequence_number` = 0 —— 各构造器缺省，
+#       连接建立期 / 首个事务的这些编号从 0 起；
+#     · `ar_type` = 1 —— `build_ar_block` 缺省（ARType 1 = 模块相关 AR）；
+#     · `control_command` = 1 —— `build_iocd_control_block` 缺省
+#       `CONTROL_COMMAND_PRM_END`（参数化结束，连接建立的收尾命令）；
+#     · `ps_write_multiple` 的 `api` / `slot` / `subslot` = 0xFFFFFFFF / 0xFFFF /
+#       0xFFFF、`index` = 0xE040 —— `build_iocd_write_multiple_block` 的固定值
+#       （WriteMultiple 用全 1 的 API/槽/子槽通配，索引 0xE040 = IOD_WRITE_INDEX_MULTIPLE）。
+
+protocol: pnio
+transports: [l2, udp]
+operations:
+  # ================= RT 层（l2，func_code = frameID，code_width = 2）=================
+  - {name: pnio.rt3_cyclic_read, summary: "RT_CLASS_3 循环输入读（frameID 0x0100）—— cycle_counter 从 0 起，length 为过程数据字节数（缺省 1 = 8 字节零告警下限）", layout: rt3_cyclic_read, func_code: 256, code_width: 2, variants: [normal, boundary, exception], params: {cycle_counter: {type: integer, minimum: 0, maximum: 65535, default: 0}, length: {type: integer, minimum: 1, maximum: 1475, default: 1}}, transports: [l2]}
+  - {name: pnio.rt3_cyclic_write, summary: "RT_CLASS_3 循环输出写（frameID 0x0100）—— 同 read，length 缺省 1 为最小过程数据", layout: rt3_cyclic_write, func_code: 256, code_width: 2, variants: [normal, boundary, exception], params: {cycle_counter: {type: integer, minimum: 0, maximum: 65535, default: 0}, length: {type: integer, minimum: 1, maximum: 1475, default: 1}}, transports: [l2]}
+  - {name: pnio.rt1_cyclic, summary: "RT_CLASS_1 循环数据（frameID 0x8000，无参数变体）", layout: rt1_cyclic, func_code: 32768, code_width: 2, variants: [normal, exception], params: {}, transports: [l2]}
+  - {name: pnio.rt3_alarm_high, summary: "高优先级报警（frameID 0xFC01）—— sequence_number 为报警序号（缺省 0 = 首条）", layout: rt3_alarm_high, func_code: 64513, code_width: 2, variants: [normal, boundary, exception], params: {sequence_number: {type: integer, minimum: 0, maximum: 65535, default: 0}, length: {type: integer, minimum: 1, maximum: 1475, default: 1}}, transports: [l2]}
+  - {name: pnio.rt3_alarm_low, summary: "低优先级报警（frameID 0xFE01）—— sequence_number 缺省 0", layout: rt3_alarm_low, func_code: 65025, code_width: 2, variants: [normal, boundary, exception], params: {sequence_number: {type: integer, minimum: 0, maximum: 65535, default: 0}, length: {type: integer, minimum: 1, maximum: 1475, default: 1}}, transports: [l2]}
+  - {name: pnio.rt3_alarm_ack, summary: "报警应答 Ack_Req（frameID 0xFE01）—— sequence_number 回填被确认报警的序号（缺省 0）", layout: rt3_alarm_ack, func_code: 65025, code_width: 2, variants: [normal, boundary, exception], params: {sequence_number: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [l2]}
+  - {name: pnio.rt_fragmentation, summary: "分片首帧（frameID 0xFF80，pn_rt.frag 自建，仅 tshark 单重校验）—— length 为分片载荷字节数", layout: rt_fragmentation, func_code: 65408, code_width: 2, variants: [normal, boundary, exception], params: {length: {type: integer, minimum: 1, maximum: 1475, default: 1}}, transports: [l2]}
+  - {name: pnio.rt3_frag_follow, summary: "分片后续帧（frameID 0xFF81，more_follows 位置位）—— length 为分片载荷字节数", layout: rt3_frag_follow, func_code: 65409, code_width: 2, variants: [normal, boundary, exception], params: {length: {type: integer, minimum: 1, maximum: 1475, default: 1}}, transports: [l2]}
+  # ================= DCP 层（l2，func_code = 服务 ID，code_width = 1）=================
+  - {name: pnio.dcp_identify_request, summary: "DCP Identify 请求（服务 ID 5，无参数变体）", layout: dcp_identify_request, func_code: 5, code_width: 1, variants: [normal, exception], params: {}, transports: [l2]}
+  - {name: pnio.dcp_identify_response, summary: "DCP Identify 响应（服务 ID 5）—— xid 回显请求事务 ID（缺省 0）", layout: dcp_identify_response, func_code: 5, code_width: 1, variants: [normal, boundary, exception], params: {xid: {type: integer, minimum: 0, maximum: 4294967295, default: 0}}, transports: [l2]}
+  - {name: pnio.dcp_identify_all, summary: "DCP Identify 全选（服务 ID 5，报文体恒 0xFF/0xFF，无参数变体）", layout: dcp_identify_all, func_code: 5, code_width: 1, variants: [normal, exception], params: {}, transports: [l2]}
+  - {name: pnio.dcp_get_request, summary: "DCP Get 请求（服务 ID 3）—— option/sub_option 缺省 0xFF = All Selector（真实设备发的形态，见 dcp.py）", layout: dcp_get_request, func_code: 3, code_width: 1, variants: [normal, boundary, exception], params: {option: {type: integer, minimum: 0, maximum: 255, default: 255}, sub_option: {type: integer, minimum: 0, maximum: 255, default: 255}, xid: {type: integer, minimum: 0, maximum: 4294967295, default: 0}}, transports: [l2]}
+  - {name: pnio.dcp_get_response, summary: "DCP Get 响应（服务 ID 3）—— xid 回显（缺省 0），response_delay 缺省 0", layout: dcp_get_response, func_code: 3, code_width: 1, variants: [normal, boundary, exception], params: {xid: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, response_delay: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [l2]}
+  - {name: pnio.dcp_set_request, summary: "DCP Set 请求（服务 ID 4）—— block_qualifier 缺省 1 = 永久保存（Save permanent，见 dcp.py:208-211）", layout: dcp_set_request, func_code: 4, code_width: 1, variants: [normal, boundary, exception], params: {block_qualifier: {type: integer, minimum: 0, maximum: 1, default: 1}, xid: {type: integer, minimum: 0, maximum: 4294967295, default: 0}}, transports: [l2]}
+  - {name: pnio.dcp_set_response, summary: "DCP Set 响应（服务 ID 4，无参数变体）", layout: dcp_set_response, func_code: 4, code_width: 1, variants: [normal, exception], params: {}, transports: [l2]}
+  - {name: pnio.dcp_hello_request, summary: "DCP Hello 请求（服务 ID 6，无参数变体）", layout: dcp_hello_request, func_code: 6, code_width: 1, variants: [normal, exception], params: {}, transports: [l2]}
+  # ================= PTCP 层（l2，func_code = frameID，code_width = 2）=================
+  - {name: pnio.ptcp_sync, summary: "PTCP Sync（frameID 0x0080）—— cycle 为 PTCP 周期号（缺省 0 = 首周期）", layout: ptcp_sync, func_code: 128, code_width: 2, variants: [normal, boundary, exception], params: {cycle: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [l2]}
+  - {name: pnio.ptcp_announce, summary: "PTCP Announce（frameID 0xFF00）—— cycle 缺省 0", layout: ptcp_announce, func_code: 65280, code_width: 2, variants: [normal, boundary, exception], params: {cycle: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [l2]}
+  - {name: pnio.ptcp_delay_req, summary: "PTCP Delay Req（frameID 0xFF40）—— cycle 缺省 0", layout: ptcp_delay_req, func_code: 65344, code_width: 2, variants: [normal, boundary, exception], params: {cycle: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [l2]}
+  - {name: pnio.ptcp_delay_res, summary: "PTCP Delay Res（frameID 0xFF43）—— cycle 缺省 0", layout: ptcp_delay_res, func_code: 65347, code_width: 2, variants: [normal, boundary, exception], params: {cycle: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [l2]}
+  # ================= RPC / CM 层（udp 34964，func_code = opnum，code_width = 2）=================
+  - {name: pnio.cm_connect, summary: "CM Connect（RPC opnum 0）建立应用关系 —— session_key 缺省 0、ar_type 缺省 1（build_ar_block 的模块相关 AR）", layout: cm_connect, func_code: 0, code_width: 2, variants: [normal, boundary, exception], params: {session_key: {type: integer, minimum: 0, maximum: 65535, default: 0}, ar_type: {type: integer, minimum: 0, maximum: 65535, default: 1}}, transports: [udp]}
+  - {name: pnio.cm_release, summary: "CM Release（opnum 1）释放应用关系 —— session_key 缺省 0", layout: cm_release, func_code: 1, code_width: 2, variants: [normal, boundary, exception], params: {session_key: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [udp]}
+  - {name: pnio.cm_read, summary: "CM Read（opnum 2）读记录 —— api/slot/subslot/index 缺省 0（build_iocd_read_block 的 recordDataLength 在读请求里通常为 0）", layout: cm_read, func_code: 2, code_width: 2, variants: [normal, boundary, exception], params: {api: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, slot: {type: integer, minimum: 0, maximum: 65535, default: 0}, subslot: {type: integer, minimum: 0, maximum: 65535, default: 0}, index: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [udp]}
+  - {name: pnio.cm_write, summary: "CM Write（opnum 3）写记录 —— api/slot/subslot/index 缺省 0", layout: cm_write, func_code: 3, code_width: 2, variants: [normal, boundary, exception], params: {api: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, slot: {type: integer, minimum: 0, maximum: 65535, default: 0}, subslot: {type: integer, minimum: 0, maximum: 65535, default: 0}, index: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [udp]}
+  - {name: pnio.cm_control, summary: "CM Control（opnum 4）状态迁移 —— control_command 缺省 1 = PrmEnd（build_iocd_control_block 缺省），alarm_sequence_number 缺省 0（不带 → 非 Plug 变体）", layout: cm_control, func_code: 4, code_width: 2, variants: [normal, boundary, exception], params: {control_command: {type: integer, minimum: 0, maximum: 65535, default: 1}, alarm_sequence_number: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [udp]}
+  - {name: pnio.cm_read_implicit, summary: "CM Read Implicit（opnum 5）隐式读 —— api/slot/subslot 缺省 0", layout: cm_read_implicit, func_code: 5, code_width: 2, variants: [normal, boundary, exception], params: {api: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, slot: {type: integer, minimum: 0, maximum: 65535, default: 0}, subslot: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [udp]}
+  # ================= 参数服务器层（udp，IO Parameter Server 接口，func_code = opnum）=================
+  - {name: pnio.ps_read_fparameter, summary: "参数服务器读 F 参数（opnum 2，PS 接口 UUID）—— api/slot/subslot/index 缺省 0", layout: ps_read_fparameter, func_code: 2, code_width: 2, variants: [normal, boundary, exception], params: {api: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, slot: {type: integer, minimum: 0, maximum: 65535, default: 0}, subslot: {type: integer, minimum: 0, maximum: 65535, default: 0}, index: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [udp]}
+  - {name: pnio.ps_write_fparameter, summary: "参数服务器写 F 参数（opnum 3，PS 接口 UUID）—— api/slot/subslot/index 缺省 0", layout: ps_write_fparameter, func_code: 3, code_width: 2, variants: [normal, boundary, exception], params: {api: {type: integer, minimum: 0, maximum: 4294967295, default: 0}, slot: {type: integer, minimum: 0, maximum: 65535, default: 0}, subslot: {type: integer, minimum: 0, maximum: 65535, default: 0}, index: {type: integer, minimum: 0, maximum: 65535, default: 0}}, transports: [udp]}
+  - {name: pnio.ps_write_multiple, summary: "参数服务器批量写（opnum 3，index 0xE040 = IOD_WRITE_INDEX_MULTIPLE）—— api/slot/subslot 取全 1 通配（build_iocd_write_multiple_block 的固定值）", layout: ps_write_multiple, func_code: 3, code_width: 2, variants: [normal, boundary, exception], params: {api: {type: integer, minimum: 0, maximum: 4294967295, default: 4294967295}, slot: {type: integer, minimum: 0, maximum: 65535, default: 65535}, subslot: {type: integer, minimum: 0, maximum: 65535, default: 65535}, index: {type: integer, minimum: 0, maximum: 65535, default: 57408}}, transports: [udp]}
+  # ================= RT_CLASS_UDP（udp，func_code = frameID，code_width = 2）=================
+  - {name: pnio.rt_class_udp, summary: "RT_CLASS_UDP 循环数据（frameID 0xC000，封装在 UDP，无参数变体）", layout: rt_class_udp, func_code: 49152, code_width: 2, variants: [normal, exception], params: {}, transports: [udp]}

@@ -1,0 +1,50 @@
+# OPC UA Binary 的变异字段白名单。
+#
+# ## 只有 length 用固定偏移声明
+#
+# 消息头是定长的 8 字节（3 ASCII 类型 + 'F' + UInt32 LE 长度），`length`
+# 永远在第 4-7 字节，与消息类型无关 —— 这条能用内核语法声明。
+#
+# 守卫钉第 3 字节 = 0x46（'F'）：本仓所有消息的 chunk 位都是 'F'（见
+# `framing.py` 的消息头说明）。⚠️ 单钉这一字节可能偶然撞上别的载荷，但
+# OPC UA 靠端口 4840 识别、没有 heuristic dissector，端口在白名单之外 ——
+# 这是能力边界，不是漏配。
+#
+# ## code / address 按帧解析（在 mutation.py 里）
+#
+#   · `address`（SecureChannelId）在 OPN/CLO/MSG 上都落在第 8-11 字节，
+#     但 HEL/ACK/ERR 的第 8 字节是 Version / 缓冲区尺寸，改了等于伪造一个
+#     不存在的「地址字段」—— 故按消息类型判有无；
+#   · `code`（服务 TypeId 的数值段）的偏移**随消息类型与非对称头长度漂移**：
+#     MSG 在第 24 字节起，OPN/CLO 要跳过变长的 AsymmetricSecurityHeader
+#     （PolicyUri 串 + 两个空证书）+ 8 字节序列/请求号才到。固定偏移装不下
+#     这种分岔，故走 `mutation.py` 的 `FinsWhitelist` 式动态定位（同一手法）。
+#
+# ⚠️ `fields` 里**只声明 length 一个**。`code` / `address` 一旦在这里出现
+# （哪怕写成 null），`MutationWhitelist.locate` 会直接按声明返回、把动态
+# 定位整条盖掉（「声明成 null」= 本协议没这个概念，不是「改成动态」）。
+#
+# ## 变异产物的实测后果（tshark 4.4.14）
+#
+#   · `length` → MessageSize 与实际字节数不符：TCP 上 tshark 认定消息没收完
+#     或超界，整条不深解（连 opcua 字段都不导），与 C37.118/TCP 同现象；
+#   · `address` → SecureChannelId 改变，tshark 念出的 `SecureChannelId` 随之
+#     变，会话配对断裂（后续帧认不到信道）；
+#   · `code` → 服务 TypeId 改成一个不认识的数值，tshark 念 `TypeId: <nnn>`
+#     且不再深解该服务的参数体。
+protocol: opcua
+anchors:
+  frame: 0
+fields:
+  # MessageSize 的低两字节（第 4-5 字节，小端）。只声明宽度 2：
+  #   ① 内核 `_set_field` 的候选集是 `range(min_value, 1 << (8*width))`，
+  #      宽度 4 就是 42 亿个候选，变异会当场跑死（与 FINS 同一坑）；
+  #   ② 真实消息长度量级是几十到几千，高两字节恒为 0，只动低两字节即可
+  #      把「撒谎的长度」故障保持在可读范围（改大 tshark 放弃整条、改小
+  #      报 Malformed，两种都仍是纯粹长度故障）。
+  length:
+    offset: 4
+    width: 2
+    endian: little
+    min_value: 8
+    guard: {offset: 3, bytes: [0x46]}
