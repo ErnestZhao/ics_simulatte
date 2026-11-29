@@ -29,9 +29,24 @@ jobs:
           # `s7` 组装的是 python-snap7 —— 它是**纯 Python** 的（3.5.0 的 wheel
           # 是 py3-none-any，Requires-Python >= 3.10，覆盖 3.11–3.14），
           # 故装上它就能让 S7 的**互通测试**在 CI 上真跑（而不是整文件跳过）。
-          pip install -e ".[dev,web,s7]"
-      - name: 跑全套测试
-        run: python -m pytest -q
+          # `live` 装的是 live 生成要的外部协议栈（asyncua / bacpypes3 /
+          # pycomm3 / python-snap7）：装上它们，端点的依赖探测用例才会真跑
+          # 而不是报「依赖缺失」——缺依赖不是绿，只是没跑到。
+          pip install -e ".[dev,web,s7,live]"
+      - name: 跑全套测试（构造路径，不含 -m live）
+        # live 用例要建 netns/veth 与抓包，一条场景秒级；全量跑一遍太耗
+        # runner 时长，因此默认排除，另走下面那一步的单协议冒烟。
+        run: python -m pytest -q -m "not live"
+      - name: live 抓包冒烟（单协议，runner 有 root 可建 netns）
+        # 控时长：只跑一个协议（modbus tcp）。-m live 的用例由交付最后一步
+        # （live 测试基线）建立；一个都还没收集到时跳过而不是把作业判红，
+        # 否则这道门在基线落地前就是恒失败。
+        run: |
+          if python -m pytest -m live --collect-only -q | grep -q "::"; then
+            sudo -E env "PATH=$PATH" python -m pytest -q -m live -k modbus
+          else
+            echo "尚无 -m live 用例，跳过冒烟"
+          fi
       - name: 跑 CLI 列协议目录
         run: |
           icsgen catalog
